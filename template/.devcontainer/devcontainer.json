@@ -8,7 +8,6 @@
 	"build": {
 		"dockerfile": "Dockerfile"
 	},
-	"workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
 	// Delete the container (and everything written to its filesystem) when it
 	// stops. Only the label's mounts persist; VS Code creates a fresh container
 	// from the existing image on next open.
