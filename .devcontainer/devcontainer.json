@@ -2,7 +2,7 @@
 // Mounts, env vars and extensions come from the devbase image's
 // devcontainer.metadata label (base/Dockerfile).
 {
-	"name": "Rust",
+	"name": "devcontainer-template",
 	"build": {
 		"dockerfile": "Dockerfile"
 	},
