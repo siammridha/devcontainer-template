@@ -4,7 +4,7 @@
 #   ./new-project.sh ~/code/my_project
 #
 # The directory may already exist (e.g. a fresh git clone); it only must not
-# already have .devcontainer, .claude, CLAUDE.md or hooks.
+# already have .devcontainer, .claude or CLAUDE.md.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -15,7 +15,7 @@ if [ $# -ne 1 ]; then
 fi
 
 dest=$1
-for d in .devcontainer .claude CLAUDE.md hooks; do
+for d in .devcontainer .claude CLAUDE.md; do
     if [ -e "$dest/$d" ]; then
         echo "$dest/$d already exists; not overwriting it." >&2
         exit 1

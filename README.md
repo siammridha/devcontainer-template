@@ -4,10 +4,11 @@ Everything needed to start a new Rust project in a VS Code dev container
 with Claude Code:
 
 - `base/` – the shared `devbase` image (Rust, cargo-nextest, bacon,
-  agent-browser, Chromium, gh, jq, Claude Code and its status line script).
+  agent-browser, Chromium, gh, jq, Claude Code and its status line script),
+  plus the dev container settings every project shares.
   Published as `ghcr.io/siammridha/devbase`.
 - `template/` – the files copied into each new project: `.devcontainer/`,
-  `.claude/`, `CLAUDE.md` and `hooks/`.
+  `.claude/` and `CLAUDE.md`.
 - `new-project.sh` – copies `template/` into a project folder.
 - `release-devbase.sh` – builds the `devbase` image on your Mac and pushes it.
 - `.devcontainer/` – the dev container for working on this repo itself.
@@ -23,10 +24,36 @@ Then open `~/code/my_project` in VS Code and choose "Reopen in Container".
 The project's Dockerfile starts `FROM ghcr.io/siammridha/devbase:latest`;
 add project-only tools there.
 
-The template expects these in your Mac's shell profile:
+The container expects these in your Mac's shell profile:
 
 - `GH_TOKEN` – used by `gh` inside the container.
 - `CLAUDE_CODE_OAUTH_TOKEN` – a long-lived token from `claude setup-token`.
+
+It also mounts these from your Mac, so they must exist:
+
+- `~/.gitconfig` – git name and email. Set `core.hooksPath = ~/.githooks`
+  in it so every project uses the shared hooks.
+- `~/.githooks/` – git hooks shared by every project.
+
+## Shared settings
+
+The mounts, env vars and VS Code extensions every project uses live in the
+`devcontainer.metadata` label in `base/Dockerfile`, not in each project.
+VS Code merges the label with the project's `devcontainer.json`; where both
+set the same thing, the project wins.
+
+A project's `devcontainer.json` holds only `name`, `build`,
+`workspaceFolder`, `runArgs` (these can't go in a label) and that project's
+own extras, such as `"appPort": "3000:3000"`.
+
+To change a shared setting for every project: edit the label, release a new
+image (below), then pull it and rebuild each project's container.
+
+### Move an older project to this setup
+
+Replace its `.devcontainer/devcontainer.json` with
+`template/.devcontainer/devcontainer.json`, put the project's name in
+`name`, and add back anything only that project had.
 
 ## Release a new devbase image
 

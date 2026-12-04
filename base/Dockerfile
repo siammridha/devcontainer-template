@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1
 # The shared "devbase" image every project's devcontainer builds FROM. It holds
 # everything the projects have in common, so Docker stores it once instead of
-# once per project; each project's own Dockerfile adds only its extras.
+# once per project; each project's own Dockerfile adds only its extras. The
+# devcontainer.metadata label near the end holds the shared dev container
+# settings (mounts, env vars, extensions).
 #
 # Built by GitHub Actions (.github/workflows/build-devbase.yml) when a v* tag
 # is pushed, and published as ghcr.io/siammridha/devbase:latest. To pick up a
@@ -75,6 +77,37 @@ RUN cd "$CLAUDE_CONFIG_DIR" \
     && mv /tmp/s.json settings.json
 
 USER root
+
+# Dev container settings every project shares; VS Code merges them under each
+# project's devcontainer.json, and the project's values win. Gotchas:
+# - CARGO_TARGET_DIR: parallel cargo builds on the virtiofs-mounted workspace
+#   fail with "Bad address (os error 14)", so build output stays in the container.
+# - CLAUDE_CODE_OAUTH_TOKEN: a token from `claude setup-token`; sharing
+#   .credentials.json fails because Claude Code replaces symlinks when it saves.
+# - No SSH keys are mounted: VS Code forwards the Mac's SSH agent.
+# - ~/.githooks: the Mac's ~/.gitconfig sets core.hooksPath = ~/.githooks.
+# - /etc/localtime: Docker's VM uses UTC.
+LABEL devcontainer.metadata='[{ \
+  "remoteUser": "vscode", \
+  "remoteEnv": { \
+    "GH_TOKEN": "${localEnv:GH_TOKEN}", \
+    "CLAUDE_CODE_OAUTH_TOKEN": "${localEnv:CLAUDE_CODE_OAUTH_TOKEN}" \
+  }, \
+  "containerEnv": { \
+    "CARGO_TARGET_DIR": "/home/vscode/cargo-target", \
+    "CARGO_PROFILE_DEV_DEBUG": "line-tables-only" \
+  }, \
+  "mounts": [ \
+    {"source": "devcontainer-cargo-registry", "target": "/usr/local/cargo/registry", "type": "volume"}, \
+    {"source": "devcontainer-cargo-git", "target": "/usr/local/cargo/git", "type": "volume"}, \
+    {"source": "${localWorkspaceFolderBasename}-devcontainer-claude-config", "target": "/home/vscode/.claude", "type": "volume"}, \
+    {"source": "${localEnv:HOME}/.gitconfig", "target": "/home/vscode/.gitconfig", "type": "bind"}, \
+    {"source": "${localEnv:HOME}/.githooks", "target": "/home/vscode/.githooks", "type": "bind"}, \
+    {"source": "/etc/localtime", "target": "/etc/localtime", "type": "bind", "readonly": true} \
+  ], \
+  "customizations": {"vscode": {"extensions": ["spencerwmiles.vscode-task-buttons"]}} \
+}]'
+
 COPY --chmod=755 statusline-command.sh /usr/local/bin/claude-statusline
 COPY --from=tools --chown=vscode:vscode \
     /usr/local/cargo/bin/cargo-nextest \

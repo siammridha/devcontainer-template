@@ -1,5 +1,6 @@
 # Everything shared by all projects (Rust, nextest, bacon, agent-browser,
-# Chromium, gh, Claude Code) comes from devbase; see base/Dockerfile in
+# Chromium, gh, Claude Code, and the shared mounts and env vars) comes from
+# devbase; see base/Dockerfile in
 # github.com/siammridha/devcontainer-template. Add only what this project
 # needs on top, e.g.:
 #
