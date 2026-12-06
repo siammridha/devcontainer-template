@@ -74,7 +74,7 @@ The view code is copied from [cterm](https://github.com/KarpelesLab/cterm) (MIT,
 - Kept: typing, IME input, colors, scrollback, text selection, copy and paste (bracketed paste), mouse reporting, links (Command-click), and inline images.
 - Removed: cterm's daemon, file transfers, notification bar, templates, tab colors, signal and debug menus, image menus, file drag and drop, and its config file. The font is Menlo 13 and the theme is cterm's dark theme.
 
-Passed on Dec 6 2026 on macOS 27. Every step below passed.
+Passed on Dec 6 2026 on macOS 27. Every step below passed. Also checked by hand: Command-click links, mouse clicks inside vim (`set mouse=a`), and an inline image (iTerm2 `OSC 1337`). IME input is not tested.
 
 Test steps (`test-on-mac.sh` does these):
 
