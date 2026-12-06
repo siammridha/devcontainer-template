@@ -14,7 +14,7 @@ FROM mcr.microsoft.com/devcontainers/base:alpine AS base
 
 # Toolchain deps the base image lacks: a C linker for rustc, plus pkg-config /
 # OpenSSL headers commonly needed by Rust crates.
-RUN apk add --no-cache build-base pkgconf openssl-dev
+RUN apk add --no-cache build-base pkgconf openssl-dev abduco
 
 ENV CARGO_HOME=/usr/local/cargo \
     RUSTUP_HOME=/usr/local/rustup \
