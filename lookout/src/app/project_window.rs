@@ -17,10 +17,16 @@ use lookout::container::{
     Cmd, Output, State, Toggle, kiri_status_cmd, kiri_stopped, last_lines, parse_state,
     rebuild_cmd, start_cmd, start_kiri_cmd, state_cmd, stop_cmd,
 };
+use lookout::lists::{Body, Row, open_command, sessions_body, tasks_body};
 use lookout::projects::Project;
 use lookout::refresh::Throttle;
+use lookout::sessions::{self, SHELL, Sessions, next_shell_name};
+use lookout::tasks::{self, Task};
 
-use super::{in_background, stack};
+use super::{in_background, list_view, open_terminal, stack, terminal_open};
+
+const TASKS_NOTE: &str =
+    "Started tasks run detached in abduco. Open one to attach a terminal window.";
 
 const VIEWS: [(&str, &str, &str); 6] = [
     ("Files", "folder", "M3"),
@@ -40,7 +46,13 @@ pub struct Ivars {
     toggle: Retained<NSButton>,
     rebuild: Retained<NSButton>,
     sidebar: Retained<NSTableView>,
+    detail_box: Retained<NSView>,
     detail: Retained<NSTextField>,
+    list: RefCell<Option<Retained<NSView>>>,
+    rows: RefCell<Vec<Row>>,
+    shown: RefCell<Option<(&'static str, bool, Body)>>,
+    sessions: RefCell<Option<Sessions>>,
+    tasks: RefCell<Result<Vec<Task>, String>>,
     state: RefCell<Option<State>>,
     doing: Cell<Option<&'static str>>,
     reading: Cell<bool>,
@@ -125,6 +137,41 @@ define_class!(
         #[unsafe(method(rebuildContainer:))]
         fn rebuild_container(&self, _sender: Option<&AnyObject>) {
             self.run_action("rebuilding…", rebuild_cmd(&self.ivars().project.path));
+        }
+
+        #[unsafe(method(newTerminal:))]
+        fn new_terminal(&self, _sender: Option<&AnyObject>) {
+            let path = &self.ivars().project.path;
+            let name = match &*self.ivars().sessions.borrow() {
+                Some(Sessions::List(list)) => next_shell_name(list, |n| terminal_open(path, n)),
+                _ => return,
+            };
+            self.open_session(&name, SHELL);
+        }
+
+        #[unsafe(method(openRow:))]
+        fn open_row(&self, sender: Option<&NSButton>) {
+            let Some(row) = self.row(sender) else { return };
+            let tasks = self.ivars().tasks.borrow().clone().unwrap_or_default();
+            self.open_session(&row.name, open_command(&row.name, &tasks));
+        }
+
+        #[unsafe(method(startRow:))]
+        fn start_row(&self, sender: Option<&NSButton>) {
+            let Some(row) = self.row(sender) else { return };
+            self.run_session_cmd(
+                sessions::start_cmd(&self.ivars().project.path, &row.name, &row.cmd),
+                "Could not start the task.",
+            );
+        }
+
+        #[unsafe(method(stopRow:))]
+        fn stop_row(&self, sender: Option<&NSButton>) {
+            let Some(row) = self.row(sender) else { return };
+            self.run_session_cmd(
+                sessions::stop_cmd(&self.ivars().project.path, &row.name),
+                "No abduco process matched this session, so nothing was stopped.",
+            );
         }
     }
 );
@@ -291,7 +338,13 @@ impl ProjectWindow {
             toggle,
             rebuild,
             sidebar,
+            detail_box,
             detail,
+            list: RefCell::new(None),
+            rows: RefCell::new(Vec::new()),
+            shown: RefCell::new(None),
+            sessions: RefCell::new(None),
+            tasks: RefCell::new(Ok(Vec::new())),
             state: RefCell::new(None),
             doing: Cell::new(None),
             reading: Cell::new(false),
@@ -357,19 +410,25 @@ impl ProjectWindow {
         }
         drop(throttle);
         ivars.reading.set(true);
-        let cmd = state_cmd(&ivars.project.path);
+        let path = ivars.project.path.clone();
         in_background(
             self,
             self.mtm(),
             move || {
+                let tasks = tasks::load(&path);
                 let kiri = kiri_status_cmd().run();
                 if kiri_stopped(kiri.ok, &kiri.stdout) {
-                    return (State::KiriDown, kiri.stderr);
+                    return (State::KiriDown, kiri.stderr, None, tasks);
                 }
-                let out = cmd.run();
-                (parse_state(out.ok, &out.stdout), out.stderr)
+                let out = state_cmd(&path).run();
+                let state = parse_state(out.ok, &out.stdout);
+                let sessions = matches!(state, State::Running { .. }).then(|| {
+                    let list = sessions::list_cmd(&path).run();
+                    sessions::parse_list(list.ok, &list.stdout, &list.stderr)
+                });
+                (state, out.stderr, sessions, tasks)
             },
-            |this, (state, stderr)| {
+            |this, (state, stderr, sessions, tasks)| {
                 let ivars = this.ivars();
                 ivars.reading.set(false);
                 // A read that started before an action finished shows the old state.
@@ -381,7 +440,10 @@ impl ProjectWindow {
                     this.show_error(Some(&last_lines(&stderr, 5)));
                 }
                 *ivars.state.borrow_mut() = Some(state);
+                *ivars.sessions.borrow_mut() = sessions;
+                *ivars.tasks.borrow_mut() = tasks;
                 this.apply_state();
+                this.show_selected_view();
             },
         );
     }
@@ -451,18 +513,113 @@ impl ProjectWindow {
         }
     }
 
+    pub fn terminals_changed(&self) {
+        self.show_selected_view();
+        self.refresh(true);
+    }
+
+    fn row(&self, sender: Option<&NSButton>) -> Option<Row> {
+        let index = usize::try_from(sender?.tag()).ok()?;
+        self.ivars().rows.borrow().get(index).cloned()
+    }
+
+    fn open_session(&self, name: &str, cmd: &str) {
+        let ivars = self.ivars();
+        match sessions::attach_cmd(&ivars.project.path, name, cmd) {
+            Ok(attach) => open_terminal(self.mtm(), &ivars.project, name, attach),
+            Err(e) => self.show_error(Some(&e)),
+        }
+    }
+
+    fn run_session_cmd(&self, cmd: Result<Cmd, String>, failed: &'static str) {
+        let cmd = match cmd {
+            Ok(cmd) => cmd,
+            Err(e) => return self.show_error(Some(&e)),
+        };
+        self.show_error(None);
+        in_background(
+            self,
+            self.mtm(),
+            move || (cmd.run(), failed),
+            |this, (out, failed): (Output, &'static str)| {
+                if !out.ok {
+                    let text = match out.stderr.trim() {
+                        "" => failed.to_string(),
+                        _ => last_lines(&out.stderr, 5),
+                    };
+                    this.show_error(Some(&text));
+                }
+                this.refresh(true);
+            },
+        );
+    }
+
     fn show_selected_view(&self) {
         let ivars = self.ivars();
-        let text = usize::try_from(ivars.sidebar.selectedRow())
+        let selected = usize::try_from(ivars.sidebar.selectedRow())
             .ok()
-            .and_then(|row| VIEWS.get(row))
-            .map(|(name, _, milestone)| format!("{name} is built in milestone {milestone}."))
-            .unwrap_or_default();
-        ivars.detail.setStringValue(&NSString::from_str(&text));
+            .and_then(|row| VIEWS.get(row));
+        let running = matches!(*ivars.state.borrow(), Some(State::Running { .. }));
+        let sessions = ivars.sessions.borrow();
+        let tasks = ivars.tasks.borrow();
+        let path = &ivars.project.path;
+        let body = match selected {
+            Some(("Sessions", ..)) => Some(sessions_body(
+                running,
+                sessions.as_ref(),
+                tasks.as_deref().unwrap_or_default(),
+                |name| terminal_open(path, name),
+            )),
+            Some(("Tasks", ..)) => Some(tasks_body(running, sessions.as_ref(), &tasks)),
+            _ => None,
+        };
+        let new_terminal = running && matches!(&*sessions, Some(Sessions::List(_)));
+        let shown = selected
+            .zip(body)
+            .map(|((name, ..), body)| (*name, *name == "Sessions" && new_terminal, body));
+        // Rebuilding an unchanged list would reset its scroll position on every refresh.
+        if shown.is_some() && *ivars.shown.borrow() == shown {
+            return;
+        }
+        ivars.shown.replace(shown.clone());
+        if let Some(old) = ivars.list.take() {
+            old.removeFromSuperview();
+        }
+        let Some((name, new_terminal, body)) = shown else {
+            ivars.rows.borrow_mut().clear();
+            let text = selected
+                .map(|(name, _, milestone)| format!("{name} is built in milestone {milestone}."))
+                .unwrap_or_default();
+            ivars.detail.setStringValue(&NSString::from_str(&text));
+            ivars.detail.setHidden(false);
+            return;
+        };
+        let is_sessions = name == "Sessions";
+        let note = (!is_sessions && matches!(body, Body::Rows(_))).then_some(TASKS_NOTE);
+        let list = list_view::build(
+            self.mtm(),
+            ivars.detail_box.bounds(),
+            name,
+            new_terminal,
+            &body,
+            note,
+            self,
+        );
+        list.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        ivars.detail_box.addSubview(&list);
+        ivars.detail.setHidden(true);
+        *ivars.rows.borrow_mut() = match body {
+            Body::Rows(rows) => rows,
+            Body::Empty(..) => Vec::new(),
+        };
+        *ivars.list.borrow_mut() = Some(list);
     }
 }
 
-fn icon(symbol: &str, description: &str) -> Retained<NSImage> {
+pub fn icon(symbol: &str, description: &str) -> Retained<NSImage> {
     NSImage::imageWithSystemSymbolName_accessibilityDescription(
         &NSString::from_str(symbol),
         Some(&NSString::from_str(description)),

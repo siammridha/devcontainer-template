@@ -1,13 +1,30 @@
 # Lookout
 
-The Lookout Mac app (milestone M1 · App shell in `LOOKOUT_PLAN.md`). It runs only on macOS 27 or later. On Linux it builds and the tests run, but the program just prints a message and exits.
+The Lookout Mac app (milestones M1 · App shell and M2 · Terminals in `LOOKOUT_PLAN.md`). It runs only on macOS 27 or later. On Linux it builds and the tests run, but the program just prints a message and exits.
 
-What M1 does:
+What it does:
 
 - **Projects window.** Lists your projects by name and folder. Open Project… adds a folder that has `.devcontainer/devcontainer.json`. Remove drops one. Open (or double-click) opens the project window. ⌘0 brings it back, and so does clicking the Dock icon when no window is showing.
-- **Project window.** One per project, titled `Lookout — <name>`. The top of the sidebar shows the container status as in the demo: a dot (green running, red stopped or Kiri down, orange while a command runs), the project name, a Rebuild icon button and one icon button that is Start (play), Stop (square) or Start Kiri (play); hover shows which. Under it a gray line says `container <id>`, `container stopped`, `container not created`, `Kiri is not running`, or what is running (`starting…`, `stopping…`, `rebuilding…`). A paused or restarting container counts as running. Errors show the last lines of the command's output. The sidebar lists Files, Changes, History, Sessions, Tasks and Ports, each with the demo's icon; each says which milestone builds it.
+- **Project window.** One per project, titled `Lookout — <name>`. The top of the sidebar shows the container status as in the demo: a dot (green running, red stopped or Kiri down, orange while a command runs), the project name, a Rebuild icon button and one icon button that is Start (play), Stop (square) or Start Kiri (play); hover shows which. Under it a gray line says `container <id>`, `container stopped`, `container not created`, `Kiri is not running`, or what is running (`starting…`, `stopping…`, `rebuilding…`). A paused or restarting container counts as running. Errors show the last lines of the command's output. The sidebar lists Files, Changes, History, Sessions, Tasks and Ports, each with the demo's icon. Sessions and Tasks work; the others say which milestone builds them.
 - **State reads.** Lookout asks `kiri engine status --json` first, because `docker ps` still answers after Kiri stops; then `docker ps` finds the project's container. Reads happen when a project window opens, when it comes to the front, and on ⌘R. A read within 5 seconds of the last one is skipped. There are no timers, so an idle Lookout uses no CPU.
+- **Sessions view.** Lists the abduco sessions in the container: icon, name, a tag (open when its window is open, detached, exited), Open or Show, and × to stop it. + New terminal opens a login shell in a new session named `shell-1`, `shell-2` and so on.
+- **Tasks view.** Lists the tasks in `.devcontainer/tasks.toml`, in file order, each with its icon, a tag (running, exited, stopped) and its command. Start ▶ runs it in the background in a session named after the task; Open attaches a window. Start is off while the container is stopped.
+- **Terminal windows.** One per project and session, titled `Lookout — <project> — <session>`. Opening it again brings it to the front. Closing it leaves the session running. When the session ends, the window closes.
 - The app quits when its last window closes.
+
+## Sessions and tasks
+
+Sessions run in [abduco](https://github.com/martanne/abduco) inside the container, so the container needs it (`RUN apk add abduco` on Alpine, `RUN apt-get install -y abduco` on Debian or Ubuntu). Without it, the Sessions and Tasks views say so. Every session command runs through `devcontainer exec --workspace-folder <project>`, so it runs as the `remoteUser`.
+
+`tasks.toml` looks like this. `icon` is one of sparkle, server, cog, flask, check, database, globe or terminal (the default).
+
+```toml
+[tasks.server]
+cmd  = "python3 -m http.server 8080"
+icon = "server"
+```
+
+The terminal view is in `terminal/`, taken from cterm (MIT, see `terminal/LICENSE-cterm`). It redraws only when output arrives, so an open terminal on an idle shell uses no CPU.
 
 ## The project list
 
@@ -24,6 +41,6 @@ The Mac has no Rust, so the app is built on the Tart macOS VM `rtc-build` and ru
 1. On the Mac, start the VM with the repo shared:
    `tart run rtc-build --no-graphics --dir=dev_container_image:/Volumes/HDD/Projects/dev_container_image`
 2. In the dev container or on the Mac: `lookout/vm-build.sh`. It builds, makes `lookout/build/Lookout.app`, and signs it ad hoc.
-3. On the Mac: `lookout/test-on-mac.sh`. It opens the app, asks you yes/no questions as you click through it, checks idle CPU and wakeups with `top`, and checks that the app quits after its last window closes. It uses `gate-m0/fixture` and `gate-m0/fixture-b`. Results go to `lookout/build/results.txt`.
+3. On the Mac: `lookout/test-on-mac.sh`. It opens the app, asks you yes/no questions as you click through it, checks that sessions keep running after their window closes and end on Stop, checks idle CPU and wakeups with `top`, and checks that the app quits after its last window closes. It uses `gate-m0/fixture` and its `tasks.toml`. The M1 parts are one quick check each, since they passed. Results go to `lookout/build/results.txt`.
 
 The Rust tests run in the dev container: `cargo nextest run` in `lookout/`.

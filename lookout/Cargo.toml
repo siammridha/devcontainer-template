@@ -4,14 +4,19 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[workspace]
+members = ["terminal"]
+
 [dependencies]
 serde_json = "1"
+toml = { version = "0.9", features = ["preserve_order"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
 dispatch2 = "0.3"
+lookout-terminal = { path = "terminal" }
 
 [dev-dependencies]
 tempfile = "3"
