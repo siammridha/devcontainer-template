@@ -57,10 +57,25 @@ pub fn attach_cmd(workspace: &Path, name: &str, cmd: &str) -> Result<Cmd, String
     Ok(exec(workspace, &["abduco", "-A", name, "sh", "-c", cmd]))
 }
 
+fn server_pattern(name: &str) -> String {
+    format!("^abduco -[nA] {}( |$)", name.replace('.', r"\."))
+}
+
 pub fn stop_cmd(workspace: &Path, name: &str) -> Result<Cmd, String> {
     checked(name)?;
-    let pattern = format!("^abduco -[nA] {}( |$)", name.replace('.', r"\."));
-    Ok(exec(workspace, &["pkill", "-f", &pattern]))
+    Ok(exec(workspace, &["pkill", "-f", &server_pattern(name)]))
+}
+
+const RESTART: &str = r#"pkill -f "$1"; i=0; while pgrep -f "$1" >/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; pgrep -f "$1" >/dev/null && { pkill -9 -f "$1"; sleep 0.2; }; exec abduco -n "$2" sh -c "$3""#;
+
+// An exited session's server keeps its name until it is stopped, so a new one can't start before then.
+pub fn restart_cmd(workspace: &Path, name: &str, cmd: &str) -> Result<Cmd, String> {
+    checked(name)?;
+    let pattern = server_pattern(name);
+    Ok(exec(
+        workspace,
+        &["sh", "-c", RESTART, "sh", &pattern, name, cmd],
+    ))
 }
 
 pub fn parse_list(ok: bool, stdout: &str, stderr: &str) -> Sessions {
@@ -140,6 +155,18 @@ mod tests {
             argv(&stop_cmd(ws(), "web.2").unwrap())[4..],
             ["pkill", "-f", r"^abduco -[nA] web\.2( |$)"]
         );
+        assert_eq!(
+            argv(&restart_cmd(ws(), "check", "echo checked").unwrap())[4..],
+            [
+                "sh",
+                "-c",
+                RESTART,
+                "sh",
+                "^abduco -[nA] check( |$)",
+                "check",
+                "echo checked"
+            ]
+        );
     }
 
     #[test]
@@ -148,6 +175,7 @@ mod tests {
             assert!(start_cmd(ws(), bad, "true").is_err(), "{bad:?}");
             assert!(attach_cmd(ws(), bad, "true").is_err(), "{bad:?}");
             assert!(stop_cmd(ws(), bad).is_err(), "{bad:?}");
+            assert!(restart_cmd(ws(), bad, "true").is_err(), "{bad:?}");
         }
         assert!(valid_name("task.server-2_b"));
     }

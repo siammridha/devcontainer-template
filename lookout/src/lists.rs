@@ -54,11 +54,24 @@ fn empty(title: &str, detail: &str) -> Body {
     Body::Empty(title.to_string(), detail.to_string())
 }
 
+fn task<'a>(name: &str, tasks: &'a [Task]) -> Option<&'a Task> {
+    tasks.iter().find(|t| t.name == name)
+}
+
 pub fn open_command<'a>(name: &str, tasks: &'a [Task]) -> &'a str {
-    tasks
-        .iter()
-        .find(|t| t.name == name)
-        .map_or(SHELL, |t| t.cmd.as_str())
+    task(name, tasks).map_or(SHELL, |t| t.cmd.as_str())
+}
+
+pub fn shown_command<'a>(name: &str, tasks: &'a [Task]) -> &'a str {
+    task(name, tasks).map_or("$SHELL -l", |t| t.cmd.as_str())
+}
+
+fn session_symbol(name: &str, tasks: &[Task]) -> &'static str {
+    match task(name, tasks) {
+        Some(t) => symbol(&t.icon),
+        None if name == "claude" => "sparkles",
+        None => "terminal",
+    }
 }
 
 pub fn sessions_body(
@@ -82,11 +95,10 @@ pub fn sessions_body(
     let rows = list
         .iter()
         .map(|s| {
-            let task = tasks.iter().find(|t| t.name == s.name);
             let is_open = open(&s.name);
             Row {
                 name: s.name.clone(),
-                symbol: task.map_or("terminal", |t| symbol(&t.icon)),
+                symbol: session_symbol(&s.name, tasks),
                 tag: if s.exited {
                     Tag::Exited
                 } else if is_open {
@@ -94,7 +106,7 @@ pub fn sessions_body(
                 } else {
                     Tag::Detached
                 },
-                cmd: task.map(|t| t.cmd.clone()).unwrap_or_default(),
+                cmd: shown_command(&s.name, tasks).to_string(),
                 primary: if is_open {
                     Primary::Show
                 } else {
@@ -141,8 +153,8 @@ pub fn tasks_body(
                 },
                 cmd: t.cmd.clone(),
                 primary: match session {
-                    Some(_) => Primary::Open,
-                    None => Primary::Start { enabled: running },
+                    Some(s) if !s.exited => Primary::Open,
+                    _ => Primary::Start { enabled: running },
                 },
                 stop: false,
             }
@@ -209,7 +221,7 @@ mod tests {
         assert_eq!(rows[1].tag, Tag::Detached);
         assert_eq!(rows[1].primary, Primary::Open);
         assert_eq!(rows[1].symbol, "terminal");
-        assert_eq!(rows[1].cmd, "");
+        assert_eq!(rows[1].cmd, "$SHELL -l");
         assert_eq!(rows[2].tag, Tag::Exited);
         assert!(rows.iter().all(|r| r.stop));
     }
@@ -254,7 +266,7 @@ mod tests {
         assert_eq!(rows[1].primary, Primary::Open);
         assert_eq!(rows[1].cmd, "python3 -m http.server 8080");
         assert_eq!(rows[2].tag, Tag::Exited);
-        assert_eq!(rows[2].primary, Primary::Open);
+        assert_eq!(rows[2].primary, Primary::Start { enabled: true });
         assert!(rows.iter().all(|r| !r.stop));
     }
 
@@ -288,6 +300,22 @@ mod tests {
             )),
             "Could not read the sessions"
         );
+    }
+
+    #[test]
+    fn a_claude_session_without_a_task_gets_the_sparkle_icon() {
+        let sessions = live(&[("claude", false)]);
+        let rows = rows(sessions_body(true, Some(&sessions), &[], |_| false));
+        assert_eq!(rows[0].symbol, "sparkles");
+        assert_eq!(session_symbol("claude", &[]), "sparkles");
+        assert_eq!(session_symbol("shell-1", &[]), "terminal");
+        assert_eq!(session_symbol("server", &tasks()), "server.rack");
+    }
+
+    #[test]
+    fn the_shown_command_is_the_tasks_or_the_shell() {
+        assert_eq!(shown_command("check", &tasks()), "echo checked");
+        assert_eq!(shown_command("shell-1", &tasks()), "$SHELL -l");
     }
 
     #[test]

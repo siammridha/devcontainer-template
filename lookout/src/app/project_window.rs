@@ -5,11 +5,12 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor, NSControlTextEditingDelegate,
-    NSFont, NSImage, NSImageView, NSLayoutAttribute, NSLayoutConstraintOrientation, NSScrollView,
-    NSSplitView, NSSplitViewDividerStyle, NSTableColumn, NSTableView, NSTableViewDataSource,
-    NSTableViewDelegate, NSTableViewStyle, NSTextField, NSUserInterfaceLayoutOrientation, NSView,
-    NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor, NSControl,
+    NSControlTextEditingDelegate, NSFont, NSImage, NSImageView, NSLayoutAttribute,
+    NSLayoutConstraintOrientation, NSScrollView, NSSplitView, NSSplitViewDividerStyle,
+    NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle,
+    NSTextField, NSUserInterfaceLayoutOrientation, NSView, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{NSInteger, NSNotification, NSPoint, NSRect, NSSize, NSString, ns_string};
 
@@ -17,10 +18,10 @@ use lookout::container::{
     Cmd, Output, State, Toggle, kiri_status_cmd, kiri_stopped, last_lines, parse_state,
     rebuild_cmd, start_cmd, start_kiri_cmd, state_cmd, stop_cmd,
 };
-use lookout::lists::{Body, Row, open_command, sessions_body, tasks_body};
+use lookout::lists::{Body, Row, Tag, open_command, sessions_body, shown_command, tasks_body};
 use lookout::projects::Project;
 use lookout::refresh::Throttle;
-use lookout::sessions::{self, SHELL, Sessions, next_shell_name};
+use lookout::sessions::{self, Sessions, next_shell_name};
 use lookout::tasks::{self, Task};
 
 use super::{in_background, list_view, open_terminal, stack, terminal_open};
@@ -146,27 +147,29 @@ define_class!(
                 Some(Sessions::List(list)) => next_shell_name(list, |n| terminal_open(path, n)),
                 _ => return,
             };
-            self.open_session(&name, SHELL);
+            self.open_session(&name);
         }
 
         #[unsafe(method(openRow:))]
-        fn open_row(&self, sender: Option<&NSButton>) {
+        fn open_row(&self, sender: Option<&NSControl>) {
             let Some(row) = self.row(sender) else { return };
-            let tasks = self.ivars().tasks.borrow().clone().unwrap_or_default();
-            self.open_session(&row.name, open_command(&row.name, &tasks));
+            self.open_session(&row.name);
         }
 
         #[unsafe(method(startRow:))]
-        fn start_row(&self, sender: Option<&NSButton>) {
+        fn start_row(&self, sender: Option<&NSControl>) {
             let Some(row) = self.row(sender) else { return };
-            self.run_session_cmd(
-                sessions::start_cmd(&self.ivars().project.path, &row.name, &row.cmd),
-                "Could not start the task.",
-            );
+            let path = &self.ivars().project.path;
+            let cmd = if row.tag == Tag::Exited {
+                sessions::restart_cmd(path, &row.name, &row.cmd)
+            } else {
+                sessions::start_cmd(path, &row.name, &row.cmd)
+            };
+            self.run_session_cmd(cmd, "Could not start the task.");
         }
 
         #[unsafe(method(stopRow:))]
-        fn stop_row(&self, sender: Option<&NSButton>) {
+        fn stop_row(&self, sender: Option<&NSControl>) {
             let Some(row) = self.row(sender) else { return };
             self.run_session_cmd(
                 sessions::stop_cmd(&self.ivars().project.path, &row.name),
@@ -518,15 +521,25 @@ impl ProjectWindow {
         self.refresh(true);
     }
 
-    fn row(&self, sender: Option<&NSButton>) -> Option<Row> {
+    fn row(&self, sender: Option<&NSControl>) -> Option<Row> {
         let index = usize::try_from(sender?.tag()).ok()?;
         self.ivars().rows.borrow().get(index).cloned()
     }
 
-    fn open_session(&self, name: &str, cmd: &str) {
+    fn open_session(&self, name: &str) {
         let ivars = self.ivars();
-        match sessions::attach_cmd(&ivars.project.path, name, cmd) {
-            Ok(attach) => open_terminal(self.mtm(), &ivars.project, name, attach),
+        // Opening can show a modal alert, during which a refresh replaces the tasks.
+        let (attach, shown) = {
+            let tasks = ivars.tasks.borrow();
+            let tasks = tasks.as_deref().unwrap_or_default();
+            (
+                sessions::attach_cmd(&ivars.project.path, name, open_command(name, tasks)),
+                shown_command(name, tasks).to_string(),
+            )
+        };
+        let claude = name == "claude" || shown.split_whitespace().next() == Some("claude");
+        match attach {
+            Ok(attach) => open_terminal(self.mtm(), &ivars.project, name, &shown, claude, attach),
             Err(e) => self.show_error(Some(&e)),
         }
     }

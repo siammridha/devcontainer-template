@@ -1,12 +1,9 @@
 // Copied from cterm (https://github.com/KarpelesLab/cterm, crates/cterm-cocoa, rev d502d69)
 // and trimmed. MIT License, Copyright (c) 2026 Karpelès Lab Inc. See LICENSE-cterm.
 
-//! Keyboard helpers for macOS key events.
-
 use cterm_ui::events::Modifiers;
 use objc2_app_kit::{NSEvent, NSEventModifierFlags};
 
-/// Convert NSEvent modifier flags to our Modifiers
 pub fn modifiers_from_event(event: &NSEvent) -> Modifiers {
     let flags = event.modifierFlags();
     let mut modifiers = Modifiers::empty();
@@ -27,7 +24,6 @@ pub fn modifiers_from_event(event: &NSEvent) -> Modifiers {
     modifiers
 }
 
-/// Get the character string ignoring modifiers (useful for Ctrl+key combinations)
 pub fn characters_ignoring_modifiers(event: &NSEvent) -> Option<String> {
     event.charactersIgnoringModifiers().map(|s| s.to_string())
 }

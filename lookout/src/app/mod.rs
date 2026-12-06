@@ -16,7 +16,9 @@ use objc2_app_kit::{
     NSApplicationDelegate, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSStackView,
     NSUserInterfaceLayoutOrientation, NSView,
 };
-use objc2_foundation::{NSArray, NSEdgeInsets, NSNotification, NSString, NSUserDefaults};
+use objc2_foundation::{
+    NSArray, NSEdgeInsets, NSNotification, NSPoint, NSSize, NSString, NSUserDefaults,
+};
 
 use lookout::container::Cmd;
 use lookout::env::{child_path, login_shell_path};
@@ -36,6 +38,7 @@ struct State {
     projects_window: RefCell<Option<Retained<ProjectsWindow>>>,
     project_windows: RefCell<HashMap<PathBuf, Retained<ProjectWindow>>>,
     terminal_windows: RefCell<HashMap<Key, Retained<TerminalWindow>>>,
+    last_terminal_top_left: Cell<Option<NSPoint>>,
 }
 
 thread_local! {
@@ -226,16 +229,32 @@ pub fn project_window_closed(path: &Path) {
     });
 }
 
-pub fn open_terminal(mtm: MainThreadMarker, project: &Project, session: &str, attach: Cmd) {
+pub fn open_terminal(
+    mtm: MainThreadMarker,
+    project: &Project,
+    session: &str,
+    command: &str,
+    claude: bool,
+    attach: Cmd,
+) {
     let key = (project.path.clone(), session.to_string());
     if let Some(w) = STATE.with(|s| s.terminal_windows.borrow().get(&key).cloned()) {
         w.show();
         return;
     }
-    let title = format!("Lookout — {} — {session}", project.name());
-    match TerminalWindow::new(mtm, key.clone(), &title, attach) {
+    let title = format!("{}: {session} — abduco — {command}", project.name());
+    let size = NSSize::new(640.0, if claude { 460.0 } else { 430.0 });
+    match TerminalWindow::new(mtm, key.clone(), &title, size, attach) {
         Ok(w) => {
-            STATE.with(|s| s.terminal_windows.borrow_mut().insert(key, w.clone()));
+            STATE.with(|s| {
+                let mut windows = s.terminal_windows.borrow_mut();
+                let after = s
+                    .last_terminal_top_left
+                    .get()
+                    .filter(|_| !windows.is_empty());
+                s.last_terminal_top_left.set(Some(w.place(after)));
+                windows.insert(key, w.clone());
+            });
             w.show();
             // The clicked button lives in the list this rebuilds, so it must not be freed mid-action.
             let path = project.path.clone();
@@ -250,10 +269,12 @@ pub fn terminal_open(path: &Path, session: &str) -> bool {
     STATE.with(|s| s.terminal_windows.borrow().contains_key(&key))
 }
 
-fn terminal_window_closed(key: &Key) {
+fn terminal_window_closed(mtm: MainThreadMarker, key: &Key) {
+    let window = STATE.with(|s| s.terminal_windows.borrow_mut().remove(key));
+    let window = MainThreadBound::new(window, mtm);
     let key = key.clone();
     later(move || {
-        STATE.with(|s| s.terminal_windows.borrow_mut().remove(&key));
+        drop(window);
         terminals_changed(&key.0);
     });
 }
