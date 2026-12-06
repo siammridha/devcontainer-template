@@ -1,0 +1,20 @@
+[package]
+name = "terminal-view"
+version = "0.1.0"
+# The view code is copied from cterm, which uses edition 2021.
+edition = "2021"
+publish.workspace = true
+license = "MIT"
+
+[dependencies]
+terminal-attach = { path = "../terminal-attach" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cterm-core = { git = "https://github.com/KarpelesLab/cterm", rev = "d502d69c6d9e744d17fc1e527d37890f734fee32" }
+cterm-ui = { git = "https://github.com/KarpelesLab/cterm", rev = "d502d69c6d9e744d17fc1e527d37890f734fee32" }
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-app-kit.workspace = true
+dispatch2 = "0.3"
+parking_lot = "0.12"
+log = "0.4"

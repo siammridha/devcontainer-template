@@ -1,0 +1,7 @@
+[tasks.claude]
+cmd  = "claude"
+icon = "sparkle"
+
+[tasks.server]
+cmd  = "python3 -m http.server 8080"
+icon = "server"
