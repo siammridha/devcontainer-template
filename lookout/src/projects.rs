@@ -16,7 +16,27 @@ impl Project {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.path.display().to_string())
     }
+
+    pub fn color_index(&self) -> usize {
+        let hash = self.name().bytes().fold(0x811c_9dc5_u32, |h, b| {
+            (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+        });
+        hash as usize % PROJECT_COLORS.len()
+    }
+
+    pub fn short_path(&self, home: &Path) -> String {
+        match self.path.strip_prefix(home) {
+            Ok(_) if home.as_os_str().is_empty() => self.path.display().to_string(),
+            Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+            Ok(rest) => format!("~/{}", rest.display()),
+            _ => self.path.display().to_string(),
+        }
+    }
 }
+
+pub const PROJECT_COLORS: [u32; 8] = [
+    0xe8590c, 0x7c5cff, 0x2f9e44, 0x1c7ed6, 0xd6336c, 0xf08c00, 0x0ca678, 0xae3ec9,
+];
 
 pub fn default_folder(home: &Path) -> PathBuf {
     home.join("Library/Application Support/Lookout")
@@ -85,6 +105,43 @@ mod tests {
         fs::create_dir_all(dir.join(".devcontainer")).unwrap();
         fs::write(dir.join(".devcontainer/devcontainer.json"), "{}").unwrap();
         dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn the_color_comes_from_the_folder_name() {
+        let color = |p: &str| {
+            Project {
+                path: PathBuf::from(p),
+            }
+            .color_index()
+        };
+        assert_eq!(color("/code/acme-api"), 2);
+        assert_eq!(color("/elsewhere/acme-api"), 2);
+        assert_eq!(color("/code/fixture-b"), 5);
+        assert!(["a", "bb", "ccc", "dddd", ""].iter().all(|n| color(n) < 8));
+    }
+
+    #[test]
+    fn the_home_folder_shows_as_a_tilde() {
+        let project = Project {
+            path: PathBuf::from("/Users/me/code/acme-api"),
+        };
+        assert_eq!(
+            project.short_path(Path::new("/Users/me")),
+            "~/code/acme-api"
+        );
+        assert_eq!(
+            project.short_path(Path::new("/Users/other")),
+            "/Users/me/code/acme-api"
+        );
+        assert_eq!(project.short_path(Path::new("")), "/Users/me/code/acme-api");
+        assert_eq!(
+            Project {
+                path: PathBuf::from("/Users/me"),
+            }
+            .short_path(Path::new("/Users/me")),
+            "~"
+        );
     }
 
     #[test]

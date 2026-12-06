@@ -1,6 +1,7 @@
 mod list_view;
 mod project_window;
 mod projects_window;
+mod style;
 mod terminal_window;
 
 use std::cell::{Cell, RefCell};
@@ -13,12 +14,9 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAppearance, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationDelegate, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSStackView,
-    NSUserInterfaceLayoutOrientation, NSView,
+    NSApplicationDelegate, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel,
 };
-use objc2_foundation::{
-    NSArray, NSEdgeInsets, NSNotification, NSPoint, NSSize, NSString, NSUserDefaults,
-};
+use objc2_foundation::{NSNotification, NSPoint, NSSize, NSString, NSUserDefaults};
 
 use lookout::container::Cmd;
 use lookout::env::{child_path, login_shell_path};
@@ -128,6 +126,9 @@ pub fn run() {
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua });
     app.setAppearance(dark.as_deref());
+    if let Some(image) = style::dock_image(mtm) {
+        unsafe { app.setApplicationIconImage(Some(&image)) };
+    }
 
     load_project_list(mtm, &home);
 
@@ -328,23 +329,6 @@ pub fn choose_folder(mtm: MainThreadMarker, prompt: &str) -> Option<PathBuf> {
     }
     let url = panel.URLs().firstObject()?;
     url.path().map(|p| PathBuf::from(p.to_string()))
-}
-
-pub fn stack(
-    mtm: MainThreadMarker,
-    orientation: NSUserInterfaceLayoutOrientation,
-    views: &[&NSView],
-    inset: f64,
-) -> Retained<NSStackView> {
-    let stack = NSStackView::stackViewWithViews(&NSArray::from_slice(views), mtm);
-    stack.setOrientation(orientation);
-    stack.setEdgeInsets(NSEdgeInsets {
-        top: inset,
-        left: inset,
-        bottom: inset,
-        right: inset,
-    });
-    stack
 }
 
 fn main_menu(mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
