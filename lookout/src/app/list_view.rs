@@ -2,8 +2,8 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
-    NSFont, NSFontWeightSemibold, NSImageScaling, NSImageView, NSLayoutYAxisAnchor, NSScrollView,
-    NSTextAlignment, NSTextField, NSView,
+    NSFont, NSFontWeightSemibold, NSLayoutYAxisAnchor, NSScrollView, NSTextAlignment, NSTextField,
+    NSView,
 };
 use objc2_foundation::{NSRect, NSString};
 
@@ -11,7 +11,7 @@ use lookout::lists::{Body, Primary, Row, Tag};
 
 use super::style::{
     DIM, FlatButton, GREEN, INK, Kind, LINE, Panel, RED, TAG_GRAY, TILE, WIN, add, at_most, eq,
-    fill_width, hex, hex_alpha, icon, panel, shrinks, size, text,
+    fill_width, hex, hex_alpha, panel, shrinks, size, symbol_view, text,
 };
 
 const BAR_HEIGHT: f64 = 40.0;
@@ -122,11 +122,8 @@ fn row_view(mtm: MainThreadMarker, row: &Row, index: usize, target: &AnyObject) 
     size(&tile, 30.0, 30.0);
     eq(&tile.leadingAnchor(), &view.leadingAnchor(), 14.0);
     eq(&tile.centerYAnchor(), &view.topAnchor(), ROW_MIDDLE);
-    let image = NSImageView::imageViewWithImage(&icon(row.symbol, &row.name), mtm);
-    image.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-    image.setContentTintColor(Some(&hex(DIM)));
+    let image = symbol_view(mtm, row.symbol, DIM, 18.0, 30.0);
     add(&tile, &image);
-    size(&image, 18.0, 18.0);
     eq(&image.centerXAnchor(), &tile.centerXAnchor(), 0.0);
     eq(&image.centerYAnchor(), &tile.centerYAnchor(), 0.0);
 

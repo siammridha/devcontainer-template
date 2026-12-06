@@ -8,14 +8,14 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSControl, NSEvent, NSFont, NSGradient,
-    NSImage, NSImageScaling, NSImageView, NSLayoutAnchor, NSLayoutConstraintOrientation,
-    NSLineBreakMode, NSLineCapStyle, NSLineJoinStyle, NSTextField, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSWindow,
+    NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLayoutAnchor,
+    NSLayoutConstraintOrientation, NSLineBreakMode, NSLineCapStyle, NSLineJoinStyle, NSTextField,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
 pub const WIN: u32 = 0x0c0c0d;
-pub const SIDE: u32 = 0x121214;
 pub const TB: u32 = 0x18181a;
 pub const LINE: u32 = 0x2a2a2e;
 pub const INK: u32 = 0xececf0;
@@ -28,6 +28,8 @@ pub const TAG_GRAY: u32 = 0x38383c;
 pub const BUTTON_FILL: u32 = 0x3a3a3e;
 pub const TILE: u32 = 0x1c1c1f;
 pub const WHITE: u32 = 0xffffff;
+
+const BUTTON_ICON: f64 = 16.0;
 
 pub fn hex(rgb: u32) -> Retained<NSColor> {
     hex_alpha(rgb, 1.0)
@@ -238,15 +240,9 @@ impl FlatButton {
     ) -> Retained<Self> {
         let image = match kind {
             Kind::Plain => None,
-            Kind::Primary => Some(("play.fill", WHITE)),
-            Kind::Icon(symbol) => Some((symbol, DIM)),
-        }
-        .map(|(symbol, color)| {
-            let view = NSImageView::imageViewWithImage(&icon(symbol, title), mtm);
-            view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-            view.setContentTintColor(Some(&hex(color)));
-            view
-        });
+            Kind::Primary => Some(symbol_view(mtm, "play.fill", WHITE, 11.0, 14.0)),
+            Kind::Icon(symbol) => Some(symbol_view(mtm, symbol, DIM, BUTTON_ICON, 26.0)),
+        };
         let this = Self::alloc(mtm).set_ivars(ButtonIvars {
             kind,
             hover: Cell::new(false),
@@ -265,7 +261,6 @@ impl FlatButton {
             size(&this, 26.0, 26.0);
             if let Some(image) = &image {
                 add(&this, image);
-                size(image, 14.0, 14.0);
                 eq(&image.centerXAnchor(), &this.centerXAnchor(), 0.0);
                 eq(&image.centerYAnchor(), &this.centerYAnchor(), 0.0);
             }
@@ -282,7 +277,6 @@ impl FlatButton {
         match &image {
             Some(image) => {
                 add(&this, image);
-                size(image, 14.0, 14.0);
                 eq(&image.leadingAnchor(), &this.leadingAnchor(), 9.0);
                 eq(&image.centerYAnchor(), &this.centerYAnchor(), 0.0);
                 eq(&label.leadingAnchor(), &image.trailingAnchor(), 4.0);
@@ -304,7 +298,7 @@ impl FlatButton {
 
     pub fn set_symbol(&self, symbol: &str, tip: &str) {
         if let Some(image) = &self.ivars().icon {
-            image.setImage(Some(&icon(symbol, tip)));
+            image.setImage(Some(&sized_icon(symbol, tip, BUTTON_ICON)));
         }
         self.setToolTip(Some(&NSString::from_str(tip)));
     }
@@ -598,17 +592,36 @@ pub fn shrinks(label: &NSTextField) {
     );
 }
 
+// Scaling a symbol into a box draws it smaller than its point size, so it is drawn at size and centered.
 pub fn symbol_view(
     mtm: MainThreadMarker,
     symbol: &str,
     color: u32,
+    point: f64,
     side: f64,
 ) -> Retained<NSImageView> {
-    let image = NSImageView::imageViewWithImage(&icon(symbol, symbol), mtm);
-    image.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+    let image = NSImageView::imageViewWithImage(&sized_icon(symbol, symbol, point), mtm);
+    image.setImageScaling(NSImageScaling::ScaleNone);
     image.setContentTintColor(Some(&hex(color)));
     size(&image, side, side);
     image
+}
+
+fn sized_icon(symbol: &str, description: &str, point: f64) -> Retained<NSImage> {
+    let image = icon(symbol, description);
+    let config = NSImageSymbolConfiguration::configurationWithPointSize_weight(point, 0.0);
+    image.imageWithSymbolConfiguration(&config).unwrap_or(image)
+}
+
+pub fn frosted(
+    mtm: MainThreadMarker,
+    material: NSVisualEffectMaterial,
+) -> Retained<NSVisualEffectView> {
+    let view = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), NSRect::ZERO);
+    view.setMaterial(material);
+    view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    view.setState(NSVisualEffectState::FollowsWindowActiveState);
+    view
 }
 
 pub fn icon(symbol: &str, description: &str) -> Retained<NSImage> {

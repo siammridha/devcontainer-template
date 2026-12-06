@@ -6,7 +6,8 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSBackingStoreType, NSControl, NSFont, NSFontWeightSemibold, NSImageView, NSLayoutConstraint,
-    NSScreen, NSTextField, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSScreen, NSTextField, NSView, NSVisualEffectMaterial, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize, NSString, ns_string};
 
@@ -21,8 +22,9 @@ use lookout::sessions::{self, Sessions, next_shell_name};
 use lookout::tasks::{self, Task};
 
 use super::style::{
-    ACC, AMBER, DIM, FlatButton, GREEN, INK, Kind, Panel, RED, RowControl, SIDE, WIN, add, at_most,
-    dot, dress, eq, fill, fill_width, height_of, hex, line, panel, shrinks, symbol_view, text,
+    ACC, AMBER, DIM, FlatButton, GREEN, INK, Kind, Panel, RED, RowControl, WHITE, WIN, add,
+    at_most, dot, eq, fill, fill_width, frosted, height_of, hex, hex_alpha, line, panel, shrinks,
+    symbol_view, text,
 };
 use super::{in_background, list_view, open_terminal, terminal_open};
 
@@ -177,7 +179,8 @@ impl ProjectWindow {
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
             | NSWindowStyleMask::Miniaturizable
-            | NSWindowStyleMask::Resizable;
+            | NSWindowStyleMask::Resizable
+            | NSWindowStyleMask::FullSizeContentView;
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
                 NSWindow::alloc(mtm),
@@ -192,9 +195,27 @@ impl ProjectWindow {
             "Lookout — {}",
             project.name()
         )));
-        let body = dress(mtm, &window, WIN);
+        window.setTitlebarAppearsTransparent(true);
+        let root = panel(mtm, None, 0.0);
+        window.setContentView(Some(&root));
+        let titlebar_height = root.bounds().size.height - window.contentLayoutRect().size.height;
+        let titlebar = frosted(mtm, NSVisualEffectMaterial::Titlebar);
+        add(&root, &titlebar);
+        fill_width(&titlebar, &root);
+        eq(&titlebar.topAnchor(), &root.topAnchor(), 0.0);
+        height_of(&titlebar, titlebar_height);
+        let titlebar_line = line(mtm);
+        root.addSubview(&titlebar_line);
+        fill_width(&titlebar_line, &root);
+        eq(&titlebar_line.topAnchor(), &titlebar.bottomAnchor(), 0.0);
+        height_of(&titlebar_line, 1.0);
+        let body = panel(mtm, None, 0.0);
+        add(&root, &body);
+        fill_width(&body, &root);
+        eq(&body.topAnchor(), &titlebar_line.bottomAnchor(), 0.0);
+        eq(&body.bottomAnchor(), &root.bottomAnchor(), 0.0);
 
-        let sidebar = panel(mtm, Some(hex(SIDE)), 0.0);
+        let sidebar = frosted(mtm, NSVisualEffectMaterial::Sidebar);
         add(&body, &sidebar);
         eq(&sidebar.leadingAnchor(), &body.leadingAnchor(), 0.0);
         eq(&sidebar.topAnchor(), &body.topAnchor(), 0.0);
@@ -203,8 +224,8 @@ impl ProjectWindow {
             .widthAnchor()
             .constraintEqualToConstant(SIDEBAR_WIDTH)
             .setActive(true);
-        let divider = line(mtm);
-        body.addSubview(&divider);
+        let divider = panel(mtm, Some(hex_alpha(WHITE, 0.1)), 0.0);
+        add(&body, &divider);
         eq(&divider.leadingAnchor(), &sidebar.trailingAnchor(), 0.0);
         eq(&divider.topAnchor(), &body.topAnchor(), 0.0);
         eq(&divider.bottomAnchor(), &body.bottomAnchor(), 0.0);
@@ -212,7 +233,7 @@ impl ProjectWindow {
             .widthAnchor()
             .constraintEqualToConstant(1.0)
             .setActive(true);
-        let pane = panel(mtm, None, 0.0);
+        let pane = panel(mtm, Some(hex(WIN)), 0.0);
         add(&body, &pane);
         eq(&pane.leadingAnchor(), &divider.trailingAnchor(), 0.0);
         eq(&pane.trailingAnchor(), &body.trailingAnchor(), 0.0);
@@ -290,7 +311,7 @@ impl ProjectWindow {
                 eq(&row.leadingAnchor(), &sidebar.leadingAnchor(), 6.0);
                 eq(&sidebar.trailingAnchor(), &row.trailingAnchor(), 6.0);
                 height_of(&row, 28.0);
-                let icon = symbol_view(mtm, symbol, DIM, 14.0);
+                let icon = symbol_view(mtm, symbol, DIM, 16.0, 18.0);
                 add(&row, &icon);
                 eq(&icon.leadingAnchor(), &row.leadingAnchor(), 8.0);
                 eq(&icon.centerYAnchor(), &row.centerYAnchor(), 0.0);

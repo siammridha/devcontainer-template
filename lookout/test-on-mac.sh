@@ -80,8 +80,8 @@ ask "Each project row has a colored dot, the bold name, the folder in gray mono 
 do_this "Click ⋯ on a project row."
 ask "A menu with Remove and a trash icon opens under the ⋯ button (press Escape to close it)"
 ask "The bottom of the Projects window has a line on top and Open Project… on the right"
-ask "The fixture window is narrow and tall like the demo, with a fixed dark sidebar, a thin line next to it, and Sessions selected in blue"
-ask "The sidebar top shows the round status dot, the bold name, Rebuild and Start/Stop as gray icons that light up on hover, and the gray mono status line"
+ask "The fixture window is narrow and tall like the demo; its title bar and sidebar are frosted glass (the desktop shows through blurred), with a thin line next to the sidebar and Sessions selected in blue"
+ask "The sidebar top shows the round status dot, the bold name, Rebuild and Start/Stop as gray icons that light up on hover, and the gray mono status line; the sidebar icons are clearly sized, not tiny, and evenly spaced"
 do_this "Click Files in the sidebar, then Ports."
 ask "Each shows its name in the bar and \"Not built yet\" with the milestone that builds it; sidebar items light up on hover"
 do_this "Click Sessions in the sidebar again."
@@ -96,7 +96,7 @@ ask "ticker turns to a green running tag, a green dot shows on its icon, and its
 check "the ticker session runs in the container" 'has_session ticker'
 do_this "Click Open on ticker."
 ask "A window \"fixture: ticker — abduco — while true; do date; sleep 5; done\" opens and prints the date every 5 seconds"
-ask "The terminal is black with light gray SF Mono text, a small black margin around the text, and lines spaced like the demo terminal"
+ask "The terminal is black with the terminal's default text color (Claude Code is not tinted) in SF Mono, a small black margin around the text, and lines spaced like the demo terminal"
 do_this "Close the ticker window."
 check "the ticker session still runs after its window closed" 'has_session ticker'
 do_this "Click Open on ticker again."
