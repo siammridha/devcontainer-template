@@ -42,7 +42,18 @@ pub fn build(
         INK,
     );
     add(&bar, &name);
-    eq(&name.leadingAnchor(), &bar.leadingAnchor(), 10.0);
+    let sidebar = FlatButton::new(
+        mtm,
+        Kind::Icon("sidebar.left"),
+        "Toggle sidebar",
+        sel!(toggleSidebar:),
+        0,
+        Some(target),
+    );
+    add(&bar, &sidebar);
+    eq(&sidebar.leadingAnchor(), &bar.leadingAnchor(), 10.0);
+    eq(&sidebar.centerYAnchor(), &bar.centerYAnchor(), 0.0);
+    eq(&name.leadingAnchor(), &sidebar.trailingAnchor(), 8.0);
     eq(&name.centerYAnchor(), &bar.centerYAnchor(), 0.0);
     if new_terminal {
         let button = FlatButton::new(

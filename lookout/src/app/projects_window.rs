@@ -5,8 +5,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBackingStoreType, NSControl, NSFont, NSLayoutConstraint, NSMenu, NSMenuItem, NSScrollView,
-    NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSBackingStoreType, NSControl, NSFont, NSLayoutConstraint, NSMenu, NSMenuItem, NSScreen,
+    NSScrollView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize, ns_string};
 
@@ -83,6 +83,10 @@ define_class!(
                 )
             };
             item.setImage(Some(&icon("trash", "Remove")));
+            // macOS 27 hides menu item images unless asked; NSMenuItemImageVisibilityVisible is 1.
+            if item.respondsToSelector(sel!(setPreferredImageVisibility:)) {
+                let _: () = unsafe { msg_send![&item, setPreferredImageVisibility: 1isize] };
+            }
             item.setTag(button.tag());
             unsafe { item.setTarget(Some(self)) };
             menu.addItem(&item);
@@ -104,7 +108,11 @@ define_class!(
 
 impl ProjectsWindow {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(520.0, 400.0));
+        let screen = NSScreen::mainScreen(mtm).map_or(f64::MAX, |s| s.visibleFrame().size.height);
+        let frame = NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(520.0, 800.0_f64.min(screen - 28.0)),
+        );
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
             | NSWindowStyleMask::Miniaturizable

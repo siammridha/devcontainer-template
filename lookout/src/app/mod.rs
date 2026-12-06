@@ -63,13 +63,9 @@ define_class!(
         }
 
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
-        fn should_handle_reopen(&self, app: &NSApplication, _has_visible_windows: bool) -> bool {
-            // The flag counts minimized windows as visible, and returning true unminimizes one.
-            let any_visible = app.windows().iter().any(|w| w.isVisible());
-            if !any_visible {
-                show_projects(self.mtm());
-            }
-            any_visible
+        fn should_handle_reopen(&self, _app: &NSApplication, _has_visible_windows: bool) -> bool {
+            show_projects(self.mtm());
+            false
         }
     }
 

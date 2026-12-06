@@ -17,6 +17,7 @@ use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
 pub const WIN: u32 = 0x0c0c0d;
 pub const TB: u32 = 0x18181a;
+pub const GLASS: u32 = 0x0e0e10;
 pub const LINE: u32 = 0x2a2a2e;
 pub const INK: u32 = 0xececf0;
 pub const DIM: u32 = 0x9a9aa0;

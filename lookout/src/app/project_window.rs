@@ -2,12 +2,12 @@ use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSBackingStoreType, NSControl, NSFont, NSFontWeightSemibold, NSImageView, NSLayoutConstraint,
-    NSScreen, NSTextField, NSView, NSVisualEffectMaterial, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask,
+    NSScreen, NSTextField, NSView, NSVisualEffectMaterial, NSVisualEffectView, NSWindow,
+    NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize, NSString, ns_string};
 
@@ -22,9 +22,9 @@ use lookout::sessions::{self, Sessions, next_shell_name};
 use lookout::tasks::{self, Task};
 
 use super::style::{
-    ACC, AMBER, DIM, FlatButton, GREEN, INK, Kind, Panel, RED, RowControl, WHITE, WIN, add,
+    ACC, AMBER, DIM, FlatButton, GLASS, GREEN, INK, Kind, Panel, RED, RowControl, WHITE, WIN, add,
     at_most, dot, eq, fill, fill_width, frosted, height_of, hex, hex_alpha, line, panel, shrinks,
-    symbol_view, text,
+    size, symbol_view, text,
 };
 use super::{in_background, list_view, open_terminal, terminal_open};
 
@@ -41,6 +41,7 @@ const VIEWS: [(&str, &str, u8); 6] = [
 ];
 const SESSIONS: usize = 3;
 const SIDEBAR_WIDTH: f64 = 196.0;
+const RAIL_WIDTH: f64 = 46.0;
 
 struct NavItem {
     row: Retained<RowControl>,
@@ -60,6 +61,16 @@ pub struct Ivars {
     toggle: Retained<FlatButton>,
     rebuild: Retained<FlatButton>,
     nav: Vec<NavItem>,
+    sidebar: Retained<NSVisualEffectView>,
+    rail: Retained<NSVisualEffectView>,
+    sidebar_shown: Retained<NSLayoutConstraint>,
+    sidebar_hidden: Retained<NSLayoutConstraint>,
+    rail_container: Retained<RowControl>,
+    rail_dot: Retained<Panel>,
+    rail_views: Vec<(Retained<RowControl>, Retained<NSImageView>)>,
+    rail_new: Retained<RowControl>,
+    rail_new_shown: Retained<NSLayoutConstraint>,
+    rail_new_hidden: Retained<NSLayoutConstraint>,
     selected: Cell<usize>,
     detail_box: Retained<Panel>,
     list: RefCell<Option<Retained<NSView>>>,
@@ -158,6 +169,15 @@ define_class!(
             }
         }
 
+        #[unsafe(method(toggleSidebar:))]
+        fn toggle_sidebar(&self, _sender: Option<&AnyObject>) {
+            let ivars = self.ivars();
+            let show = ivars.sidebar.isHidden();
+            ivars.sidebar.setHidden(!show);
+            ivars.rail.setHidden(show);
+            swap(&ivars.sidebar_shown, &ivars.sidebar_hidden, show);
+        }
+
         #[unsafe(method(stopRow:))]
         fn stop_row(&self, sender: Option<&NSControl>) {
             let Some(row) = self.row(sender) else { return };
@@ -224,9 +244,24 @@ impl ProjectWindow {
             .widthAnchor()
             .constraintEqualToConstant(SIDEBAR_WIDTH)
             .setActive(true);
+        let rail = frosted(mtm, NSVisualEffectMaterial::Sidebar);
+        add(&body, &rail);
+        eq(&rail.leadingAnchor(), &body.leadingAnchor(), 0.0);
+        eq(&rail.topAnchor(), &body.topAnchor(), 0.0);
+        eq(&rail.bottomAnchor(), &body.bottomAnchor(), 0.0);
+        rail.widthAnchor()
+            .constraintEqualToConstant(RAIL_WIDTH)
+            .setActive(true);
+        rail.setHidden(true);
         let divider = panel(mtm, Some(hex_alpha(WHITE, 0.1)), 0.0);
         add(&body, &divider);
-        eq(&divider.leadingAnchor(), &sidebar.trailingAnchor(), 0.0);
+        let sidebar_shown = divider
+            .leadingAnchor()
+            .constraintEqualToAnchor(&sidebar.trailingAnchor());
+        let sidebar_hidden = divider
+            .leadingAnchor()
+            .constraintEqualToAnchor(&rail.trailingAnchor());
+        sidebar_shown.setActive(true);
         eq(&divider.topAnchor(), &body.topAnchor(), 0.0);
         eq(&divider.bottomAnchor(), &body.bottomAnchor(), 0.0);
         divider
@@ -327,6 +362,63 @@ impl ProjectWindow {
             })
             .collect();
 
+        let rail_button = |click: Sel, tag: usize, symbol: &str, tip: &str| {
+            let button = RowControl::new(mtm, 0.08, 8.0, Some(click), None, tag, None);
+            add(&rail, &button);
+            size(&button, 34.0, 34.0);
+            eq(&button.centerXAnchor(), &rail.centerXAnchor(), 0.0);
+            button.setToolTip(Some(&NSString::from_str(tip)));
+            let icon = symbol_view(mtm, symbol, DIM, 17.0, 34.0);
+            add(&button, &icon);
+            eq(&icon.centerXAnchor(), &button.centerXAnchor(), 0.0);
+            eq(&icon.centerYAnchor(), &button.centerYAnchor(), 0.0);
+            (button, icon)
+        };
+        let (rail_container, _) = rail_button(sel!(toggleSidebar:), 0, "shippingbox", "");
+        eq(&rail_container.topAnchor(), &rail.topAnchor(), 6.0);
+        let ring = panel(mtm, Some(hex(GLASS)), 5.5);
+        add(&rail_container, &ring);
+        size(&ring, 11.0, 11.0);
+        eq(
+            &rail_container.trailingAnchor(),
+            &ring.trailingAnchor(),
+            3.0,
+        );
+        eq(&rail_container.bottomAnchor(), &ring.bottomAnchor(), 3.0);
+        let rail_dot = dot(mtm, DIM, 7.0);
+        add(&ring, &rail_dot);
+        eq(&rail_dot.centerXAnchor(), &ring.centerXAnchor(), 0.0);
+        eq(&rail_dot.centerYAnchor(), &ring.centerYAnchor(), 0.0);
+        let rail_line = line(mtm);
+        rail.addSubview(&rail_line);
+        size(&rail_line, 22.0, 1.0);
+        eq(&rail_line.centerXAnchor(), &rail.centerXAnchor(), 0.0);
+        eq(&rail_line.topAnchor(), &rail_container.bottomAnchor(), 7.0);
+        let (rail_new, _) = rail_button(sel!(newTerminal:), 0, "plus", "New terminal");
+        rail_new.setHidden(true);
+        let mut top = rail_line.bottomAnchor();
+        let mut gap = 7.0;
+        let rail_views: Vec<_> = VIEWS
+            .iter()
+            .enumerate()
+            .map(|(i, (title, symbol, _))| {
+                let (button, icon) = rail_button(sel!(selectView:), i, symbol, title);
+                if i != SESSIONS + 1 {
+                    eq(&button.topAnchor(), &top, gap);
+                }
+                top = button.bottomAnchor();
+                gap = 2.0;
+                (button, icon)
+            })
+            .collect();
+        let after_sessions = rail_views[SESSIONS].0.bottomAnchor();
+        let tasks_top = rail_views[SESSIONS + 1].0.topAnchor();
+        eq(&rail_new.topAnchor(), &after_sessions, 2.0);
+        let rail_new_shown =
+            tasks_top.constraintEqualToAnchor_constant(&rail_new.bottomAnchor(), 2.0);
+        let rail_new_hidden = tasks_top.constraintEqualToAnchor_constant(&after_sessions, 2.0);
+        rail_new_hidden.setActive(true);
+
         let error_strip = panel(mtm, Some(hex(WIN)), 0.0);
         add(&pane, &error_strip);
         fill_width(&error_strip, &pane);
@@ -379,6 +471,16 @@ impl ProjectWindow {
             toggle,
             rebuild,
             nav,
+            sidebar,
+            rail,
+            sidebar_shown,
+            sidebar_hidden,
+            rail_container,
+            rail_dot,
+            rail_views,
+            rail_new,
+            rail_new_shown,
+            rail_new_hidden,
             selected: Cell::new(SESSIONS),
             detail_box,
             list: RefCell::new(None),
@@ -396,7 +498,9 @@ impl ProjectWindow {
         let ivars = this.ivars();
         let controls = [&**ivars.toggle, &**ivars.rebuild]
             .into_iter()
-            .chain(ivars.nav.iter().map(|item| -> &NSControl { &item.row }));
+            .chain(ivars.nav.iter().map(|item| -> &NSControl { &item.row }))
+            .chain(ivars.rail_views.iter().map(|(b, _)| -> &NSControl { b }))
+            .chain([&**ivars.rail_container, &**ivars.rail_new]);
         for control in controls {
             unsafe { control.setTarget(Some(&this)) };
         }
@@ -405,7 +509,8 @@ impl ProjectWindow {
             .setDelegate(Some(ProtocolObject::from_ref(&*this)));
         this.select(SESSIONS);
         this.apply_state();
-        ivars.window.setContentMinSize(NSSize::new(520.0, 360.0));
+        ivars.window.setContentMinSize(NSSize::new(660.0, 360.0));
+        ivars.window.setContentMaxSize(NSSize::new(660.0, f64::MAX));
         ivars.window.center();
         this
     }
@@ -427,6 +532,10 @@ impl ProjectWindow {
             };
             item.name
                 .setFont(Some(&NSFont::systemFontOfSize_weight(13.0, weight)));
+        }
+        for (i, (button, icon)) in ivars.rail_views.iter().enumerate() {
+            button.set_selected(i == index);
+            icon.setContentTintColor(Some(&hex(if i == index { ACC } else { DIM })));
         }
         self.show_selected_view();
     }
@@ -528,6 +637,16 @@ impl ProjectWindow {
             (None, None) => (DIM, "reading…".to_string()),
         };
         ivars.dot.set_fill(color);
+        ivars.rail_dot.set_fill(color);
+        let up = matches!(state.as_ref(), Some(State::Running { .. }));
+        let tip = if up {
+            "Container running · open sidebar"
+        } else {
+            "Container stopped · open sidebar"
+        };
+        ivars
+            .rail_container
+            .setToolTip(Some(&NSString::from_str(tip)));
         ivars.line.setStringValue(&NSString::from_str(&line));
         let idle = doing.is_none();
         if let Some(state) = state.as_ref() {
@@ -546,12 +665,7 @@ impl ProjectWindow {
             .error_label
             .setStringValue(&NSString::from_str(text.unwrap_or("")));
         ivars.error_strip.setHidden(text.is_none());
-        let (on, off) = match text {
-            Some(_) => (&ivars.error_shown, &ivars.error_hidden),
-            None => (&ivars.error_hidden, &ivars.error_shown),
-        };
-        off.setActive(false);
-        on.setActive(true);
+        swap(&ivars.error_shown, &ivars.error_hidden, text.is_some());
     }
 
     pub fn terminals_changed(&self) {
@@ -627,6 +741,10 @@ impl ProjectWindow {
         };
         let new_terminal =
             name == "Sessions" && running && matches!(&*sessions, Some(Sessions::List(_)));
+        if ivars.rail_new.isHidden() == new_terminal {
+            ivars.rail_new.setHidden(!new_terminal);
+            swap(&ivars.rail_new_shown, &ivars.rail_new_hidden, new_terminal);
+        }
         let shown = (name, new_terminal, body);
         // Rebuilding an unchanged list would reset its scroll position on every refresh.
         if ivars.shown.borrow().as_ref() == Some(&shown) {
@@ -647,4 +765,10 @@ impl ProjectWindow {
         };
         *ivars.list.borrow_mut() = Some(list);
     }
+}
+
+fn swap(on: &NSLayoutConstraint, off: &NSLayoutConstraint, first: bool) {
+    let (on, off) = if first { (on, off) } else { (off, on) };
+    off.setActive(false);
+    on.setActive(true);
 }
