@@ -14,7 +14,7 @@ pub struct Output {
 }
 
 impl Cmd {
-    fn new(program: &str, args: &[&str]) -> Self {
+    pub(crate) fn new(program: &str, args: &[&str]) -> Self {
         Cmd {
             program: program.to_string(),
             args: args.iter().map(|a| a.to_string()).collect(),

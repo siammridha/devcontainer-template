@@ -5,7 +5,6 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 APP="$HERE/build/Lookout.app"
 FIX=$(cd "$HERE/../gate-m0/fixture" && pwd)
-FIX_B=$(cd "$HERE/../gate-m0/fixture-b" && pwd)
 RESULTS="$HERE/build/results.txt"
 FAILED=0
 
@@ -57,56 +56,61 @@ if [ -n "$(app_pid)" ]; then
 	echo "Quit Lookout first, then run this again."
 	exit 1
 fi
-OLD_LIST_FOLDER=$(defaults read local.lookout.Lookout ProjectListFolder 2>/dev/null)
+export PATH="$HOME/.kiri/bin:$PATH"
+has_session() {
+	devcontainer exec --workspace-folder "$FIX" abduco 2>/dev/null | awk -F'\t' '{print $NF}' | grep -qx "$1"
+}
 
-echo "== Projects window"
+echo "== M1 smoke checks"
 open "$APP"
 sleep 3
 check "the app is running" '[ -n "$(app_pid)" ]'
-ask "The Projects window is open and the app is dark"
-do_this "Click Open Project… and add $FIX, then $FIX_B."
-ask "Both projects are in the list, sorted by name"
-do_this "Click Open Project… and pick a folder with no .devcontainer/devcontainer.json, like $HERE."
-ask "An alert says the folder has no devcontainer.json, and the list did not change"
-do_this "Select fixture-b, click Remove, then add $FIX_B again."
-ask "Remove dropped it and adding it back worked"
+do_this "If fixture is not in the Projects window, add $FIX with Open Project…. Double-click fixture and wait for the state."
+ask "The fixture window shows the green dot and a line like \"container 3f2a1b9\" (click Start if it is stopped)"
+do_this "Close the Projects window, then press Command-0."
+ask "Command-0 brings the Projects window back"
+ask "The Lookout menu has Change Project List Location…"
+ask "Kiri: skip this unless you want to stop Kiri; if you do, the line says \"Kiri is not running\" and Start Kiri brings it back"
 
-echo "== Project window"
-do_this "Double-click fixture. Click Changes, then Ports in the sidebar."
-ask "Each sidebar view has an icon: folder, branch, clock, terminal, play, globe"
-ask "A window \"Lookout — fixture\" opens, and the right side names the milestone for each view"
-do_this "Select fixture in the Projects window and click Open."
-ask "The same fixture window came to the front, and no second one opened"
-do_this "In the fixture window, press Command-R and wait for the state."
-ask "The top of the sidebar shows a colored dot, the name, a rebuild icon, a play or stop icon, and a gray line like \"container 3f2a1b9\""
-do_this "Click Stop, then Start, then Rebuild, waiting for each to finish."
-ask "The dot turns orange and the line says \"stopping…\", \"starting…\" or \"rebuilding…\" while it runs, then shows the new state"
+echo "== Tasks"
+do_this "Click Tasks in the sidebar. Open LOOKOUT_DEMO.html next to it and click Tasks there too."
+ask "The bar with \"Tasks\" is at the top of the pane with a thin line under it, and the list starts right under it"
+ask "The Tasks view shows claude, server, ticker and check with their icons, gray commands, a gray stopped tag and a blue Start button with a play icon"
+ask "The rows match the demo: icon in a dark rounded square, bold name with the tag after it, the command under it in mono, the button on the right, a line between rows, and the gray note under the list"
+do_this "Click Start ▶ on ticker."
+ask "ticker turns to a green running tag, a green dot shows on its icon, and its button says Open"
+check "the ticker session runs in the container" 'has_session ticker'
+do_this "Click Open on ticker."
+ask "A window \"fixture: ticker — abduco — while true; do date; sleep 5; done\" opens and prints the date every 5 seconds"
+ask "The terminal is black with light gray SF Mono text, a small black margin around the text, and lines spaced like the demo terminal"
+do_this "Close the ticker window."
+check "the ticker session still runs after its window closed" 'has_session ticker'
+do_this "Click Open on ticker again."
+ask "The window opens again and keeps printing dates"
+do_this "Click Start ▶ on check and wait 5 seconds, then press Command-R in the fixture window."
+ask "check shows a red exited tag, a red dot on its icon and Start again"
+do_this "Click Start on check, wait 5 seconds, then press Command-R."
+ask "check ran again and shows exited again, with no error"
 
-echo "== Project list location"
-LOC="$HERE/build/list-test"
-rm -rf "$LOC" && mkdir -p "$LOC"
-do_this "You do this one: choose Lookout > Change Project List Location… and pick the folder lookout/build/list-test in this repo."
-ask "The list still shows both projects"
-check "the list was copied to the new folder" 'grep -q fixture-b "$LOC/projects.json"'
-do_this "Quit Lookout (Command-Q). The test opens it again."
-check "the app quit" 'wait_for_quit 120'
-open "$APP"
-sleep 3
-ask "The Projects window shows the same two projects"
-LOC2="$HERE/build/list-test-2"
-rm -rf "$LOC2" && mkdir -p "$LOC2"
-printf '["%s"]\n' "$FIX" >"$LOC2/projects.json"
-do_this "Choose Lookout > Change Project List Location… again and pick lookout/build/list-test-2. It already has a list with only fixture."
-ask "The list shows only fixture"
+echo "== Claude"
+do_this "Click Open on claude (Start ▶ first if it says stopped, then Open). Type a short message, select some of the reply and press Command-C, then paste it somewhere."
+ask "Claude runs in the window with colors, typing works and the copied text pastes"
+do_this "Close the Claude window."
+check "the claude session still runs after its window closed" 'has_session claude'
 
-echo "== Dock reopen"
-do_this "Open fixture, then close the Projects window. Minimize the fixture window, then click the Lookout icon in the Dock."
-ask "The Projects window comes back"
-do_this "Unminimize the fixture window, click it, close the Projects window, then press Command-0."
-ask "Command-0 brings the Projects window to the front"
+echo "== Sessions"
+do_this "Click Sessions in the sidebar."
+ask "The Sessions bar is at the top with + New terminal on its right"
+ask "Sessions lists claude, ticker and check with icons; ticker says open (green), claude says detached (gray), check says exited (red); each row has Open or Show and an ×"
+ask "Moving the mouse over Open turns its border blue; over × the × gets a light gray square"
+do_this "Click + New terminal."
+ask "A window \"fixture: shell-1 — abduco — \$SHELL -l\" opens with a shell prompt, a bit right and down from the last terminal window, and typing works"
+ask "The shell-1 row says \$SHELL -l as its command"
+do_this "Click Show on ticker in the Sessions view."
+ask "The open ticker window came to the front, and no second one opened"
 
-echo "== Idle"
-do_this "Leave the fixture window open, click another app so Lookout is not in front, and keep your hands off for 30 seconds."
+echo "== Idle with a terminal open"
+do_this "Leave only the shell-1 window and the fixture window open, click another app so Lookout is not in front, and keep your hands off for 30 seconds."
 pid=$(app_pid)
 # The first top sample has no CPU figure yet; the last one covers the last 10 seconds.
 sample=$(top -l 3 -s 10 -pid "$pid" -stats cpu,idlew | tail -1)
@@ -115,25 +119,19 @@ cpu=$(echo "$sample" | awk '{print $1}')
 wakeups=$(echo "$sample" | awk '{print $2}')
 check "idle CPU is 0.0%" '[ "$cpu" = 0.0 ]'
 check "no idle wakeups" '[ "$wakeups" = 0 ]'
-check "no child processes" '[ -z "$(pgrep -P "$pid")" ]'
 
-echo "== Kiri"
-do_this "Stop Kiri from its menu bar icon (or run \"kiri engine stop\"), then click the fixture window and press Command-R."
-ask "The line says \"Kiri is not running\" and the button says Start Kiri"
-do_this "Click Start Kiri."
-ask "Kiri starts and the line shows the container again"
+echo "== Stop"
+do_this "In the Sessions view, click × on shell-1, ticker, claude and check."
+ask "The shell-1 and ticker windows closed by themselves and the list says No sessions"
+for name in shell-1 ticker claude check; do
+	check "the $name session is gone" '! has_session $name'
+done
+check "no child processes left, not even finished ones" '[ -z "$(ps -ax -o ppid= | awk -v p="$pid" '"'"'$1 == p'"'"')" ]'
 
 echo "== Quit after the last window"
 do_this "Close every Lookout window."
 ask "All windows are closed"
 check "the app quit" 'wait_for_quit'
-
-if [ -n "$OLD_LIST_FOLDER" ]; then
-	defaults write local.lookout.Lookout ProjectListFolder "$OLD_LIST_FOLDER"
-else
-	defaults delete local.lookout.Lookout ProjectListFolder 2>/dev/null
-fi
-rm -rf "$LOC" "$LOC2"
 
 echo
 if [ "$FAILED" -eq 0 ]; then
