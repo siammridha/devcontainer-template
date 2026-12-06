@@ -1,0 +1,634 @@
+use std::cell::{Cell, RefCell};
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObjectProtocol, Sel};
+use objc2::{
+    AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
+    msg_send,
+};
+use objc2_app_kit::{
+    NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSControl, NSEvent, NSFont, NSGradient,
+    NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLayoutAnchor,
+    NSLayoutConstraintOrientation, NSLineBreakMode, NSLineCapStyle, NSLineJoinStyle, NSTextField,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
+};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+
+pub const WIN: u32 = 0x0c0c0d;
+pub const TB: u32 = 0x18181a;
+pub const GLASS: u32 = 0x0e0e10;
+pub const LINE: u32 = 0x2a2a2e;
+pub const INK: u32 = 0xececf0;
+pub const DIM: u32 = 0x9a9aa0;
+pub const ACC: u32 = 0x0a7cff;
+pub const AMBER: u32 = 0xf0b429;
+pub const GREEN: u32 = 0x5fd07a;
+pub const RED: u32 = 0xff6b6b;
+pub const TAG_GRAY: u32 = 0x38383c;
+pub const BUTTON_FILL: u32 = 0x3a3a3e;
+pub const TILE: u32 = 0x1c1c1f;
+pub const WHITE: u32 = 0xffffff;
+
+const BUTTON_ICON: f64 = 16.0;
+
+pub fn hex(rgb: u32) -> Retained<NSColor> {
+    hex_alpha(rgb, 1.0)
+}
+
+pub fn hex_alpha(rgb: u32, alpha: f64) -> Retained<NSColor> {
+    let part = |shift: u32| f64::from((rgb >> shift) & 0xff) / 255.0;
+    NSColor::colorWithSRGBRed_green_blue_alpha(part(16), part(8), part(0), alpha)
+}
+
+fn rounded(bounds: NSRect, fill: Option<&NSColor>, border: Option<&NSColor>, radius: f64) {
+    let rect = match border {
+        Some(_) => NSRect::new(
+            NSPoint::new(bounds.origin.x + 0.5, bounds.origin.y + 0.5),
+            NSSize::new(bounds.size.width - 1.0, bounds.size.height - 1.0),
+        ),
+        None => bounds,
+    };
+    let r = if border.is_some() {
+        radius - 0.5
+    } else {
+        radius
+    };
+    let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, r, r);
+    if let Some(fill) = fill {
+        fill.setFill();
+        path.fill();
+    }
+    if let Some(border) = border {
+        border.setStroke();
+        path.setLineWidth(1.0);
+        path.stroke();
+    }
+}
+
+fn inside(view: &NSView, event: &NSEvent) -> bool {
+    let p = view.convertPoint_fromView(event.locationInWindow(), None);
+    let b = view.bounds();
+    p.x >= 0.0 && p.x < b.size.width && p.y >= 0.0 && p.y < b.size.height
+}
+
+fn in_frame(view: &NSView, point: NSPoint) -> bool {
+    let f = view.frame();
+    point.x >= f.origin.x
+        && point.x < f.origin.x + f.size.width
+        && point.y >= f.origin.y
+        && point.y < f.origin.y + f.size.height
+}
+
+fn redraw(view: &NSView) {
+    view.setNeedsDisplay(true);
+}
+
+fn track_hover(view: &NSView) {
+    let area = unsafe {
+        NSTrackingArea::initWithRect_options_owner_userInfo(
+            NSTrackingArea::alloc(),
+            NSRect::ZERO,
+            NSTrackingAreaOptions::MouseEnteredAndExited
+                | NSTrackingAreaOptions::ActiveInActiveApp
+                | NSTrackingAreaOptions::InVisibleRect,
+            Some(view),
+            None,
+        )
+    };
+    view.addTrackingArea(&area);
+}
+
+pub struct PanelIvars {
+    fill: RefCell<Option<Retained<NSColor>>>,
+    radius: f64,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LookoutPanel"]
+    #[ivars = PanelIvars]
+    pub struct Panel;
+
+    impl Panel {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let ivars = self.ivars();
+            rounded(self.bounds(), ivars.fill.borrow().as_deref(), None, ivars.radius);
+        }
+    }
+);
+
+pub fn panel(
+    mtm: MainThreadMarker,
+    fill: Option<Retained<NSColor>>,
+    radius: f64,
+) -> Retained<Panel> {
+    let this = Panel::alloc(mtm).set_ivars(PanelIvars {
+        fill: RefCell::new(fill),
+        radius,
+    });
+    unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] }
+}
+
+impl Panel {
+    pub fn set_fill(&self, color: u32) {
+        self.ivars().fill.replace(Some(hex(color)));
+        self.setNeedsDisplay(true);
+    }
+}
+
+pub fn dot(mtm: MainThreadMarker, color: u32, diameter: f64) -> Retained<Panel> {
+    let view = panel(mtm, Some(hex(color)), diameter / 2.0);
+    size(&view, diameter, diameter);
+    view
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Plain,
+    Primary,
+    Icon(&'static str),
+}
+
+pub struct ButtonIvars {
+    kind: Kind,
+    hover: Cell<bool>,
+    icon: Option<Retained<NSImageView>>,
+}
+
+define_class!(
+    #[unsafe(super(NSControl, NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LookoutFlatButton"]
+    #[ivars = ButtonIvars]
+    pub struct FlatButton;
+
+    impl FlatButton {
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let ivars = self.ivars();
+            let hover = ivars.hover.get() && self.isEnabled();
+            let bounds = self.bounds();
+            match ivars.kind {
+                Kind::Plain => {
+                    let border = hex(if hover { ACC } else { LINE });
+                    rounded(bounds, Some(&hex(BUTTON_FILL)), Some(&border), 6.0);
+                }
+                Kind::Primary => rounded(bounds, Some(&hex(ACC)), Some(&hex(ACC)), 6.0),
+                Kind::Icon(_) if hover => {
+                    rounded(bounds, Some(&hex_alpha(WHITE, 0.1)), None, 6.0);
+                }
+                Kind::Icon(_) => {}
+            }
+        }
+
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> *mut NSView {
+            if in_frame(self, point) {
+                let view: &NSView = self;
+                view as *const NSView as *mut NSView
+            } else {
+                std::ptr::null_mut()
+            }
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        // Without a mouseDown: override the mouseUp: goes to another view.
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _event: &NSEvent) {}
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            if inside(self, event) && self.isEnabled() {
+                // The action can rebuild the view and free this button before it returns.
+                let _keep = self.retain();
+                let target = self.target();
+                unsafe { self.sendAction_to(self.action(), target.as_deref()) };
+            }
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            self.set_hover(true);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.set_hover(false);
+        }
+    }
+);
+
+impl FlatButton {
+    pub fn new(
+        mtm: MainThreadMarker,
+        kind: Kind,
+        title: &str,
+        action: Sel,
+        tag: usize,
+        target: Option<&AnyObject>,
+    ) -> Retained<Self> {
+        let image = match kind {
+            Kind::Plain => None,
+            Kind::Primary => Some(symbol_view(mtm, "play.fill", WHITE, 11.0, 14.0)),
+            Kind::Icon(symbol) => Some(symbol_view(mtm, symbol, DIM, BUTTON_ICON, 26.0)),
+        };
+        let this = Self::alloc(mtm).set_ivars(ButtonIvars {
+            kind,
+            hover: Cell::new(false),
+            icon: image.clone(),
+        });
+        let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        unsafe {
+            this.setTarget(target);
+            this.setAction(Some(action));
+        }
+        this.setTag(tag as isize);
+        track_hover(&this);
+
+        if let Kind::Icon(_) = kind {
+            this.setToolTip(Some(&NSString::from_str(title)));
+            size(&this, 26.0, 26.0);
+            if let Some(image) = &image {
+                add(&this, image);
+                eq(&image.centerXAnchor(), &this.centerXAnchor(), 0.0);
+                eq(&image.centerYAnchor(), &this.centerYAnchor(), 0.0);
+            }
+            return this;
+        }
+        let color = if kind == Kind::Primary { WHITE } else { INK };
+        let label = text(mtm, title, NSFont::systemFontOfSize(12.0), color);
+        add(&this, &label);
+        this.heightAnchor()
+            .constraintEqualToConstant(21.0)
+            .setActive(true);
+        eq(&label.centerYAnchor(), &this.centerYAnchor(), 0.0);
+        eq(&this.trailingAnchor(), &label.trailingAnchor(), 9.0);
+        match &image {
+            Some(image) => {
+                add(&this, image);
+                eq(&image.leadingAnchor(), &this.leadingAnchor(), 9.0);
+                eq(&image.centerYAnchor(), &this.centerYAnchor(), 0.0);
+                eq(&label.leadingAnchor(), &image.trailingAnchor(), 4.0);
+            }
+            None => eq(&label.leadingAnchor(), &this.leadingAnchor(), 9.0),
+        }
+        this
+    }
+
+    fn set_hover(&self, hover: bool) {
+        let ivars = self.ivars();
+        ivars.hover.set(hover);
+        if let (Kind::Icon(_), Some(icon)) = (ivars.kind, &ivars.icon) {
+            let lit = hover && self.isEnabled();
+            icon.setContentTintColor(Some(&hex(if lit { INK } else { DIM })));
+        }
+        redraw(self);
+    }
+
+    pub fn set_symbol(&self, symbol: &str, tip: &str) {
+        if let Some(image) = &self.ivars().icon {
+            image.setImage(Some(&sized_icon(symbol, tip, BUTTON_ICON)));
+        }
+        self.setToolTip(Some(&NSString::from_str(tip)));
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.setEnabled(enabled);
+        let dimmed = if let Kind::Icon(_) = self.ivars().kind {
+            0.35
+        } else {
+            0.4
+        };
+        self.setAlphaValue(if enabled { 1.0 } else { dimmed });
+        self.set_hover(self.ivars().hover.get());
+    }
+}
+
+pub struct RowIvars {
+    hover: Cell<bool>,
+    selected: Cell<bool>,
+    hover_alpha: f64,
+    radius: f64,
+    double: Option<Sel>,
+}
+
+define_class!(
+    #[unsafe(super(NSControl, NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LookoutRow"]
+    #[ivars = RowIvars]
+    pub struct RowControl;
+
+    impl RowControl {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let ivars = self.ivars();
+            let fill = if ivars.selected.get() {
+                Some(hex_alpha(ACC, 0.3))
+            } else if ivars.hover.get() {
+                Some(hex_alpha(WHITE, ivars.hover_alpha))
+            } else {
+                None
+            };
+            if let Some(fill) = fill {
+                rounded(self.bounds(), Some(&fill), None, ivars.radius);
+            }
+        }
+
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> *mut NSView {
+            let hit: *mut NSView = unsafe { msg_send![super(self), hitTest: point] };
+            if let Some(view) = unsafe { hit.as_ref() }
+                && view.isKindOfClass(FlatButton::class())
+            {
+                return hit;
+            }
+            if in_frame(self, point) {
+                let view: &NSView = self;
+                view as *const NSView as *mut NSView
+            } else {
+                std::ptr::null_mut()
+            }
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _event: &NSEvent) {}
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            if !inside(self, event) {
+                return;
+            }
+            let action = match event.clickCount() {
+                1 => self.action(),
+                2 => self.ivars().double,
+                _ => None,
+            };
+            if action.is_some() {
+                let _keep = self.retain();
+                let target = self.target();
+                unsafe { self.sendAction_to(action, target.as_deref()) };
+            }
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            self.ivars().hover.set(true);
+            redraw(self);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.ivars().hover.set(false);
+            redraw(self);
+        }
+    }
+);
+
+impl RowControl {
+    pub fn new(
+        mtm: MainThreadMarker,
+        hover_alpha: f64,
+        radius: f64,
+        click: Option<Sel>,
+        double: Option<Sel>,
+        tag: usize,
+        target: Option<&AnyObject>,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(RowIvars {
+            hover: Cell::new(false),
+            selected: Cell::new(false),
+            hover_alpha,
+            radius,
+            double,
+        });
+        let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        unsafe {
+            this.setTarget(target);
+            this.setAction(click);
+        }
+        this.setTag(tag as isize);
+        track_hover(&this);
+        this
+    }
+
+    pub fn set_selected(&self, selected: bool) {
+        self.ivars().selected.set(selected);
+        redraw(self);
+    }
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LookoutAppIcon"]
+    pub struct AppIcon;
+
+    impl AppIcon {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let k = self.bounds().size.width / 64.0;
+            let p = |x: f64, y: f64| NSPoint::new(x * k, y * k);
+            let square = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                NSRect::new(p(2.0, 2.0), NSSize::new(60.0 * k, 60.0 * k)),
+                14.0 * k,
+                14.0 * k,
+            );
+            if let Some(gradient) = NSGradient::initWithStartingColor_endingColor(
+                NSGradient::alloc(),
+                &hex(0x3b1d3a),
+                &hex(0xc2546a),
+            ) {
+                gradient.drawInBezierPath_angle(&square, 90.0);
+            }
+            let path = NSBezierPath::bezierPath();
+            for x in [21.0, 43.0] {
+                path.appendBezierPathWithOvalInRect(NSRect::new(
+                    p(x - 9.0, 29.0),
+                    NSSize::new(18.0 * k, 18.0 * k),
+                ));
+            }
+            for line in [
+                &[(30.0, 38.0), (34.0, 38.0)][..],
+                &[(14.0, 30.0), (19.0, 17.0), (26.0, 17.0), (27.0, 28.0)],
+                &[(50.0, 30.0), (45.0, 17.0), (38.0, 17.0), (37.0, 28.0)],
+            ] {
+                path.moveToPoint(p(line[0].0, line[0].1));
+                for &(x, y) in &line[1..] {
+                    path.lineToPoint(p(x, y));
+                }
+            }
+            path.setLineWidth(4.0 * k);
+            path.setLineCapStyle(NSLineCapStyle::Round);
+            path.setLineJoinStyle(NSLineJoinStyle::Round);
+            hex(0xffd9a0).setStroke();
+            path.stroke();
+        }
+    }
+);
+
+pub fn app_icon(mtm: MainThreadMarker, side: f64) -> Retained<AppIcon> {
+    let this: Retained<AppIcon> = unsafe { msg_send![AppIcon::alloc(mtm), init] };
+    this.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(side, side)));
+    this
+}
+
+pub fn dock_image(mtm: MainThreadMarker) -> Option<Retained<NSImage>> {
+    let view = app_icon(mtm, 512.0);
+    let rect = view.bounds();
+    let bitmap = view.bitmapImageRepForCachingDisplayInRect(rect)?;
+    view.cacheDisplayInRect_toBitmapImageRep(rect, &bitmap);
+    let image = NSImage::initWithSize(NSImage::alloc(), rect.size);
+    image.addRepresentation(&bitmap);
+    Some(image)
+}
+
+pub fn dress(mtm: MainThreadMarker, window: &NSWindow, fill: u32) -> Retained<Panel> {
+    window.setTitlebarAppearsTransparent(true);
+    window.setBackgroundColor(Some(&hex(TB)));
+    let root = panel(mtm, Some(hex(LINE)), 0.0);
+    window.setContentView(Some(&root));
+    let body = panel(mtm, Some(hex(fill)), 0.0);
+    let size = root.bounds().size;
+    body.setFrame(NSRect::new(
+        NSPoint::new(0.0, 1.0),
+        NSSize::new(size.width, size.height - 1.0),
+    ));
+    body.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    root.addSubview(&body);
+    body
+}
+
+pub fn add(parent: &NSView, child: &NSView) {
+    child.setTranslatesAutoresizingMaskIntoConstraints(false);
+    parent.addSubview(child);
+}
+
+pub fn eq(a: &NSLayoutAnchor, b: &NSLayoutAnchor, constant: f64) {
+    a.constraintEqualToAnchor_constant(b, constant)
+        .setActive(true);
+}
+
+pub fn at_most(a: &NSLayoutAnchor, b: &NSLayoutAnchor, constant: f64) {
+    a.constraintLessThanOrEqualToAnchor_constant(b, constant)
+        .setActive(true);
+}
+
+pub fn size(view: &NSView, width: f64, height: f64) {
+    view.widthAnchor()
+        .constraintEqualToConstant(width)
+        .setActive(true);
+    height_of(view, height);
+}
+
+pub fn height_of(view: &NSView, height: f64) {
+    view.heightAnchor()
+        .constraintEqualToConstant(height)
+        .setActive(true);
+}
+
+pub fn fill_width(view: &NSView, parent: &NSView) {
+    eq(&view.leadingAnchor(), &parent.leadingAnchor(), 0.0);
+    eq(&view.trailingAnchor(), &parent.trailingAnchor(), 0.0);
+}
+
+pub fn fill(view: &NSView, parent: &NSView) {
+    fill_width(view, parent);
+    eq(&view.topAnchor(), &parent.topAnchor(), 0.0);
+    eq(&view.bottomAnchor(), &parent.bottomAnchor(), 0.0);
+}
+
+pub fn line(mtm: MainThreadMarker) -> Retained<Panel> {
+    let view = panel(mtm, Some(hex(LINE)), 0.0);
+    view.setTranslatesAutoresizingMaskIntoConstraints(false);
+    view
+}
+
+pub fn text(
+    mtm: MainThreadMarker,
+    value: &str,
+    font: Retained<NSFont>,
+    color: u32,
+) -> Retained<NSTextField> {
+    let label = NSTextField::labelWithString(&NSString::from_str(value), mtm);
+    label.setFont(Some(&font));
+    label.setTextColor(Some(&hex(color)));
+    label
+}
+
+pub fn shrinks(label: &NSTextField) {
+    label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    label.setContentCompressionResistancePriority_forOrientation(
+        250.0,
+        NSLayoutConstraintOrientation::Horizontal,
+    );
+}
+
+// Scaling a symbol into a box draws it smaller than its point size, so it is drawn at size and centered.
+pub fn symbol_view(
+    mtm: MainThreadMarker,
+    symbol: &str,
+    color: u32,
+    point: f64,
+    side: f64,
+) -> Retained<NSImageView> {
+    let image = NSImageView::imageViewWithImage(&sized_icon(symbol, symbol, point), mtm);
+    image.setImageScaling(NSImageScaling::ScaleNone);
+    image.setContentTintColor(Some(&hex(color)));
+    size(&image, side, side);
+    image
+}
+
+fn sized_icon(symbol: &str, description: &str, point: f64) -> Retained<NSImage> {
+    let image = icon(symbol, description);
+    let config = NSImageSymbolConfiguration::configurationWithPointSize_weight(point, 0.0);
+    image.imageWithSymbolConfiguration(&config).unwrap_or(image)
+}
+
+pub fn frosted(
+    mtm: MainThreadMarker,
+    material: NSVisualEffectMaterial,
+) -> Retained<NSVisualEffectView> {
+    let view = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), NSRect::ZERO);
+    view.setMaterial(material);
+    view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    view.setState(NSVisualEffectState::FollowsWindowActiveState);
+    view
+}
+
+pub fn icon(symbol: &str, description: &str) -> Retained<NSImage> {
+    NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str(symbol),
+        Some(&NSString::from_str(description)),
+    )
+    .unwrap_or_default()
+}

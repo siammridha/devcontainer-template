@@ -33,6 +33,13 @@ fn exec(workspace: &Path, args: &[&str]) -> Cmd {
     Cmd::new("devcontainer", &all)
 }
 
+// Background exec has no TTY, so without these a session's programs think they can't draw color.
+fn in_terminal(workspace: &Path, args: &[&str]) -> Cmd {
+    let mut all = vec!["env", "TERM=xterm-256color", "COLORTERM=truecolor"];
+    all.extend_from_slice(args);
+    exec(workspace, &all)
+}
+
 fn checked(name: &str) -> Result<(), String> {
     if valid_name(name) {
         Ok(())
@@ -49,12 +56,18 @@ pub fn list_cmd(workspace: &Path) -> Cmd {
 
 pub fn start_cmd(workspace: &Path, name: &str, cmd: &str) -> Result<Cmd, String> {
     checked(name)?;
-    Ok(exec(workspace, &["abduco", "-n", name, "sh", "-c", cmd]))
+    Ok(in_terminal(
+        workspace,
+        &["abduco", "-n", name, "sh", "-c", cmd],
+    ))
 }
 
 pub fn attach_cmd(workspace: &Path, name: &str, cmd: &str) -> Result<Cmd, String> {
     checked(name)?;
-    Ok(exec(workspace, &["abduco", "-A", name, "sh", "-c", cmd]))
+    Ok(in_terminal(
+        workspace,
+        &["abduco", "-A", name, "sh", "-c", cmd],
+    ))
 }
 
 fn server_pattern(name: &str) -> String {
@@ -72,7 +85,7 @@ const RESTART: &str = r#"pkill -f "$1"; i=0; while pgrep -f "$1" >/dev/null && [
 pub fn restart_cmd(workspace: &Path, name: &str, cmd: &str) -> Result<Cmd, String> {
     checked(name)?;
     let pattern = server_pattern(name);
-    Ok(exec(
+    Ok(in_terminal(
         workspace,
         &["sh", "-c", RESTART, "sh", &pattern, name, cmd],
     ))
@@ -145,11 +158,31 @@ mod tests {
         );
         assert_eq!(
             argv(&start_cmd(ws(), "ticker", "date; sleep 5").unwrap())[4..],
-            ["abduco", "-n", "ticker", "sh", "-c", "date; sleep 5"]
+            [
+                "env",
+                "TERM=xterm-256color",
+                "COLORTERM=truecolor",
+                "abduco",
+                "-n",
+                "ticker",
+                "sh",
+                "-c",
+                "date; sleep 5"
+            ]
         );
         assert_eq!(
             argv(&attach_cmd(ws(), "claude", "claude").unwrap())[4..],
-            ["abduco", "-A", "claude", "sh", "-c", "claude"]
+            [
+                "env",
+                "TERM=xterm-256color",
+                "COLORTERM=truecolor",
+                "abduco",
+                "-A",
+                "claude",
+                "sh",
+                "-c",
+                "claude"
+            ]
         );
         assert_eq!(
             argv(&stop_cmd(ws(), "web.2").unwrap())[4..],
@@ -158,6 +191,9 @@ mod tests {
         assert_eq!(
             argv(&restart_cmd(ws(), "check", "echo checked").unwrap())[4..],
             [
+                "env",
+                "TERM=xterm-256color",
+                "COLORTERM=truecolor",
                 "sh",
                 "-c",
                 RESTART,

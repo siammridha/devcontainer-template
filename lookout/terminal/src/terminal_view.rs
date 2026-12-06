@@ -826,7 +826,6 @@ impl TerminalView {
     ) -> Result<Retained<Self>, String> {
         let mut theme = Theme::dark();
         theme.colors.background = Rgb::new(0, 0, 0);
-        theme.colors.foreground = Rgb::new(0xe6, 0xe6, 0xea);
         let renderer = CGRenderer::new(mtm, FONT_SIZE, LINE_HEIGHT, &theme, false);
         let (cell_width, cell_height) = renderer.cell_size();
 

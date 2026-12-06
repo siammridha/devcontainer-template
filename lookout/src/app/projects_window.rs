@@ -1,23 +1,30 @@
+use std::cell::RefCell;
+use std::path::PathBuf;
+
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSControlTextEditingDelegate, NSLayoutConstraintOrientation,
-    NSScrollView, NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
-    NSTextField, NSUserInterfaceLayoutOrientation, NSView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask,
+    NSBackingStoreType, NSControl, NSFont, NSLayoutConstraint, NSMenu, NSMenuItem, NSScreen,
+    NSScrollView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
-use objc2_foundation::{NSInteger, NSNotification, NSPoint, NSRect, NSSize, NSString, ns_string};
+use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize, ns_string};
 
-use lookout::projects::{self, Project};
+use lookout::projects::{self, PROJECT_COLORS, Project};
 
-use super::{alert, choose_folder, open_project, project_list, stack, update_project_list};
+use super::style::{
+    DIM, FlatButton, INK, Kind, Panel, RowControl, add, app_icon, at_most, dot, dress, eq,
+    fill_width, height_of, icon, line, panel, shrinks, size, text,
+};
+use super::{alert, choose_folder, open_project, project_list, update_project_list};
+
+const ROW_HEIGHT: f64 = 56.0;
 
 pub struct Ivars {
     window: Retained<NSWindow>,
-    table: Retained<NSTableView>,
-    open: Retained<NSButton>,
-    remove: Retained<NSButton>,
+    list: Retained<Panel>,
+    list_end: RefCell<Option<Retained<NSLayoutConstraint>>>,
+    home: PathBuf,
 }
 
 define_class!(
@@ -32,52 +39,15 @@ define_class!(
     unsafe impl NSWindowDelegate for ProjectsWindow {
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _note: &NSNotification) {
-            let ivars = self.ivars();
-            unsafe {
-                ivars.table.setDataSource(None);
-                ivars.table.setDelegate(None);
-            }
-            ivars.window.setDelegate(None);
+            self.ivars().window.setDelegate(None);
             super::projects_window_closed();
-        }
-    }
-
-    unsafe impl NSTableViewDataSource for ProjectsWindow {
-        #[unsafe(method(numberOfRowsInTableView:))]
-        fn number_of_rows(&self, _table: &NSTableView) -> NSInteger {
-            project_list().len() as NSInteger
-        }
-    }
-
-    unsafe impl NSControlTextEditingDelegate for ProjectsWindow {}
-
-    unsafe impl NSTableViewDelegate for ProjectsWindow {
-        #[unsafe(method_id(tableView:viewForTableColumn:row:))]
-        fn view_for_cell(
-            &self,
-            _table: &NSTableView,
-            column: Option<&NSTableColumn>,
-            row: NSInteger,
-        ) -> Option<Retained<NSView>> {
-            let column = column.map(|c| c.identifier().to_string());
-            self.cell(row, column.as_deref())
-        }
-
-        #[unsafe(method(tableViewSelectionDidChange:))]
-        fn selection_did_change(&self, _note: &NSNotification) {
-            self.update_buttons();
         }
     }
 
     impl ProjectsWindow {
         #[unsafe(method(openProject:))]
-        fn open_project_action(&self, _sender: Option<&AnyObject>) {
-            let table = &self.ivars().table;
-            let row = match table.clickedRow() {
-                -1 => table.selectedRow(),
-                row => row,
-            };
-            if let Some(project) = self.project_at(row) {
+        fn open_project_action(&self, sender: Option<&NSControl>) {
+            if let Some(project) = sender.and_then(|s| self.project_at(s.tag())) {
                 open_project(self.mtm(), &project);
             }
         }
@@ -99,9 +69,37 @@ define_class!(
             }
         }
 
+        #[unsafe(method(showMore:))]
+        fn show_more(&self, sender: Option<&NSControl>) {
+            let Some(button) = sender else { return };
+            let mtm = self.mtm();
+            let menu = NSMenu::new(mtm);
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    ns_string!("Remove"),
+                    Some(sel!(removeProject:)),
+                    ns_string!(""),
+                )
+            };
+            item.setImage(Some(&icon("trash", "Remove")));
+            // macOS 27 hides menu item images unless asked; NSMenuItemImageVisibilityVisible is 1.
+            if item.respondsToSelector(sel!(setPreferredImageVisibility:)) {
+                let _: () = unsafe { msg_send![&item, setPreferredImageVisibility: 1isize] };
+            }
+            item.setTag(button.tag());
+            unsafe { item.setTarget(Some(self)) };
+            menu.addItem(&item);
+            menu.popUpMenuPositioningItem_atLocation_inView(
+                None,
+                NSPoint::new(0.0, 0.0),
+                Some(button),
+            );
+        }
+
         #[unsafe(method(removeProject:))]
-        fn remove_project(&self, _sender: Option<&AnyObject>) {
-            if let Some(project) = self.project_at(self.ivars().table.selectedRow()) {
+        fn remove_project(&self, sender: Option<&NSMenuItem>) {
+            if let Some(project) = sender.and_then(|s| self.project_at(s.tag())) {
                 update_project_list(self.mtm(), |list| projects::remove(list, &project.path));
             }
         }
@@ -110,7 +108,11 @@ define_class!(
 
 impl ProjectsWindow {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(560.0, 380.0));
+        let screen = NSScreen::mainScreen(mtm).map_or(f64::MAX, |s| s.visibleFrame().size.height);
+        let frame = NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(520.0, 800.0_f64.min(screen - 28.0)),
+        );
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
             | NSWindowStyleMask::Miniaturizable
@@ -126,87 +128,82 @@ impl ProjectsWindow {
         };
         unsafe { window.setReleasedWhenClosed(false) };
         window.setTitle(ns_string!("Projects"));
+        let body = dress(mtm, &window, super::style::WIN);
 
-        let table = NSTableView::initWithFrame(NSTableView::alloc(mtm), frame);
-        for (id, title, width) in [("name", "Name", 160.0), ("path", "Folder", 360.0)] {
-            let column = NSTableColumn::initWithIdentifier(
-                NSTableColumn::alloc(mtm),
-                &NSString::from_str(id),
-            );
-            column.setTitle(&NSString::from_str(title));
-            column.setWidth(width);
-            table.addTableColumn(&column);
-        }
-        let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), frame);
-        scroll.setDocumentView(Some(&table));
+        let logo = app_icon(mtm, 52.0);
+        add(&body, &logo);
+        size(&logo, 52.0, 52.0);
+        eq(&logo.leadingAnchor(), &body.leadingAnchor(), 18.0);
+        eq(&logo.topAnchor(), &body.topAnchor(), 18.0);
+        let title = text(mtm, "Lookout", NSFont::boldSystemFontOfSize(17.0), INK);
+        add(&body, &title);
+        eq(&title.leadingAnchor(), &logo.trailingAnchor(), 14.0);
+        eq(&title.bottomAnchor(), &logo.centerYAnchor(), 1.0);
+        let subtitle = text(
+            mtm,
+            "Open a project to see its files, changes and sessions.",
+            NSFont::systemFontOfSize(13.0),
+            DIM,
+        );
+        shrinks(&subtitle);
+        add(&body, &subtitle);
+        eq(&subtitle.leadingAnchor(), &title.leadingAnchor(), 0.0);
+        eq(&subtitle.topAnchor(), &title.bottomAnchor(), 0.0);
+        at_most(&subtitle.trailingAnchor(), &body.trailingAnchor(), -18.0);
+
+        let footer = panel(mtm, None, 0.0);
+        add(&body, &footer);
+        fill_width(&footer, &body);
+        eq(&footer.bottomAnchor(), &body.bottomAnchor(), 0.0);
+        height_of(&footer, 46.0);
+        let border = line(mtm);
+        footer.addSubview(&border);
+        fill_width(&border, &footer);
+        eq(&border.topAnchor(), &footer.topAnchor(), 0.0);
+        height_of(&border, 1.0);
+
+        let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::ZERO);
+        scroll.setDrawsBackground(false);
         scroll.setHasVerticalScroller(true);
-        scroll
-            .setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Vertical);
+        scroll.setAutohidesScrollers(true);
+        add(&body, &scroll);
+        eq(&scroll.topAnchor(), &logo.bottomAnchor(), 12.0);
+        eq(&scroll.bottomAnchor(), &footer.topAnchor(), 0.0);
+        fill_width(&scroll, &body);
+        let list = panel(mtm, None, 0.0);
+        list.setTranslatesAutoresizingMaskIntoConstraints(false);
+        scroll.setDocumentView(Some(&list));
+        let clip = scroll.contentView();
+        eq(&list.topAnchor(), &clip.topAnchor(), 0.0);
+        fill_width(&list, &clip);
 
-        let button = |title: &str, action| unsafe {
-            NSButton::buttonWithTitle_target_action(
-                &NSString::from_str(title),
-                None,
-                Some(action),
-                mtm,
-            )
-        };
-        let add = button("Open Project…", sel!(addProject:));
-        let remove = button("Remove", sel!(removeProject:));
-        let open = button("Open", sel!(openProject:));
-        open.setKeyEquivalent(ns_string!("\r"));
-        let spacer = NSView::new(mtm);
-        spacer.setContentHuggingPriority_forOrientation(
-            1.0,
-            NSLayoutConstraintOrientation::Horizontal,
-        );
-        let buttons = stack(
-            mtm,
-            NSUserInterfaceLayoutOrientation::Horizontal,
-            &[&add, &remove, &spacer, &open],
-            12.0,
-        );
-        let content = stack(
-            mtm,
-            NSUserInterfaceLayoutOrientation::Vertical,
-            &[&scroll, &buttons],
-            0.0,
-        );
-        content.setSpacing(0.0);
-        let rows: [&NSView; 2] = [&scroll, &buttons];
-        for view in rows {
-            view.widthAnchor()
-                .constraintEqualToAnchor(&content.widthAnchor())
-                .setActive(true);
-        }
-        window.setContentView(Some(&content));
-
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let this = Self::alloc(mtm).set_ivars(Ivars {
             window,
-            table,
-            open,
-            remove,
+            list,
+            list_end: RefCell::new(None),
+            home,
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+        let open = FlatButton::new(
+            mtm,
+            Kind::Plain,
+            "Open Project…",
+            sel!(addProject:),
+            0,
+            Some(&this),
+        );
+        add(&footer, &open);
+        eq(&footer.trailingAnchor(), &open.trailingAnchor(), 16.0);
+        eq(&open.topAnchor(), &border.bottomAnchor(), 10.0);
+
         let ivars = this.ivars();
-        unsafe {
-            for b in [&add, &ivars.remove, &ivars.open] {
-                b.setTarget(Some(&this));
-            }
-            ivars
-                .table
-                .setDataSource(Some(ProtocolObject::from_ref(&*this)));
-            ivars
-                .table
-                .setDelegate(Some(ProtocolObject::from_ref(&*this)));
-            ivars.table.setTarget(Some(&this));
-            ivars.table.setDoubleAction(Some(sel!(openProject:)));
-        }
         ivars
             .window
             .setDelegate(Some(ProtocolObject::from_ref(&*this)));
+        ivars.window.setContentMinSize(NSSize::new(360.0, 240.0));
         ivars.window.center();
-        this.update_buttons();
+        this.reload();
         this
     }
 
@@ -215,31 +212,94 @@ impl ProjectsWindow {
     }
 
     pub fn reload(&self) {
-        let table = &self.ivars().table;
-        table.reloadData();
-        unsafe { table.deselectAll(None) };
-        self.update_buttons();
+        let mtm = self.mtm();
+        let list = &self.ivars().list;
+        for old in list.subviews().iter() {
+            old.removeFromSuperview();
+        }
+        // The end constraint sits on the list itself, so removing the rows does not drop it.
+        if let Some(old) = self.ivars().list_end.take() {
+            old.setActive(false);
+        }
+        let mut bottom = list.topAnchor();
+        for (i, project) in project_list().iter().enumerate() {
+            let row = self.row(mtm, project, i);
+            add(list, &row);
+            eq(&row.topAnchor(), &bottom, 0.0);
+            eq(&row.leadingAnchor(), &list.leadingAnchor(), 10.0);
+            eq(&list.trailingAnchor(), &row.trailingAnchor(), 10.0);
+            height_of(&row, ROW_HEIGHT);
+            bottom = row.bottomAnchor();
+        }
+        let end = list.bottomAnchor().constraintEqualToAnchor(&bottom);
+        end.setActive(true);
+        self.ivars().list_end.replace(Some(end));
     }
 
-    fn cell(&self, row: NSInteger, column: Option<&str>) -> Option<Retained<NSView>> {
-        let project = self.project_at(row)?;
-        let text = match column {
-            Some("path") => project.path.display().to_string(),
-            _ => project.name(),
-        };
-        let field = NSTextField::labelWithString(&NSString::from_str(&text), self.mtm());
-        Some(Retained::into_super(Retained::into_super(field)))
+    fn row(&self, mtm: MainThreadMarker, project: &Project, index: usize) -> Retained<RowControl> {
+        let row = RowControl::new(
+            mtm,
+            0.06,
+            8.0,
+            None,
+            Some(sel!(openProject:)),
+            index,
+            Some(self),
+        );
+
+        let color = dot(mtm, PROJECT_COLORS[project.color_index()], 10.0);
+        add(&row, &color);
+        eq(&color.leadingAnchor(), &row.leadingAnchor(), 10.0);
+        eq(&color.centerYAnchor(), &row.centerYAnchor(), 0.0);
+
+        let more = FlatButton::new(
+            mtm,
+            Kind::Icon("ellipsis"),
+            "More",
+            sel!(showMore:),
+            index,
+            Some(self),
+        );
+        add(&row, &more);
+        eq(&row.trailingAnchor(), &more.trailingAnchor(), 10.0);
+        eq(&more.centerYAnchor(), &row.centerYAnchor(), 0.0);
+        let open = FlatButton::new(
+            mtm,
+            Kind::Plain,
+            "Open",
+            sel!(openProject:),
+            index,
+            Some(self),
+        );
+        add(&row, &open);
+        eq(&more.leadingAnchor(), &open.trailingAnchor(), 4.0);
+        eq(&open.centerYAnchor(), &row.centerYAnchor(), 0.0);
+
+        let name = text(
+            mtm,
+            &project.name(),
+            NSFont::boldSystemFontOfSize(13.0),
+            INK,
+        );
+        let path = text(
+            mtm,
+            &project.short_path(&self.ivars().home),
+            NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0),
+            DIM,
+        );
+        for (label, middle) in [(&name, 19.5), (&path, 37.5)] {
+            shrinks(label);
+            add(&row, label);
+            eq(&label.leadingAnchor(), &color.trailingAnchor(), 10.0);
+            eq(&label.centerYAnchor(), &row.topAnchor(), middle);
+            at_most(&label.trailingAnchor(), &open.leadingAnchor(), -10.0);
+        }
+        row
     }
 
-    fn project_at(&self, row: NSInteger) -> Option<Project> {
-        usize::try_from(row)
+    fn project_at(&self, tag: isize) -> Option<Project> {
+        usize::try_from(tag)
             .ok()
             .and_then(|row| project_list().into_iter().nth(row))
-    }
-
-    fn update_buttons(&self) {
-        let selected = self.ivars().table.selectedRow() >= 0;
-        self.ivars().open.setEnabled(selected);
-        self.ivars().remove.setEnabled(selected);
     }
 }

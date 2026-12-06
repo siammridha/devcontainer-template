@@ -11,7 +11,7 @@ use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize, NSString};
 use lookout::container::Cmd;
 use lookout_terminal::TerminalView;
 
-use super::list_view::{hex, panel};
+use super::style::dress;
 
 pub type Key = (PathBuf, String);
 
@@ -67,8 +67,7 @@ impl TerminalWindow {
         unsafe { window.setReleasedWhenClosed(false) };
         window.setTitle(&NSString::from_str(title));
         window.setFrame_display(frame, false);
-        let body = panel(mtm, Some(hex(0x000000)), 0.0);
-        window.setContentView(Some(&body));
+        let body = dress(mtm, &window, 0x000000);
         let inside = body.bounds().size;
         view.setFrame(NSRect::new(
             NSPoint::new(12.0, 8.0),

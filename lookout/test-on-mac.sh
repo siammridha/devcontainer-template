@@ -69,8 +69,29 @@ do_this "If fixture is not in the Projects window, add $FIX with Open Project…
 ask "The fixture window shows the green dot and a line like \"container 3f2a1b9\" (click Start if it is stopped)"
 do_this "Close the Projects window, then press Command-0."
 ask "Command-0 brings the Projects window back"
+do_this "Click the fixture window, then click the Lookout icon in the Dock."
+ask "The Projects window comes to the front even though the fixture window was open"
+ask "The Projects window is about twice as tall as before, and the fixture window can only be resized up and down, not sideways"
 ask "The Lookout menu has Change Project List Location…"
 ask "Kiri: skip this unless you want to stop Kiri; if you do, the line says \"Kiri is not running\" and Start Kiri brings it back"
+
+echo "== M1 look (compare with LOOKOUT_DEMO.html)"
+ask "The Dock icon is the demo's binoculars on a purple-to-pink rounded square"
+ask "Every window has a dark gray title bar with a thin line under it"
+ask "The Projects window shows the binoculars icon, bold \"Lookout\" and a gray line under it, with no table or column headers"
+ask "Each project row has a colored dot, the bold name, the folder in gray mono with ~ for your home folder, Open and a ⋯ button; the row lights up on hover"
+do_this "Click ⋯ on a project row."
+ask "A menu with Remove and a trash icon opens under the ⋯ button (press Escape to close it)"
+ask "The bottom of the Projects window has a line on top and Open Project… on the right"
+ask "The fixture window is narrow and tall like the demo; its title bar and sidebar are frosted glass (the desktop shows through blurred), with a thin line next to the sidebar and Sessions selected in blue"
+ask "The sidebar top shows the round status dot, the bold name, Rebuild and Start/Stop as gray icons that light up on hover, and the gray mono status line; the sidebar icons are clearly sized, not tiny, and evenly spaced"
+do_this "Click Files in the sidebar, then Ports."
+ask "Each shows its name in the bar and \"Not built yet\" with the milestone that builds it; sidebar items light up on hover"
+do_this "Click Sessions in the sidebar again, then click the sidebar button at the left of the Sessions bar."
+ask "The sidebar becomes a narrow frosted rail: a box icon with the status dot, a short line, then the six view icons with Sessions in blue and a + under Sessions while the container runs"
+do_this "Click Tasks in the rail, then the box icon at the top of the rail."
+ask "Tasks showed with the rail still there, and the box icon brought the full sidebar back with Tasks selected"
+do_this "Click Sessions in the sidebar."
 
 echo "== Tasks"
 do_this "Click Tasks in the sidebar. Open LOOKOUT_DEMO.html next to it and click Tasks there too."
@@ -82,7 +103,7 @@ ask "ticker turns to a green running tag, a green dot shows on its icon, and its
 check "the ticker session runs in the container" 'has_session ticker'
 do_this "Click Open on ticker."
 ask "A window \"fixture: ticker — abduco — while true; do date; sleep 5; done\" opens and prints the date every 5 seconds"
-ask "The terminal is black with light gray SF Mono text, a small black margin around the text, and lines spaced like the demo terminal"
+ask "The terminal is black with the terminal's default text color (Claude Code is not tinted) in SF Mono, a small black margin around the text, and lines spaced like the demo terminal"
 do_this "Close the ticker window."
 check "the ticker session still runs after its window closed" 'has_session ticker'
 do_this "Click Open on ticker again."
@@ -94,7 +115,7 @@ ask "check ran again and shows exited again, with no error"
 
 echo "== Claude"
 do_this "Click Open on claude (Start ▶ first if it says stopped, then Open). Type a short message, select some of the reply and press Command-C, then paste it somewhere."
-ask "Claude runs in the window with colors, typing works and the copied text pastes"
+ask "Claude runs in the window with colors (not plain white text), typing works and the copied text pastes"
 do_this "Close the Claude window."
 check "the claude session still runs after its window closed" 'has_session claude'
 
