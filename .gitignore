@@ -8,3 +8,5 @@ gate-m0/results.txt
 gate-m0/gate-logs/
 gate-m0/fixture/.gate/
 gate-m0/fixture/.devcontainer/override.json
+lookout/target/
+lookout/build/

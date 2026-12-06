@@ -1,0 +1,50 @@
+#!/bin/sh
+# Start the VM on the Mac first:
+#
+#   tart run rtc-build --no-graphics --dir=dev_container_image:/Volumes/HDD/Projects/dev_container_image
+#
+# Then run from the dev container or the Mac: lookout/vm-build.sh
+set -eu
+
+host="${VM_HOST:-192.168.64.8}"
+
+askpass=$(mktemp)
+trap 'rm -f "$askpass"' EXIT
+printf '#!/bin/sh\necho admin\n' > "$askpass"
+chmod +x "$askpass"
+
+# The first login after the VM starts can take minutes.
+SSH_ASKPASS_REQUIRE=force SSH_ASKPASS="$askpass" ssh \
+  -o ConnectTimeout=300 -o PubkeyAuthentication=no -o StrictHostKeyChecking=accept-new \
+  "admin@$host" 'zsh -s' <<'EOF'
+set -eu
+. ~/.cargo/env
+cd "/Volumes/My Shared Files/dev_container_image/lookout"
+# Its own target dir: the container's Linux build must not share it.
+export CARGO_TARGET_DIR=~/lookout-target
+cargo build --release
+
+app=build/Lookout.app
+# A signed binary overwritten in place gets killed at launch: macOS keeps the old file's signature.
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS"
+cp "$CARGO_TARGET_DIR/release/lookout" "$app/Contents/MacOS/Lookout"
+cat > "$app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>Lookout</string>
+  <key>CFBundleIdentifier</key><string>local.lookout.Lookout</string>
+  <key>CFBundleName</key><string>Lookout</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>27.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+codesign --force -s - "$app"
+echo "Built lookout/$app"
+EOF
