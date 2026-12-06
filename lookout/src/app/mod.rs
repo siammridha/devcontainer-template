@@ -1,0 +1,343 @@
+mod project_window;
+mod projects_window;
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use dispatch2::{DispatchQueue, MainThreadBound};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSAlert, NSAppearance, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy,
+    NSApplicationDelegate, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSStackView,
+    NSUserInterfaceLayoutOrientation, NSView,
+};
+use objc2_foundation::{NSArray, NSEdgeInsets, NSNotification, NSString, NSUserDefaults};
+
+use lookout::env::{child_path, login_shell_path};
+use lookout::projects::{self, Project};
+
+use project_window::ProjectWindow;
+use projects_window::ProjectsWindow;
+
+const LIST_FOLDER_KEY: &str = "ProjectListFolder";
+
+#[derive(Default)]
+struct State {
+    list_folder: RefCell<PathBuf>,
+    list_unreadable: Cell<bool>,
+    projects: RefCell<Vec<Project>>,
+    projects_window: RefCell<Option<Retained<ProjectsWindow>>>,
+    project_windows: RefCell<HashMap<PathBuf, Retained<ProjectWindow>>>,
+}
+
+thread_local! {
+    static STATE: State = State::default();
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LookoutAppDelegate"]
+    struct Delegate;
+
+    unsafe impl NSObjectProtocol for Delegate {}
+
+    unsafe impl NSApplicationDelegate for Delegate {
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn did_finish_launching(&self, _note: &NSNotification) {
+            show_projects(self.mtm());
+        }
+
+        #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
+        fn should_terminate_after_last_window_closed(&self, _app: &NSApplication) -> bool {
+            true
+        }
+
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn should_handle_reopen(&self, _app: &NSApplication, has_visible_windows: bool) -> bool {
+            if !has_visible_windows {
+                show_projects(self.mtm());
+            }
+            true
+        }
+    }
+
+    impl Delegate {
+        #[unsafe(method(showProjects:))]
+        fn show_projects_action(&self, _sender: Option<&AnyObject>) {
+            show_projects(self.mtm());
+        }
+
+        #[unsafe(method(changeListLocation:))]
+        fn change_list_location(&self, _sender: Option<&AnyObject>) {
+            let mtm = self.mtm();
+            let Some(folder) = choose_folder(mtm, "Use This Folder") else {
+                return;
+            };
+            match projects::move_to(&folder, &project_list()) {
+                Ok(list) => {
+                    let defaults = NSUserDefaults::standardUserDefaults();
+                    let value = NSString::from_str(&folder.to_string_lossy());
+                    unsafe {
+                        defaults.setObject_forKey(
+                            Some(value.as_ref()),
+                            &NSString::from_str(LIST_FOLDER_KEY),
+                        )
+                    };
+                    STATE.with(|s| {
+                        *s.list_folder.borrow_mut() = folder;
+                        *s.projects.borrow_mut() = list;
+                        s.list_unreadable.set(false);
+                    });
+                    reload_projects_window();
+                }
+                Err(e) => alert(mtm, "Could not use that folder for the project list", &e),
+            }
+        }
+    }
+);
+
+impl Delegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        unsafe { msg_send![Self::alloc(mtm), init] }
+    }
+}
+
+pub fn run() {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let fallback = std::env::var("PATH").unwrap_or_default();
+    let path = child_path(login_shell_path().as_deref(), &fallback, &home);
+    // Apps opened from Finder get a bare PATH; set before any thread starts.
+    unsafe { std::env::set_var("PATH", path) };
+
+    let mtm = MainThreadMarker::new().expect("must run on the main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua });
+    app.setAppearance(dark.as_deref());
+
+    load_project_list(mtm, &home);
+
+    let delegate = Delegate::new(mtm);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    let (bar, window_menu) = main_menu(mtm);
+    app.setMainMenu(Some(&bar));
+    app.setWindowsMenu(Some(&window_menu));
+
+    app.activate();
+    app.run();
+}
+
+fn load_project_list(mtm: MainThreadMarker, home: &Path) {
+    let saved = NSUserDefaults::standardUserDefaults()
+        .stringForKey(&NSString::from_str(LIST_FOLDER_KEY))
+        .map(|s| PathBuf::from(s.to_string()));
+    let folder = saved
+        .clone()
+        .unwrap_or_else(|| projects::default_folder(home));
+    let loaded = if saved.is_some() && !folder.is_dir() {
+        Err(format!("{} is not there", folder.display()))
+    } else {
+        projects::load(&folder)
+    };
+    if let Err(e) = &loaded {
+        alert(mtm, "Could not read the project list", e);
+    }
+    STATE.with(|s| {
+        s.list_unreadable.set(loaded.is_err());
+        *s.list_folder.borrow_mut() = folder;
+        *s.projects.borrow_mut() = loaded.unwrap_or_default();
+    });
+}
+
+pub fn project_list() -> Vec<Project> {
+    STATE.with(|s| s.projects.borrow().clone())
+}
+
+pub fn update_project_list(mtm: MainThreadMarker, change: impl FnOnce(&mut Vec<Project>)) {
+    if STATE.with(|s| s.list_unreadable.get()) {
+        alert(
+            mtm,
+            "The project list could not be read at launch",
+            "Lookout will not overwrite it. Fix the file and reopen Lookout, or choose Lookout > Change Project List Location….",
+        );
+        return;
+    }
+    let (folder, list) = STATE.with(|s| {
+        change(&mut s.projects.borrow_mut());
+        (s.list_folder.borrow().clone(), s.projects.borrow().clone())
+    });
+    if let Err(e) = projects::save(&folder, &list) {
+        alert(mtm, "Could not save the project list", &e);
+    }
+    reload_projects_window();
+}
+
+fn reload_projects_window() {
+    if let Some(w) = STATE.with(|s| s.projects_window.borrow().clone()) {
+        w.reload();
+    }
+}
+
+pub fn show_projects(mtm: MainThreadMarker) {
+    let existing = STATE.with(|s| s.projects_window.borrow().clone());
+    let window = existing.unwrap_or_else(|| {
+        let w = ProjectsWindow::new(mtm);
+        STATE.with(|s| *s.projects_window.borrow_mut() = Some(w.clone()));
+        w
+    });
+    window.show();
+}
+
+pub fn projects_window_closed() {
+    later(|| {
+        STATE.with(|s| s.projects_window.borrow_mut().take());
+    });
+}
+
+pub fn open_project(mtm: MainThreadMarker, project: &Project) {
+    let existing = STATE.with(|s| s.project_windows.borrow().get(&project.path).cloned());
+    let window = existing.unwrap_or_else(|| {
+        let w = ProjectWindow::new(mtm, project.clone());
+        STATE.with(|s| {
+            s.project_windows
+                .borrow_mut()
+                .insert(project.path.clone(), w.clone())
+        });
+        w
+    });
+    window.show();
+}
+
+pub fn project_window_closed(path: &Path) {
+    let path = path.to_path_buf();
+    later(move || {
+        STATE.with(|s| s.project_windows.borrow_mut().remove(&path));
+    });
+}
+
+// A closing window can still message its controller, so free it on a later turn of the run loop.
+fn later(f: impl FnOnce() + Send + 'static) {
+    DispatchQueue::main().exec_async(f);
+}
+
+pub fn in_background<T, R>(
+    obj: &T,
+    mtm: MainThreadMarker,
+    work: impl FnOnce() -> R + Send + 'static,
+    done: fn(&T, R),
+) where
+    T: Message + 'static,
+    R: Send + 'static,
+{
+    let obj = MainThreadBound::new(obj.retain(), mtm);
+    std::thread::spawn(move || {
+        let result = work();
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
+            done(&obj.into_inner(mtm), result);
+        });
+    });
+}
+
+pub fn alert(mtm: MainThreadMarker, message: &str, info: &str) {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(message));
+    alert.setInformativeText(&NSString::from_str(info));
+    alert.runModal();
+}
+
+pub fn choose_folder(mtm: MainThreadMarker, prompt: &str) -> Option<PathBuf> {
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(false);
+    panel.setCanChooseDirectories(true);
+    panel.setAllowsMultipleSelection(false);
+    panel.setCanCreateDirectories(true);
+    panel.setPrompt(Some(&NSString::from_str(prompt)));
+    if panel.runModal() != NSModalResponseOK {
+        return None;
+    }
+    let url = panel.URLs().firstObject()?;
+    url.path().map(|p| PathBuf::from(p.to_string()))
+}
+
+pub fn stack(
+    mtm: MainThreadMarker,
+    orientation: NSUserInterfaceLayoutOrientation,
+    views: &[&NSView],
+    inset: f64,
+) -> Retained<NSStackView> {
+    let stack = NSStackView::stackViewWithViews(&NSArray::from_slice(views), mtm);
+    stack.setOrientation(orientation);
+    stack.setEdgeInsets(NSEdgeInsets {
+        top: inset,
+        left: inset,
+        bottom: inset,
+        right: inset,
+    });
+    stack
+}
+
+fn main_menu(mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
+    let bar = NSMenu::new(mtm);
+    let mut window_menu = None;
+    for (title, items) in [
+        (
+            "Lookout",
+            &[
+                (
+                    "Change Project List Location…",
+                    "",
+                    Some(sel!(changeListLocation:)),
+                ),
+                ("", "", None),
+                ("Quit Lookout", "q", Some(sel!(terminate:))),
+            ][..],
+        ),
+        (
+            "Edit",
+            &[
+                ("Cut", "x", Some(sel!(cut:))),
+                ("Copy", "c", Some(sel!(copy:))),
+                ("Paste", "v", Some(sel!(paste:))),
+                ("Select All", "a", Some(sel!(selectAll:))),
+            ][..],
+        ),
+        ("View", &[("Refresh", "r", Some(sel!(refresh:)))][..]),
+        (
+            "Window",
+            &[
+                ("Minimize", "m", Some(sel!(performMiniaturize:))),
+                ("Close", "w", Some(sel!(performClose:))),
+                ("", "", None),
+                ("Projects", "0", Some(sel!(showProjects:))),
+            ][..],
+        ),
+    ] {
+        let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
+        for &(name, key, action) in items {
+            let item = match action {
+                None => NSMenuItem::separatorItem(mtm),
+                Some(action) => unsafe {
+                    NSMenuItem::initWithTitle_action_keyEquivalent(
+                        NSMenuItem::alloc(mtm),
+                        &NSString::from_str(name),
+                        Some(action),
+                        &NSString::from_str(key),
+                    )
+                },
+            };
+            menu.addItem(&item);
+        }
+        let holder = NSMenuItem::new(mtm);
+        holder.setSubmenu(Some(&menu));
+        bar.addItem(&holder);
+        if title == "Window" {
+            window_menu = Some(menu);
+        }
+    }
+    (bar, window_menu.expect("the Window menu is in the list"))
+}
