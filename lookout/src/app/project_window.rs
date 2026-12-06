@@ -6,44 +6,43 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel}
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor, NSControlTextEditingDelegate,
-    NSLayoutConstraintOrientation, NSScrollView, NSSplitView, NSSplitViewDividerStyle,
-    NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle,
-    NSTextField, NSUserInterfaceLayoutOrientation, NSView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask,
+    NSFont, NSImage, NSImageView, NSLayoutAttribute, NSLayoutConstraintOrientation, NSScrollView,
+    NSSplitView, NSSplitViewDividerStyle, NSTableColumn, NSTableView, NSTableViewDataSource,
+    NSTableViewDelegate, NSTableViewStyle, NSTextField, NSUserInterfaceLayoutOrientation, NSView,
+    NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{NSInteger, NSNotification, NSPoint, NSRect, NSSize, NSString, ns_string};
 
 use lookout::container::{
-    Cmd, Output, State, last_lines, parse_state, rebuild_cmd, start_cmd, start_kiri_cmd, state_cmd,
-    stop_cmd,
+    Cmd, Output, State, Toggle, kiri_status_cmd, kiri_stopped, last_lines, parse_state,
+    rebuild_cmd, start_cmd, start_kiri_cmd, state_cmd, stop_cmd,
 };
 use lookout::projects::Project;
 use lookout::refresh::Throttle;
 
 use super::{in_background, stack};
 
-const VIEWS: [(&str, &str); 6] = [
-    ("Changes", "M3"),
-    ("Files", "M3"),
-    ("History", "M5"),
-    ("Sessions", "M2"),
-    ("Tasks", "M2"),
-    ("Ports", "M6"),
+const VIEWS: [(&str, &str, &str); 6] = [
+    ("Files", "folder", "M3"),
+    ("Changes", "arrow.triangle.branch", "M3"),
+    ("History", "clock", "M5"),
+    ("Sessions", "terminal", "M2"),
+    ("Tasks", "play", "M2"),
+    ("Ports", "globe", "M6"),
 ];
 
 pub struct Ivars {
     project: Project,
     window: Retained<NSWindow>,
-    state_label: Retained<NSTextField>,
+    dot: Retained<NSTextField>,
+    line: Retained<NSTextField>,
     error_label: Retained<NSTextField>,
-    start: Retained<NSButton>,
-    stop: Retained<NSButton>,
+    toggle: Retained<NSButton>,
     rebuild: Retained<NSButton>,
-    start_kiri: Retained<NSButton>,
     sidebar: Retained<NSTableView>,
     detail: Retained<NSTextField>,
     state: RefCell<Option<State>>,
-    busy: Cell<bool>,
+    doing: Cell<Option<&'static str>>,
     reading: Cell<bool>,
     reread: Cell<bool>,
     throttle: RefCell<Throttle>,
@@ -108,26 +107,24 @@ define_class!(
             self.refresh(false);
         }
 
-        #[unsafe(method(startContainer:))]
-        fn start_container(&self, _sender: Option<&AnyObject>) {
-            self.run_action("Starting…", start_cmd(&self.ivars().project.path));
-        }
-
-        #[unsafe(method(stopContainer:))]
-        fn stop_container(&self, _sender: Option<&AnyObject>) {
-            if let Some(State::Running { id }) = self.ivars().state.borrow().clone() {
-                self.run_action("Stopping…", stop_cmd(&id));
+        #[unsafe(method(toggleContainer:))]
+        fn toggle_container(&self, _sender: Option<&AnyObject>) {
+            let Some(state) = self.ivars().state.borrow().clone() else {
+                return;
+            };
+            match (state.toggle(), state) {
+                (Toggle::Stop, State::Running { id }) => self.run_action("stopping…", stop_cmd(&id)),
+                (Toggle::Start, _) => {
+                    self.run_action("starting…", start_cmd(&self.ivars().project.path))
+                }
+                (Toggle::StartKiri, _) => self.run_action("starting Kiri…", start_kiri_cmd()),
+                _ => {}
             }
         }
 
         #[unsafe(method(rebuildContainer:))]
         fn rebuild_container(&self, _sender: Option<&AnyObject>) {
-            self.run_action("Rebuilding…", rebuild_cmd(&self.ivars().project.path));
-        }
-
-        #[unsafe(method(startKiri:))]
-        fn start_kiri_action(&self, _sender: Option<&AnyObject>) {
-            self.run_action("Starting Kiri…", start_kiri_cmd());
+            self.run_action("rebuilding…", rebuild_cmd(&self.ivars().project.path));
         }
     }
 );
@@ -154,29 +151,58 @@ impl ProjectWindow {
             project.name()
         )));
 
-        let state_label = NSTextField::labelWithString(ns_string!("Reading container state…"), mtm);
-        state_label.setContentHuggingPriority_forOrientation(
+        let dot = NSTextField::labelWithString(ns_string!("●"), mtm);
+        let name = NSTextField::labelWithString(&NSString::from_str(&project.name()), mtm);
+        name.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
+        name.setContentHuggingPriority_forOrientation(
             1.0,
             NSLayoutConstraintOrientation::Horizontal,
         );
-        let button = |title: &str, action: Sel| unsafe {
-            NSButton::buttonWithTitle_target_action(
-                &NSString::from_str(title),
-                None,
-                Some(action),
-                mtm,
-            )
+        name.setContentCompressionResistancePriority_forOrientation(
+            1.0,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
+        let button = |symbol: &str, tip: &str, action: Sel| {
+            let b = unsafe {
+                NSButton::buttonWithImage_target_action(&icon(symbol, tip), None, Some(action), mtm)
+            };
+            b.setBordered(false);
+            b.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+            b.setToolTip(Some(&NSString::from_str(tip)));
+            b
         };
-        let start_kiri = button("Start Kiri", sel!(startKiri:));
-        let start = button("Start", sel!(startContainer:));
-        let stop = button("Stop", sel!(stopContainer:));
-        let rebuild = button("Rebuild", sel!(rebuildContainer:));
-        let bar = stack(
+        let rebuild = button(
+            "arrow.triangle.2.circlepath",
+            "Rebuild container",
+            sel!(rebuildContainer:),
+        );
+        let toggle = button(
+            Toggle::Start.symbol(),
+            Toggle::Start.tip(),
+            sel!(toggleContainer:),
+        );
+        let title_row = stack(
             mtm,
             NSUserInterfaceLayoutOrientation::Horizontal,
-            &[&state_label, &start_kiri, &start, &stop, &rebuild],
-            12.0,
+            &[&dot, &name, &rebuild, &toggle],
+            0.0,
         );
+        title_row.setSpacing(6.0);
+        let line = NSTextField::labelWithString(ns_string!("reading…"), mtm);
+        line.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.0, 0.0)));
+        line.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        let header = stack(
+            mtm,
+            NSUserInterfaceLayoutOrientation::Vertical,
+            &[&title_row, &line],
+            8.0,
+        );
+        header.setAlignment(NSLayoutAttribute::Leading);
+        header.setSpacing(2.0);
+        title_row
+            .widthAnchor()
+            .constraintEqualToAnchor_constant(&header.widthAnchor(), -16.0)
+            .setActive(true);
 
         let error_label = NSTextField::wrappingLabelWithString(ns_string!(""), mtm);
         error_label.setTextColor(Some(&NSColor::systemRedColor()));
@@ -222,7 +248,20 @@ impl ProjectWindow {
         let split = NSSplitView::initWithFrame(NSSplitView::alloc(mtm), frame);
         split.setVertical(true);
         split.setDividerStyle(NSSplitViewDividerStyle::Thin);
-        split.addArrangedSubview(&sidebar_scroll);
+        let sidebar_column = stack(
+            mtm,
+            NSUserInterfaceLayoutOrientation::Vertical,
+            &[&header, &sidebar_scroll],
+            0.0,
+        );
+        sidebar_column.setSpacing(0.0);
+        let column_rows: [&NSView; 2] = [&header, &sidebar_scroll];
+        for view in column_rows {
+            view.widthAnchor()
+                .constraintEqualToAnchor(&sidebar_column.widthAnchor())
+                .setActive(true);
+        }
+        split.addArrangedSubview(&sidebar_column);
         split.addArrangedSubview(&detail_box);
         split.setHoldingPriority_forSubviewAtIndex(260.0, 0);
         split
@@ -231,11 +270,11 @@ impl ProjectWindow {
         let content = stack(
             mtm,
             NSUserInterfaceLayoutOrientation::Vertical,
-            &[&bar, &error_row, &split],
+            &[&error_row, &split],
             0.0,
         );
         content.setSpacing(0.0);
-        let rows: [&NSView; 3] = [&bar, &error_row, &split];
+        let rows: [&NSView; 2] = [&error_row, &split];
         for view in rows {
             view.widthAnchor()
                 .constraintEqualToAnchor(&content.widthAnchor())
@@ -246,16 +285,15 @@ impl ProjectWindow {
         let this = Self::alloc(mtm).set_ivars(Ivars {
             project,
             window,
-            state_label,
+            dot,
+            line,
             error_label,
-            start,
-            stop,
+            toggle,
             rebuild,
-            start_kiri,
             sidebar,
             detail,
             state: RefCell::new(None),
-            busy: Cell::new(false),
+            doing: Cell::new(None),
             reading: Cell::new(false),
             reread: Cell::new(false),
             throttle: RefCell::new(Throttle::default()),
@@ -263,7 +301,7 @@ impl ProjectWindow {
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         let ivars = this.ivars();
         unsafe {
-            for b in [&ivars.start_kiri, &ivars.start, &ivars.stop, &ivars.rebuild] {
+            for b in [&ivars.toggle, &ivars.rebuild] {
                 b.setTarget(Some(&this));
             }
             ivars
@@ -283,9 +321,19 @@ impl ProjectWindow {
     }
 
     fn label(&self, row: NSInteger) -> Option<Retained<NSView>> {
-        let (name, _) = VIEWS.get(usize::try_from(row).ok()?)?;
-        let field = NSTextField::labelWithString(&NSString::from_str(name), self.mtm());
-        Some(Retained::into_super(Retained::into_super(field)))
+        let (name, symbol, _) = VIEWS.get(usize::try_from(row).ok()?)?;
+        let mtm = self.mtm();
+        let image = NSImageView::imageViewWithImage(&icon(symbol, name), mtm);
+        image.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+        let field = NSTextField::labelWithString(&NSString::from_str(name), mtm);
+        let cell = stack(
+            mtm,
+            NSUserInterfaceLayoutOrientation::Horizontal,
+            &[&image, &field],
+            0.0,
+        );
+        cell.setSpacing(6.0);
+        Some(Retained::into_super(cell))
     }
 
     pub fn show(&self) {
@@ -297,7 +345,7 @@ impl ProjectWindow {
         if ivars.reading.get() && force {
             ivars.reread.set(true);
         }
-        if ivars.busy.get() || ivars.reading.get() {
+        if ivars.doing.get().is_some() || ivars.reading.get() {
             return;
         }
         let mut throttle = ivars.throttle.borrow_mut();
@@ -314,6 +362,10 @@ impl ProjectWindow {
             self,
             self.mtm(),
             move || {
+                let kiri = kiri_status_cmd().run();
+                if kiri_stopped(kiri.ok, &kiri.stdout) {
+                    return (State::KiriDown, kiri.stderr);
+                }
                 let out = cmd.run();
                 (parse_state(out.ok, &out.stdout), out.stderr)
             },
@@ -321,7 +373,7 @@ impl ProjectWindow {
                 let ivars = this.ivars();
                 ivars.reading.set(false);
                 // A read that started before an action finished shows the old state.
-                if ivars.busy.get() || ivars.reread.replace(false) {
+                if ivars.doing.get().is_some() || ivars.reread.replace(false) {
                     this.refresh(true);
                     return;
                 }
@@ -334,13 +386,12 @@ impl ProjectWindow {
         );
     }
 
-    fn run_action(&self, doing: &str, cmd: Cmd) {
+    fn run_action(&self, doing: &'static str, cmd: Cmd) {
         let ivars = self.ivars();
-        if ivars.busy.get() {
+        if ivars.doing.get().is_some() {
             return;
         }
-        ivars.busy.set(true);
-        ivars.state_label.setStringValue(&NSString::from_str(doing));
+        ivars.doing.set(Some(doing));
         self.show_error(None);
         self.apply_state();
         in_background(
@@ -348,7 +399,7 @@ impl ProjectWindow {
             self.mtm(),
             move || cmd.run(),
             |this, out: Output| {
-                this.ivars().busy.set(false);
+                this.ivars().doing.set(None);
                 if !out.ok {
                     let text = if out.stderr.trim().is_empty() {
                         &out.stdout
@@ -365,21 +416,29 @@ impl ProjectWindow {
     fn apply_state(&self) {
         let ivars = self.ivars();
         let state = ivars.state.borrow();
-        let busy = ivars.busy.get();
-        let actions = state.as_ref().map(State::actions).unwrap_or_default();
-        if !busy && let Some(state) = state.as_ref() {
+        let doing = ivars.doing.get();
+        let (color, line) = match (doing, state.as_ref()) {
+            (Some(doing), _) => (NSColor::systemOrangeColor(), doing.to_string()),
+            (None, Some(s @ State::Running { .. })) => (NSColor::systemGreenColor(), s.line()),
+            (None, Some(s)) => (NSColor::systemRedColor(), s.line()),
+            (None, None) => (NSColor::secondaryLabelColor(), "reading…".to_string()),
+        };
+        ivars.dot.setTextColor(Some(&color));
+        ivars.line.setStringValue(&NSString::from_str(&line));
+        let idle = doing.is_none();
+        if let Some(state) = state.as_ref() {
+            let toggle = state.toggle();
             ivars
-                .state_label
-                .setStringValue(&NSString::from_str(&format!(
-                    "Container: {}",
-                    state.label()
-                )));
+                .toggle
+                .setImage(Some(&icon(toggle.symbol(), toggle.tip())));
+            ivars
+                .toggle
+                .setToolTip(Some(&NSString::from_str(toggle.tip())));
         }
-        ivars.start.setEnabled(!busy && actions.start);
-        ivars.stop.setEnabled(!busy && actions.stop);
-        ivars.rebuild.setEnabled(!busy && actions.rebuild);
-        ivars.start_kiri.setEnabled(!busy);
-        ivars.start_kiri.setHidden(!actions.start_kiri);
+        ivars.toggle.setEnabled(idle && state.is_some());
+        ivars
+            .rebuild
+            .setEnabled(idle && state.as_ref().is_some_and(State::can_rebuild));
     }
 
     fn show_error(&self, text: Option<&str>) {
@@ -397,8 +456,16 @@ impl ProjectWindow {
         let text = usize::try_from(ivars.sidebar.selectedRow())
             .ok()
             .and_then(|row| VIEWS.get(row))
-            .map(|(name, milestone)| format!("{name} is built in milestone {milestone}."))
+            .map(|(name, _, milestone)| format!("{name} is built in milestone {milestone}."))
             .unwrap_or_default();
         ivars.detail.setStringValue(&NSString::from_str(&text));
     }
+}
+
+fn icon(symbol: &str, description: &str) -> Retained<NSImage> {
+    NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str(symbol),
+        Some(&NSString::from_str(description)),
+    )
+    .unwrap_or_default()
 }

@@ -49,32 +49,51 @@ pub enum State {
     KiriDown,
 }
 
-impl State {
-    pub fn label(&self) -> &'static str {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Toggle {
+    Start,
+    Stop,
+    StartKiri,
+}
+
+impl Toggle {
+    pub fn tip(self) -> &'static str {
         match self {
-            State::Running { .. } => "Running",
-            State::Stopped { .. } => "Stopped",
-            State::NotCreated => "Not created",
-            State::KiriDown => "Kiri is not running",
+            Toggle::Start => "Start container",
+            Toggle::Stop => "Stop container",
+            Toggle::StartKiri => "Start Kiri",
         }
     }
 
-    pub fn actions(&self) -> Actions {
-        Actions {
-            start: matches!(self, State::Stopped { .. } | State::NotCreated),
-            stop: matches!(self, State::Running { .. }),
-            rebuild: matches!(self, State::Running { .. } | State::Stopped { .. }),
-            start_kiri: matches!(self, State::KiriDown),
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Toggle::Start | Toggle::StartKiri => "play.fill",
+            Toggle::Stop => "stop.fill",
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Actions {
-    pub start: bool,
-    pub stop: bool,
-    pub rebuild: bool,
-    pub start_kiri: bool,
+impl State {
+    pub fn line(&self) -> String {
+        match self {
+            State::Running { id } => format!("container {}", &id[..id.len().min(7)]),
+            State::Stopped { .. } => "container stopped".to_string(),
+            State::NotCreated => "container not created".to_string(),
+            State::KiriDown => "Kiri is not running".to_string(),
+        }
+    }
+
+    pub fn toggle(&self) -> Toggle {
+        match self {
+            State::Running { .. } => Toggle::Stop,
+            State::Stopped { .. } | State::NotCreated => Toggle::Start,
+            State::KiriDown => Toggle::StartKiri,
+        }
+    }
+
+    pub fn can_rebuild(&self) -> bool {
+        matches!(self, State::Running { .. } | State::Stopped { .. })
+    }
 }
 
 pub fn state_cmd(workspace: &Path) -> Cmd {
@@ -90,6 +109,18 @@ pub fn state_cmd(workspace: &Path) -> Cmd {
             "{{.ID}} {{.State}}",
         ],
     )
+}
+
+pub fn kiri_status_cmd() -> Cmd {
+    Cmd::new("kiri", &["engine", "status", "--json"])
+}
+
+pub fn kiri_stopped(status_ok: bool, stdout: &str) -> bool {
+    let status: Option<serde_json::Value> = serde_json::from_str(stdout).ok();
+    !status_ok
+        || status
+            .and_then(|s| s.get("stopped")?.as_bool())
+            .unwrap_or(true)
 }
 
 pub fn parse_state(docker_ok: bool, stdout: &str) -> State {
@@ -200,45 +231,54 @@ mod tests {
     }
 
     #[test]
+    fn kiri_status_reads_the_stopped_field() {
+        assert_eq!(
+            kiri_status_cmd(),
+            Cmd::new("kiri", &["engine", "status", "--json"])
+        );
+        let running = r#"{"state":"running","awake":false,"stopped":false}"#;
+        assert!(!kiri_stopped(true, running));
+        assert!(kiri_stopped(true, r#"{"state":"stopped","stopped":true}"#));
+    }
+
+    #[test]
+    fn kiri_counts_as_stopped_when_its_status_cannot_be_read() {
+        assert!(kiri_stopped(false, ""));
+        assert!(kiri_stopped(true, "not json"));
+        assert!(kiri_stopped(true, "{}"));
+    }
+
+    #[test]
     fn docker_failing_means_kiri_is_down() {
         assert_eq!(parse_state(false, "aaa running"), State::KiriDown);
     }
 
     #[test]
-    fn each_state_offers_only_the_actions_that_make_sense() {
+    fn each_state_has_one_toggle_and_rebuild_only_with_a_container() {
         let id = || "x".to_string();
-        let a = State::Running { id: id() }.actions();
+        assert_eq!(State::Running { id: id() }.toggle(), Toggle::Stop);
+        assert_eq!(State::Stopped { id: id() }.toggle(), Toggle::Start);
+        assert_eq!(State::NotCreated.toggle(), Toggle::Start);
+        assert_eq!(State::KiriDown.toggle(), Toggle::StartKiri);
+        assert!(State::Running { id: id() }.can_rebuild());
+        assert!(State::Stopped { id: id() }.can_rebuild());
+        assert!(!State::NotCreated.can_rebuild());
+        assert!(!State::KiriDown.can_rebuild());
+    }
+
+    #[test]
+    fn the_status_line_shows_a_short_container_id() {
+        let running = State::Running {
+            id: "3f2a1b9c8d7e".into(),
+        };
+        assert_eq!(running.line(), "container 3f2a1b9");
+        assert_eq!(State::Running { id: "abc".into() }.line(), "container abc");
         assert_eq!(
-            a,
-            Actions {
-                stop: true,
-                rebuild: true,
-                ..Actions::default()
-            }
+            State::Stopped { id: "x".into() }.line(),
+            "container stopped"
         );
-        let a = State::Stopped { id: id() }.actions();
-        assert_eq!(
-            a,
-            Actions {
-                start: true,
-                rebuild: true,
-                ..Actions::default()
-            }
-        );
-        assert_eq!(
-            State::NotCreated.actions(),
-            Actions {
-                start: true,
-                ..Actions::default()
-            }
-        );
-        assert_eq!(
-            State::KiriDown.actions(),
-            Actions {
-                start_kiri: true,
-                ..Actions::default()
-            }
-        );
+        assert_eq!(State::NotCreated.line(), "container not created");
+        assert_eq!(State::KiriDown.line(), "Kiri is not running");
     }
 
     #[test]
