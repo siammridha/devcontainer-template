@@ -1,5 +1,7 @@
 - When reporting back to me from now on explain things in plain, simple language. Use short sentences and everyday words. Avoid unnecessary detail, buzzwords, overly formal language, metaphors, analogies, and figures of speech. Be direct, clear, and literal.
 
+- When talking to me, be direct and use no more than two sentences. If I need an explanation, I will ask for it.
+
 - Do not add Co-Authored-By trailers on this repo.
 - Use cargo nextest run insted of cargo test.
 - For browser and end-to-end testing use agent-browser (the Rust CLI, `cargo install agent-browser`) driving the container's system Chromium at `/usr/bin/chromium`. Chrome for Testing has no Linux arm64 build, so the system Chromium is used with `--no-sandbox`. The browser test is `e2e/browser-test.sh`; The browser test only adds a browser layer, it does not replace the Rust tests.

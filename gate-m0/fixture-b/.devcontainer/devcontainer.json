@@ -1,0 +1,9 @@
+// Asks for the same host port as ../fixture, so opening both tests Lookout's port remap.
+{
+	"name": "lookout-test-b",
+	"build": {
+		"dockerfile": "../../fixture/.devcontainer/Dockerfile"
+	},
+	"appPort": ["18080:8080"],
+	"runArgs": ["--rm"]
+}
