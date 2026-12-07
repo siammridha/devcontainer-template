@@ -108,6 +108,8 @@ pub struct Ivars {
     git_again: Cell<bool>,
     stale: Cell<bool>,
     git_error: RefCell<Option<String>>,
+    /// Line counts are only read while Changes is open.
+    counted: Cell<bool>,
     closed: Cell<bool>,
     watcher: RefCell<Option<Watcher>>,
     /// `None` while nothing is watched, so a failed start is tried again on the next read.
@@ -596,6 +598,7 @@ impl ProjectWindow {
             git_again: Cell::new(false),
             stale: Cell::new(false),
             git_error: RefCell::new(None),
+            counted: Cell::new(false),
             closed: Cell::new(false),
             watcher: RefCell::new(None),
             watched_git_dir: RefCell::new(None),
@@ -638,6 +641,10 @@ impl ProjectWindow {
                 .setContentTintColor(Some(&hex(if i == index { ACC } else { DIM })));
         }
         self.show_selected_view();
+        let repo_read = matches!(*ivars.repo.borrow(), Some(Some(_)));
+        if index == CHANGES && repo_read && !ivars.counted.get() {
+            self.read_git();
+        }
     }
 
     pub fn show(&self) {
@@ -710,15 +717,17 @@ impl ProjectWindow {
         ivars.git_reading.set(true);
         ivars.stale.set(false);
         let path = ivars.project.path.clone();
+        let with_counts = ivars.selected.get() == CHANGES;
         in_background(
             self,
             self.mtm(),
-            move || git::read(&path),
-            |this, result| {
+            move || (with_counts, git::read(&path, with_counts)),
+            |this, (with_counts, result)| {
                 let ivars = this.ivars();
                 ivars.git_reading.set(false);
                 match result {
                     Ok(repo) => {
+                        ivars.counted.set(with_counts);
                         let git_dir = repo.as_ref().map(|r| r.git_dir.clone());
                         if !ivars.closed.get()
                             && ivars.watched_git_dir.borrow().as_ref() != Some(&git_dir)
@@ -1033,7 +1042,15 @@ impl ProjectWindow {
         }
         ivars.shown.replace(None);
         ivars.rows.borrow_mut().clear();
-        let (view, list) = file_list::build(self.mtm(), name, flat, rows, selected, self);
+        let (view, list) = file_list::build(
+            self.mtm(),
+            name,
+            &ivars.project.path,
+            flat,
+            rows,
+            selected,
+            self,
+        );
         self.replace_list(view);
         ivars.file_list.replace(Some(list));
     }

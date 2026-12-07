@@ -106,7 +106,8 @@ pub fn line_count(bytes: &[u8]) -> Option<u32> {
 // Reading a huge new file on every refresh would be slow; past this it gets no counts.
 const COUNT_LIMIT: u64 = 8 << 20;
 
-fn new_file_lines(path: &Path) -> Option<u32> {
+/// Git does not count lines in new files, so they are read from disk.
+pub fn new_file_lines(path: &Path) -> Option<u32> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > COUNT_LIMIT {
         return None;
@@ -136,8 +137,9 @@ fn failed(out: &crate::container::Output) -> String {
     }
 }
 
-/// `Ok(None)` when the folder is not in a git repo.
-pub fn read(project: &Path) -> Result<Option<Repo>, String> {
+/// `Ok(None)` when the folder is not in a git repo. Without `with_counts` no change has line counts;
+/// new files never do (see [`new_file_lines`]).
+pub fn read(project: &Path, with_counts: bool) -> Result<Option<Repo>, String> {
     let rev_parse = git(
         project,
         &["rev-parse", "--absolute-git-dir", "--show-prefix"],
@@ -169,14 +171,19 @@ pub fn read(project: &Path) -> Result<Option<Repo>, String> {
     if !status.ok {
         return Err(failed(&status));
     }
-    let numstat_args = |base| ["diff", "--numstat", "-z", "--no-renames", base, "--", "."];
-    let mut numstat = git(project, &numstat_args("HEAD")).run();
-    if !numstat.ok {
-        numstat = git(project, &numstat_args(EMPTY_TREE)).run();
-    }
-    if !numstat.ok {
-        return Err(failed(&numstat));
-    }
+    let counts = if with_counts {
+        let numstat_args = |base| ["diff", "--numstat", "-z", "--no-renames", base, "--", "."];
+        let mut numstat = git(project, &numstat_args("HEAD")).run();
+        if !numstat.ok {
+            numstat = git(project, &numstat_args(EMPTY_TREE)).run();
+        }
+        if !numstat.ok {
+            return Err(failed(&numstat));
+        }
+        Some(parse_numstat(&numstat.stdout, prefix))
+    } else {
+        None
+    };
     let files = git(
         project,
         &[
@@ -207,16 +214,11 @@ pub fn read(project: &Path) -> Result<Option<Repo>, String> {
         return Err(failed(&ignored));
     }
 
-    let counts = parse_numstat(&numstat.stdout, prefix);
     let mut changes: Vec<Change> = parse_status(&status.stdout, prefix)
         .into_iter()
         .map(|(path, status)| {
-            let (added, removed) = match counts.get(&path) {
+            let (added, removed) = match counts.as_ref().and_then(|c| c.get(&path)) {
                 Some(&c) => c,
-                None if matches!(status, Status::Added | Status::Untracked) => {
-                    new_file_lines(&project.join(&path))
-                        .map_or((None, None), |n| (Some(n), Some(0)))
-                }
                 None => (None, None),
             };
             Change {
@@ -358,22 +360,30 @@ mod tests {
         fs::remove_file(project.join("gone.ts")).unwrap();
         fs::write(root.path().join("outside.ts"), "y\n").unwrap();
 
-        let repo = read(&project).unwrap().unwrap();
-        let change = |path: &str, status, added, removed| Change {
+        let repo = read(&project, true).unwrap().unwrap();
+        let change = |path: &str, status, counts: Option<(u32, u32)>| Change {
             path: path.to_string(),
             status,
-            added: Some(added),
-            removed: Some(removed),
+            added: counts.map(|c| c.0),
+            removed: counts.map(|c| c.1),
         };
         assert_eq!(
             repo.changes,
             vec![
-                change("gone.ts", Status::Deleted, 0, 1),
-                change("new.ts", Status::Untracked, 3, 0),
-                change("src/a.ts", Status::Modified, 2, 1),
+                change("gone.ts", Status::Deleted, Some((0, 1))),
+                change("new.ts", Status::Untracked, None),
+                change("src/a.ts", Status::Modified, Some((2, 1))),
             ]
         );
+        assert_eq!(new_file_lines(&project.join("new.ts")), Some(3));
         assert_eq!(repo.files, vec!["gone.ts", "new.ts", "src/a.ts"]);
+        let uncounted = read(&project, false).unwrap().unwrap();
+        let counts: Vec<_> = uncounted
+            .changes
+            .iter()
+            .map(|c| (c.added, c.removed))
+            .collect();
+        assert_eq!(counts, [(None, None); 3]);
         assert_eq!(
             repo.git_dir,
             fs::canonicalize(root.path().join(".git")).unwrap()
@@ -389,7 +399,7 @@ mod tests {
         fs::write(root.path().join("debug.log"), "x").unwrap();
         fs::write(root.path().join("a.ts"), "x\n").unwrap();
         run(root.path(), &["init", "-q"]);
-        let repo = read(root.path()).unwrap().unwrap();
+        let repo = read(root.path(), false).unwrap().unwrap();
         assert_eq!(repo.ignored, vec!["build/", "debug.log"]);
         assert_eq!(repo.files, vec![".gitignore", "a.ts"]);
     }
@@ -400,7 +410,7 @@ mod tests {
         run(root.path(), &["init", "-q"]);
         fs::write(root.path().join("a.ts"), "x\n").unwrap();
         run(root.path(), &["add", "a.ts"]);
-        let repo = read(root.path()).unwrap().unwrap();
+        let repo = read(root.path(), true).unwrap().unwrap();
         assert_eq!(repo.changes[0].status, Status::Added);
         assert_eq!(repo.changes[0].added, Some(1));
     }
@@ -408,7 +418,7 @@ mod tests {
     #[test]
     fn a_folder_outside_git_is_not_a_repo() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(read(dir.path()), Ok(None));
+        assert_eq!(read(dir.path(), true), Ok(None));
     }
 
     #[test]

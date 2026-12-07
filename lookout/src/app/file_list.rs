@@ -1,7 +1,8 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::SystemTime;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
@@ -14,23 +15,24 @@ use objc2_app_kit::{
     NSLayoutConstraintOrientation, NSRectFill, NSScrollView, NSStrikethroughStyleAttributeName,
     NSTableColumn, NSTableColumnResizingOptions, NSTableView, NSTableViewDataSource,
     NSTableViewDelegate, NSTableViewGridLineStyle, NSTableViewSelectionHighlightStyle,
-    NSTableViewStyle, NSTextAlignment, NSView,
+    NSTableViewStyle, NSTextAlignment, NSView, NSViewBoundsDidChangeNotification,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSBundle, NSData, NSDictionary,
-    NSEdgeInsets, NSNumber, NSPoint, NSRect, NSSize, NSString, ns_string,
+    NSEdgeInsets, NSIndexSet, NSNotification, NSNotificationCenter, NSNumber, NSPoint, NSRect,
+    NSSize, NSString, ns_string,
 };
 
-use lookout::git::Status;
+use lookout::git::{self, Status};
 use lookout::icons::{Icon, Theme};
 use lookout::tree::{FileRow, Kind};
 
-use super::list_view;
 use super::style::{
     DIM, GIT_ADDED, GIT_CONFLICT, GIT_DELETED, GIT_IGNORED, GIT_MODIFIED, GIT_UNTRACKED, GREEN,
     RED, SEL, VS_FOREGROUND, WHITE, add, at_most, dot, eq, fill_width, hex, hex_alpha, shrinks,
     text, track_hover,
 };
+use super::{in_background, list_view};
 
 const ROW_HEIGHT: f64 = 26.0;
 const GAP: f64 = 6.0;
@@ -291,11 +293,13 @@ fn cell(mtm: MainThreadMarker, row: &FileRow, flat: bool, selected: bool) -> Ret
             .constraintEqualToConstant(14.0)
             .setActive(true);
         place(&letter, GAP);
-        if let Some(n) = c.removed.filter(|&n| n > 0) {
-            place(&text(mtm, &format!("−{n}"), mono(12.0, 0.0), RED), SPACE);
-        }
-        if let Some(n) = c.added.filter(|&n| n > 0) {
-            place(&text(mtm, &format!("+{n}"), mono(12.0, 0.0), GREEN), GAP);
+        if flat {
+            if let Some(n) = c.removed.filter(|&n| n > 0) {
+                place(&text(mtm, &format!("−{n}"), mono(12.0, 0.0), RED), SPACE);
+            }
+            if let Some(n) = c.added.filter(|&n| n > 0) {
+                place(&text(mtm, &format!("+{n}"), mono(12.0, 0.0), GREEN), GAP);
+            }
         }
         right_gap = GAP;
     }
@@ -320,11 +324,30 @@ fn cell(mtm: MainThreadMarker, row: &FileRow, flat: bool, selected: bool) -> Ret
     view
 }
 
+type Stamp = (SystemTime, u64);
+
+struct Counted {
+    stamp: Option<Stamp>,
+    lines: Option<u32>,
+}
+
 pub struct ListIvars {
     flat: bool,
+    project: PathBuf,
     rows: RefCell<Vec<FileRow>>,
     selected: RefCell<Option<String>>,
     table: Retained<NSTableView>,
+    /// New files are counted one at a time, only once their row is on screen.
+    counts: RefCell<HashMap<String, Counted>>,
+    checked: RefCell<HashSet<String>>,
+    queue: RefCell<VecDeque<String>>,
+    counting: Cell<bool>,
+    generation: Cell<u32>,
+}
+
+fn needs_count(row: &FileRow) -> bool {
+    matches!(&row.kind, Kind::File { change: Some(c) }
+        if matches!(c.status, Status::Added | Status::Untracked) && c.added.is_none())
 }
 
 define_class!(
@@ -335,6 +358,14 @@ define_class!(
     pub struct FileList;
 
     unsafe impl NSObjectProtocol for FileList {}
+
+    impl FileList {
+        // The table builds rows just off screen early; those are counted once scrolled in.
+        #[unsafe(method(scrolled:))]
+        fn scrolled(&self, _note: &NSNotification) {
+            self.count_visible();
+        }
+    }
 
     unsafe impl NSTableViewDataSource for FileList {
         #[unsafe(method(numberOfRowsInTableView:))]
@@ -354,7 +385,15 @@ define_class!(
             index: isize,
         ) -> Option<Retained<NSView>> {
             let ivars = self.ivars();
-            self.row(index).map(|row| {
+            self.row(index).map(|mut row| {
+                if ivars.flat && needs_count(&row) {
+                    let lines = ivars.counts.borrow().get(&row.path).and_then(|c| c.lines);
+                    if let (Some(n), Kind::File { change: Some(c) }) = (lines, &mut row.kind) {
+                        c.added = Some(n);
+                        c.removed = Some(0);
+                    }
+                    self.enqueue(&row.path);
+                }
                 let selected = ivars.selected.borrow().as_deref() == Some(row.path.as_str());
                 Retained::into_super(cell(self.mtm(), &row, ivars.flat, selected))
             })
@@ -374,18 +413,115 @@ impl FileList {
 
     pub fn set(&self, rows: Vec<FileRow>, selected: Option<String>) {
         let ivars = self.ivars();
+        ivars.generation.set(ivars.generation.get().wrapping_add(1));
+        ivars.checked.borrow_mut().clear();
+        ivars.queue.borrow_mut().clear();
         if *ivars.rows.borrow() == rows && *ivars.selected.borrow() == selected {
-            return;
+            // A new file's text can change while git's output stays the same.
+            return self.count_visible();
         }
         ivars.rows.replace(rows);
         ivars.selected.replace(selected);
         ivars.table.reloadData();
+    }
+
+    fn count_visible(&self) {
+        for index in self.visible_rows() {
+            if let Some(row) = self.row(index as isize).filter(needs_count) {
+                self.enqueue(&row.path);
+            }
+        }
+    }
+
+    fn visible_rows(&self) -> std::ops::Range<usize> {
+        let table = &self.ivars().table;
+        let range = table.rowsInRect(table.visibleRect());
+        range.location..range.location + range.length
+    }
+
+    fn enqueue(&self, path: &str) {
+        let ivars = self.ivars();
+        if !ivars.flat || ivars.checked.borrow().contains(path) {
+            return;
+        }
+        let mut queue = ivars.queue.borrow_mut();
+        if !queue.iter().any(|p| p == path) {
+            queue.push_back(path.to_string());
+        }
+        drop(queue);
+        self.count_next();
+    }
+
+    fn index_of(&self, path: &str) -> Option<usize> {
+        self.ivars()
+            .rows
+            .borrow()
+            .iter()
+            .position(|r| r.path == path)
+    }
+
+    fn count_next(&self) {
+        let ivars = self.ivars();
+        if ivars.counting.get() {
+            return;
+        }
+        let visible = self.visible_rows();
+        let next = std::iter::from_fn(|| ivars.queue.borrow_mut().pop_front())
+            .find(|path| self.index_of(path).is_some_and(|i| visible.contains(&i)));
+        let Some(path) = next else { return };
+        ivars.counting.set(true);
+        let file = ivars.project.join(&path);
+        let known = ivars.counts.borrow().get(&path).and_then(|c| c.stamp);
+        let generation = ivars.generation.get();
+        in_background(
+            self,
+            self.mtm(),
+            move || {
+                let stamp = std::fs::metadata(&file)
+                    .ok()
+                    .and_then(|m| Some((m.modified().ok()?, m.len())));
+                let lines = (stamp.is_none() || stamp != known).then(|| git::new_file_lines(&file));
+                (path, generation, stamp, lines)
+            },
+            |this, (path, generation, stamp, lines)| this.counted(path, generation, stamp, lines),
+        );
+    }
+
+    /// `lines` is `None` when the file has not changed since it was last counted.
+    fn counted(
+        &self,
+        path: String,
+        generation: u32,
+        stamp: Option<Stamp>,
+        lines: Option<Option<u32>>,
+    ) {
+        let ivars = self.ivars();
+        ivars.counting.set(false);
+        if let Some(lines) = lines {
+            let old = ivars
+                .counts
+                .borrow_mut()
+                .insert(path.clone(), Counted { stamp, lines });
+            if old.is_none_or(|c| c.lines != lines)
+                && let Some(index) = self.index_of(&path)
+            {
+                ivars.table.reloadDataForRowIndexes_columnIndexes(
+                    &NSIndexSet::indexSetWithIndex(index),
+                    &NSIndexSet::indexSetWithIndex(0),
+                );
+            }
+        }
+        if generation == ivars.generation.get() {
+            ivars.checked.borrow_mut().insert(path);
+        }
+        self.count_next();
     }
 }
 
 pub fn build(
     mtm: MainThreadMarker,
     title: &str,
+    project: &Path,
     flat: bool,
     rows: Vec<FileRow>,
     selected: Option<String>,
@@ -426,11 +562,29 @@ pub fn build(
 
     let list = FileList::alloc(mtm).set_ivars(ListIvars {
         flat,
+        project: project.to_path_buf(),
         rows: RefCell::new(rows),
         selected: RefCell::new(selected),
         table: table.clone(),
+        counts: RefCell::new(HashMap::new()),
+        checked: RefCell::new(HashSet::new()),
+        queue: RefCell::new(VecDeque::new()),
+        counting: Cell::new(false),
+        generation: Cell::new(0),
     });
     let list: Retained<FileList> = unsafe { msg_send![super(list), init] };
+    if flat {
+        let clip = scroll.contentView();
+        clip.setPostsBoundsChangedNotifications(true);
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                &list,
+                sel!(scrolled:),
+                Some(NSViewBoundsDidChangeNotification),
+                Some(&clip),
+            );
+        }
+    }
     unsafe {
         table.setDataSource(Some(ProtocolObject::from_ref(&*list)));
         table.setDelegate(Some(ProtocolObject::from_ref(&*list)));
