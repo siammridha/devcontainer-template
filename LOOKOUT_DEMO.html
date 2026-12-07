@@ -25,7 +25,7 @@ button{font:inherit;color:inherit}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 </style>
 </head>
-<body>
+<body class="ms-on">
 <style>
 .mb{position:fixed;inset:0 0 auto 0;height:28px;display:flex;align-items:center;gap:2px;padding:0 10px;background:light-dark(rgba(246,240,236,.72),rgba(30,22,28,.62));backdrop-filter:blur(24px) saturate(1.6);-webkit-backdrop-filter:blur(24px) saturate(1.6);z-index:90000;font-size:13px;color:light-dark(#1d1d1f,#f2f2f2)}
 .mb .m{padding:3px 8px;border-radius:5px;white-space:nowrap;border:0;background:none;font:inherit;color:inherit}
@@ -51,10 +51,10 @@ button{font:inherit;color:inherit}
   <span class="m hide-n" aria-hidden="true">
     <svg width="14" height="14" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="10" cy="10" r="3" fill="currentColor"/></svg>
   </span>
-  <button class="m app" id="frontApp" data-mm="app" aria-haspopup="menu">Terminal</button>
-  <button class="m" data-mm="file" aria-haspopup="menu">File</button><span class="m hide-n">Edit</span><span class="m hide-n">View</span><button class="m" data-mm="window" aria-haspopup="menu">Window</button><span class="m hide-n">Help</span>
+  <button class="m app" id="frontApp" data-mm="app" data-ms="M6" data-mss aria-haspopup="menu">Terminal</button>
+  <button class="m" data-mm="file" data-ms="M6" data-mss aria-haspopup="menu">File</button><span class="m hide-n">Edit</span><span class="m hide-n">View</span><button class="m" data-mm="window" data-ms="M6" data-mss aria-haspopup="menu">Window</button><span class="m hide-n">Help</span>
   <span class="sp"></span>
-  <span class="clock" id="clock"></span>
+  <button class="m" id="msToggle" aria-pressed="true">Milestones</button><span class="clock" id="clock"></span>
 </header>
 
 <style>
@@ -374,9 +374,22 @@ button{font:inherit;color:inherit}
 .note b{display:block}
 .note span{color:var(--dim);font-size:12.5px}
 </style>
+<style>
+/* Milestone marks: which LOOKOUT_PLAN.md milestone builds each part. The Milestones menu item turns them off. */
+[data-ms]{--msc:#2b9a4a}[data-ms=M3]{--msc:#0a7cff}[data-ms=M4]{--msc:#ae3ec9}[data-ms=M5]{--msc:#e8590c}[data-ms=M6]{--msc:#d6336c}[data-ms=out]{--msc:#ff3b30}[data-ms="v1.1"]{--msc:#8a8a90}
+body.ms-on [data-ms]{outline:2px solid var(--msc);outline-offset:-2px}
+body.ms-on [data-ms=out],body.ms-on [data-ms="v1.1"]{outline-style:dashed}
+body.ms-on [data-ms]:not([data-mss]):not(.toast){position:relative}
+body.ms-on [data-ms]:not([data-mss])::after{content:attr(data-ms);position:absolute;top:3px;right:3px;z-index:20;font:700 10px/1 var(--mono);padding:2px 5px;border-radius:4px;background:var(--msc);color:#fff;pointer-events:none}
+body.ms-on [data-ms=out]:not([data-mss])::after{content:"left out"}
+.msl{position:fixed;left:10px;bottom:10px;z-index:90004;display:none;gap:6px;flex-wrap:wrap;max-width:calc(100vw - 20px);padding:6px 8px;border-radius:9px;background:rgba(20,20,22,.92);border:1px solid var(--line);font:600 11px var(--mono);color:#fff}
+body.ms-on .msl{display:flex}
+.msl span{padding:2px 6px;border-radius:4px;border:2px solid var(--msc)}
+</style>
+<div class="msl" aria-label="Milestone colors"><span style="--msc:#2b9a4a">M1–M2 built</span><span style="--msc:#0a7cff">M3</span><span style="--msc:#ae3ec9">M4</span><span style="--msc:#e8590c">M5</span><span style="--msc:#d6336c">M6</span><span style="--msc:#8a8a90;border-style:dashed">v1.1</span><span style="--msc:#ff3b30;border-style:dashed">left out</span></div>
 <div class="menu" id="menu" role="menu" hidden></div>
 <nav class="dock" id="dock" aria-label="Minimized windows"></nav>
-<div class="toast" id="toast" role="status"></div>
+<div class="toast" id="toast" role="status" data-ms="out"></div>
 
 <script>
 {
@@ -716,7 +729,7 @@ function rTerm(w){
   const s=S[w.sess];
   w.el.querySelector('.tt').innerHTML=pdot()+esc(cur.name+': '+w.sess)+' <small>— tmux — '+esc(s?s.cmd:'')+'</small>';
   const b=w.el.querySelector('.wb');
-  b.innerHTML='<div class="tm"><div class="tbuf" tabindex="0" aria-label="Terminal output"></div><div class="tin"></div></div>';
+  b.innerHTML='<div class="tm" data-ms="M2"><div class="tbuf" tabindex="0" aria-label="Terminal output"></div><div class="tin"></div></div>';
   const buf=b.querySelector('.tbuf');buf.innerHTML=(s?s.lines:[]).map(h=>'<div class="l">'+(h||' ')+'</div>').join('');
   rTermInput(w);requestAnimationFrame(()=>buf.scrollTop=buf.scrollHeight);
   b.querySelector('.tm').addEventListener('mouseup',()=>{if(!getSelection().toString()){const i=b.querySelector('input');i&&i.focus({preventScroll:true})}});
@@ -766,7 +779,7 @@ function chPos(){const DW=desk.clientWidth,DH=desk.clientHeight;const ww=Math.mi
 function rChanges(w){
   const scope=w.mode!=='changes'?'head':w.scope,ch=changed(scope);
   w.el.querySelector('.tt').innerHTML=pdot()+'Lookout <small>— '+esc(cur.name)+'</small>';
-  w.el.querySelector('.tbx').innerHTML='<button class="ib" data-a="float" aria-pressed="'+w.float+'" title="Float on top" aria-label="Float on top"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 17v5M8 3h8l-1 6 3 4H6l3-4z"/></svg></button>';
+  w.el.querySelector('.tbx').innerHTML='<button class="ib" data-a="float" data-ms="out" data-mss aria-pressed="'+w.float+'" title="Float on top" aria-label="Float on top"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 17v5M8 3h8l-1 6 3 4H6l3-4z"/></svg></button>';
   const paths=w.mode==='all'?Object.keys(F).filter(p=>F[p].work!=null||status(p,scope)).sort():ch;
   const tree={};for(const p of paths){let n=tree;const parts=p.split('/');parts.slice(0,-1).forEach(d=>{n[d]=n[d]||{};n=n[d]});n[parts.at(-1)]=p}
   const rows=[];
@@ -788,9 +801,9 @@ function rChanges(w){
     rows.push('<button class="row flat'+(pulse?' pulse':'')+'" style="padding-left:12px" data-p="'+esc(v)+'" title="'+esc(v)+'">'+ficon(v)+'<span class="fn '+st+'">'+esc(name)+'</span><span class="pth">'+esc(dir)+'</span><span class="nums">'+(d.p?'<span class="p">+'+d.p+'</span> ':'')+(d.m?'<span class="m">−'+d.m+'</span>':'')+'</span><span class="st '+st+'">'+st+'</span></button>')}
   const cl=S.claude,cs=!cl?'not running':cl.state==='working'?'working…':'idle';
   const b=w.el.querySelector('.wb');const st=b.querySelector('.tree')?.scrollTop||0,hst=b.querySelector('.hl')?.scrollTop||0,sst=b.querySelector('.sb')?.scrollTop||0;
-  b.innerHTML='<div class="chg'+(w.side?'':' noside')+'">'+sideHtml(w)+'<div class="mainc"><div class="bar"><button class="ib sbt" data-a="side" aria-pressed="'+w.side+'" title="Toggle sidebar" aria-label="Toggle sidebar"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg></button><span class="vt">'+({all:'Files',history:'History',changes:'Changes',sessions:'Sessions',tasks:'Tasks',ports:'Ports'})[w.mode]+'</span>'+(w.mode==='sessions'&&container.up?'<button class="sbtn" data-new="1">+ New terminal</button>':'')+(w.mode==='tasks'?'<button class="sbtn" data-edit="1">Edit tasks.toml</button>':'')+(w.mode!=='changes'?'':'<span class="seg" role="group" aria-label="Compare against"><button data-s="head" aria-pressed="'+(scope==='head')+'">Since HEAD</button><button data-s="turn" aria-pressed="'+(scope==='turn')+'">Last turn</button></span>')+'</div>'+
-   (w.mode==='sessions'?sessionsBody():w.mode==='tasks'?tasksBody():w.mode==='ports'?portsBody():w.mode==='history'?histBody():'<div class="tree">'+(rows.length?rows.join(''):'<div class="empty"><b>No changes</b>'+(scope==='turn'?'Claude\'s last turn didn\'t touch any files.':'Working tree matches HEAD.')+'</div>')+'</div>')+
-   '<div class="foot">'+syncHtml()+'<span class="grow"></span><span><span class="dot '+(cl?cl.state:'')+'" style="display:inline-block;margin-right:5px"></span>claude '+cs+'</span></div>'+
+  b.innerHTML='<div class="chg'+(w.side?'':' noside')+'">'+sideHtml(w)+'<div class="mainc"><div class="bar" data-ms="M2"><button class="ib sbt" data-a="side" aria-pressed="'+w.side+'" title="Toggle sidebar" aria-label="Toggle sidebar"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg></button><span class="vt">'+({all:'Files',history:'History',changes:'Changes',sessions:'Sessions',tasks:'Tasks',ports:'Ports'})[w.mode]+'</span>'+(w.mode==='sessions'&&container.up?'<button class="sbtn" data-new="1">+ New terminal</button>':'')+(w.mode==='tasks'?'<button class="sbtn" data-edit="1" data-ms="M4" data-mss>Edit tasks.toml</button>':'')+(w.mode!=='changes'?'':'<span class="seg" role="group" aria-label="Compare against" data-ms="out" data-mss><button data-s="head" aria-pressed="'+(scope==='head')+'">Since HEAD</button><button data-s="turn" aria-pressed="'+(scope==='turn')+'">Last turn</button></span>')+'</div>'+
+   (w.mode==='sessions'?sessionsBody():w.mode==='tasks'?tasksBody():w.mode==='ports'?portsBody():w.mode==='history'?histBody():'<div class="tree" data-ms="M3">'+(rows.length?rows.join(''):'<div class="empty"><b>No changes</b>'+(scope==='turn'?'Claude\'s last turn didn\'t touch any files.':'Working tree matches HEAD.')+'</div>')+'</div>')+
+   '<div class="foot" data-ms="M5">'+syncHtml()+'<span class="grow"></span><span><span class="dot '+(cl?cl.state:'')+'" style="display:inline-block;margin-right:5px"></span>claude '+cs+'</span></div>'+
    '</div></div>';
   const tre=b.querySelector('.tree');if(tre)tre.scrollTop=st;const hl2=b.querySelector('.hl');if(hl2){hl2.scrollTop=hst;bindHist(b,()=>render(w))}const sbx=b.querySelector('.sb');if(sbx)sbx.scrollTop=sst;
   b.querySelectorAll('[data-att]').forEach(x=>x.onclick=()=>attach(x.dataset.att));
@@ -832,21 +845,21 @@ function rDiff(w){
   if(t.type==='work'){a=base(t.path,t.scope);c=F[t.path]?F[t.path].work:null;from=t.scope==='turn'?'before turn':'HEAD';to='working tree'}
   else if(t.type==='commit'){const cm=commits.find(x=>x.hash===t.hash);const f=cm&&cm.files.find(x=>x.p===t.path);a=f?f.a:null;c=f?f.b:null;from=(cm&&cm.parents[0])||'empty';to=t.hash}
   const lg=lang(t.path);
-  const bar='<div class="bar"><div class="dhead"><code>'+esc(t.path)+'</code>'+(t.type!=='file'?'<span class="vs">'+esc(from)+' → '+esc(to)+'</span>':'')+'</div>'+(t.type!=='file'?'<span class="seg" role="group" aria-label="Diff layout"><button data-v="inline" aria-pressed="'+(w.mode==='inline')+'">Inline</button><button data-v="split" aria-pressed="'+(w.mode==='split')+'">Side by side</button></span>':'')+((t.type==='work'&&c!=null)?'<button class="sbtn" data-open="1">Open file</button>':'')+'</div>';
+  const bar='<div class="bar" data-ms="M4"><div class="dhead"><code>'+esc(t.path)+'</code>'+(t.type!=='file'?'<span class="vs">'+esc(from)+' → '+esc(to)+'</span>':'')+'</div>'+(t.type!=='file'?'<span class="seg" role="group" aria-label="Diff layout"><button data-v="inline" aria-pressed="'+(w.mode==='inline')+'">Inline</button><button data-v="split" aria-pressed="'+(w.mode==='split')+'">Side by side</button></span>':'')+((t.type==='work'&&c!=null)?'<button class="sbtn" data-open="1">Open file</button>':'')+'</div>';
   let body='';
   if(t.type==='file'){
     const src=F[t.path]?F[t.path].work||'':'';const d=diff(F[t.path]?.head,src);const mark={};let pend=0;
     for(const o of d){if(o.t==='-')pend++;else if(o.t==='+'){mark[o.b]=pend>0?'m':'a';if(pend>0)pend--}else pend=0}
-    body=src?'<div class="code file">'+src.split('\n').map((l,i)=>'<div class="r"><b class="gm '+(mark[i+1]||'')+'"></b><i>'+(i+1)+'</i><code>'+(hl(l,lg)||' ')+'</code></div>').join('')+'</div>':'<div class="empty"><b>File no longer exists</b>It was deleted from the working tree.</div>';
+    body=src?'<div class="code file" data-ms="M4">'+src.split('\n').map((l,i)=>'<div class="r"><b class="gm '+(mark[i+1]||'')+'"></b><i>'+(i+1)+'</i><code>'+(hl(l,lg)||' ')+'</code></div>').join('')+'</div>':'<div class="empty"><b>File no longer exists</b>It was deleted from the working tree.</div>';
   }else if(a==null&&c==null){body='<div class="empty"><b>Nothing to compare</b></div>'}
   else{
     const d=diff(a,c);
-    if(w.mode==='inline')body='<div class="code">'+d.map(o=>'<div class="r '+(o.t==='+'?'add':o.t==='-'?'del':'')+'"><i>'+(o.a||'')+'</i><i>'+(o.b||'')+'</i><s>'+(o.t==='='?'':o.t==='-'?'−':'+')+'</s><code>'+(hl(o.s,lg)||' ')+'</code></div>').join('')+'</div>';
+    if(w.mode==='inline')body='<div class="code" data-ms="M4">'+d.map(o=>'<div class="r '+(o.t==='+'?'add':o.t==='-'?'del':'')+'"><i>'+(o.a||'')+'</i><i>'+(o.b||'')+'</i><s>'+(o.t==='='?'':o.t==='-'?'−':'+')+'</s><code>'+(hl(o.s,lg)||' ')+'</code></div>').join('')+'</div>';
     else{const L1=[],R1=[];let dl=[],ad=[];
       const flush=()=>{const n=Math.max(dl.length,ad.length);for(let i=0;i<n;i++){L1.push(dl[i]?['del',dl[i]]:['nil']);R1.push(ad[i]?['add',ad[i]]:['nil'])}dl=[];ad=[]};
       for(const o of d){if(o.t==='-')dl.push(o);else if(o.t==='+')ad.push(o);else{flush();L1.push(['',o]);R1.push(['',o])}}flush();
       const col=(rows,side)=>'<div class="code">'+rows.map(([cls,o])=>'<div class="r '+cls+'"><i>'+(o?(side==='l'?o.a:o.b)||'':'')+'</i><s>'+(cls==='add'?'+':cls==='del'?'−':'')+'</s><code>'+(o?hl(o.s,lg)||' ':' ')+'</code></div>').join('')+'</div>';
-      body='<div class="split">'+col(L1,'l')+col(R1,'r')+'</div>'}
+      body='<div class="split" data-ms="M4">'+col(L1,'l')+col(R1,'r')+'</div>'}
   }
   const sc=b.querySelector('.code,.split');const top=sc?sc.scrollTop:0;
   b.innerHTML=bar+body;
@@ -937,7 +950,7 @@ function histBody(){
     '<div class="par">'+(c.parents.length?(c.parents.length>1?'Merge of ':'Parent ')+c.parents.map(p=>'<button class="hash" data-go="'+p+'">'+p+'</button>').join(' + '):'Root commit')+(ahead?' <span class="ahead">not pushed</span>':'')+'</div>'+
     (c.parents.length>1?'<div class="meta">Changes brought in, compared with first parent</div>':'')+
     c.files.map(f=>frow(f.a==null?'A':f.b==null?'D':'M',f.p,f.a,f.b,'data-cp')).join('')}
-  return '<div class="hist"><div class="hl">'+list+'</div><div class="hd">'+det+'</div></div>';
+  return '<div class="hist" data-ms="M5"><div class="hl">'+list+'</div><div class="hd">'+det+'</div></div>';
 }
 function bindHist(b,rr){
   b.querySelectorAll('[data-h]').forEach(x=>x.onclick=()=>{histSel=x.dataset.h;rr()});
@@ -953,7 +966,7 @@ const got=new Set();
 function goal(k){if(got.has(k))return;got.add(k);const w=W.get('guide');if(w)render(w)}
 function rGuide(w){
   w.el.querySelector('.tt').textContent='Try it';
-  w.el.querySelector('.wb').innerHTML='<div class="guide"><p>A simulated Lookout session with two sample projects. Nothing here touches a real container.</p><ol>'+G.map(([k,t],i)=>'<li class="'+(got.has(k)?'ok':'')+'"><i>'+(got.has(k)?'✓':i+1)+'</i><span>'+esc(t)+'</span></li>').join('')+'</ol><small>Drag windows by their title bars. Every window is separate, like in the real app.</small></div>';
+  w.el.querySelector('.wb').innerHTML='<div class="guide" data-ms="out"><p>A simulated Lookout session with two sample projects. Nothing here touches a real container.</p><ol>'+G.map(([k,t],i)=>'<li class="'+(got.has(k)?'ok':'')+'"><i>'+(got.has(k)?'✓':i+1)+'</i><span>'+esc(t)+'</span></li>').join('')+'</ol><small>Drag windows by their title bars. Every window is separate, like in the real app.</small></div>';
 }
 
 /* ---------- actions (formerly the tray menu, now the Changes sidebar) ---------- */
@@ -981,7 +994,7 @@ function showProjects(){const DW=desk.clientWidth,DH=desk.clientHeight,ww=Math.m
 function rProjects(w){
   w.el.querySelector('.tt').textContent='Projects';
   const b=w.el.querySelector('.wb');
-  b.innerHTML='<div class="pw"><div class="pwh"><span class="pwi"><svg viewBox="0 0 64 64" aria-hidden="true"><defs><linearGradient id="lkg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3b1d3a"/><stop offset="1" stop-color="#c2546a"/></linearGradient></defs><rect x="2" y="2" width="60" height="60" rx="14" fill="url(#lkg)"/><g fill="none" stroke="#ffd9a0" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><circle cx="21" cy="38" r="9"/><circle cx="43" cy="38" r="9"/><path d="M30 38h4M14 30l5-13h7l1 11M50 30l-5-13h-7l-1 11"/></g></svg></span><div><b>Lookout</b><span>Open a project to see its files, changes and sessions.</span></div></div>'+
+  b.innerHTML='<div class="pw" data-ms="M1"><div class="pwh"><span class="pwi"><svg viewBox="0 0 64 64" aria-hidden="true"><defs><linearGradient id="lkg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3b1d3a"/><stop offset="1" stop-color="#c2546a"/></linearGradient></defs><rect x="2" y="2" width="60" height="60" rx="14" fill="url(#lkg)"/><g fill="none" stroke="#ffd9a0" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><circle cx="21" cy="38" r="9"/><circle cx="43" cy="38" r="9"/><path d="M30 38h4M14 30l5-13h7l1 11M50 30l-5-13h-7l-1 11"/></g></svg></span><div><b>Lookout</b><span>Open a project to see its files, changes and sessions.</span></div></div>'+
    '<div class="pwl">'+PROJ.map(q=>'<button class="pwr" data-proj="'+q.id+'"><i class="pdot" style="background:'+q.color+'"></i><span class="pwn"><b>'+esc(q.name)+'</b><code>~/code/'+esc(q.name)+'</code></span><span class="sbtn">Open</span></button>').join('')+'</div>'+
    '<div class="pwf"><button class="sbtn" data-openp="1">Open Project…</button></div></div>';
   b.querySelectorAll('[data-proj]').forEach(x=>x.onclick=()=>{use(PROJ.find(q=>q.id===x.dataset.proj));showChanges()});
@@ -1010,24 +1023,24 @@ const plain=x=>x.replace(/<[^>]+>/g,'').replace(/&lt;/g,'<').replace(/&gt;/g,'>'
 const BI=(d)=>'<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">'+d+'</svg>';
 function sessionsBody(){
   const ss=Object.values(S);
-  if(!container.up)return'<div class="lst"><div class="empty"><b>Container stopped</b>Start it to run sessions.</div></div>';
-  if(!ss.length)return'<div class="lst"><div class="empty"><b>No sessions</b>Start a task or open a new terminal.</div></div>';
-  return'<div class="lst">'+ss.map(s=>{const att=W.has(tid(s.name));const lab=s.state==='working'?'working':s.state==='dead'?'exited':att?'open':'detached';
+  if(!container.up)return'<div class="lst" data-ms="M2"><div class="empty"><b>Container stopped</b>Start it to run sessions.</div></div>';
+  if(!ss.length)return'<div class="lst" data-ms="M2"><div class="empty"><b>No sessions</b>Start a task or open a new terminal.</div></div>';
+  return'<div class="lst" data-ms="M2">'+ss.map(s=>{const att=W.has(tid(s.name));const lab=s.state==='working'?'working':s.state==='dead'?'exited':att?'open':'detached';
     const tail=s.lines.filter(l=>l&&plain(l).trim()).slice(-2).map(l=>esc(plain(l))).join('\n')||' ';
     return'<div class="sr"><span class="tico big">'+ico(sIcon(s),18)+'<span class="dot '+s.state+'"></span></span><div class="sinfo"><div class="sn"><b>'+esc(s.name)+'</b><span class="tg2 '+lab+'">'+lab+'</span></div><code class="scmd">'+esc(s.cmd)+'</code></div>'+
     '<div class="sact"><button class="sbtn" data-att="'+esc(s.name)+'">'+(att?'Show':'Open')+'</button><button class="pb" data-kill="'+esc(s.name)+'" title="Kill session" aria-label="Kill session '+esc(s.name)+'">'+BI('<path d="M6 6l12 12M18 6L6 18"/>')+'</button></div>'+
-    '<pre class="pv">'+tail+'</pre></div>'}).join('')+'</div>';
+    '<pre class="pv" data-ms="v1.1">'+tail+'</pre></div>'}).join('')+'</div>';
 }
 function tasksBody(){
   const ks=Object.keys(TASKS);
-  if(!ks.length)return'<div class="lst"><div class="empty"><b>No tasks</b>Add some to .devcontainer/tasks.toml.</div></div>';
-  return'<div class="lst">'+ks.map(k=>{const s=S[k],run=s&&s.alive;const st=!run?'stopped':s.state==='dead'?'exited':s.state==='working'?'working':'running';
+  if(!ks.length)return'<div class="lst" data-ms="M2"><div class="empty"><b>No tasks</b>Add some to .devcontainer/tasks.toml.</div></div>';
+  return'<div class="lst" data-ms="M2">'+ks.map(k=>{const s=S[k],run=s&&s.alive;const st=!run?'stopped':s.state==='dead'?'exited':s.state==='working'?'working':'running';
     return'<div class="sr"><span class="tico big">'+ico(TICON[k],18)+(run?'<span class="dot '+s.state+'"></span>':'')+'</span><div class="sinfo"><div class="sn"><b>'+esc(k)+'</b><span class="tg2 '+st+'">'+st+'</span></div><code class="scmd">'+esc(TASKS[k])+'</code></div>'+
     '<div class="sact">'+(run?'<button class="sbtn" data-att="'+esc(k)+'">Open</button>':'<button class="sbtn pri" data-task="'+esc(k)+'"'+(container.up?'':' disabled')+'>'+BI('<path d="M7 5l12 7-12 7z" fill="currentColor"/>')+' Start</button>')+'</div></div>'}).join('')+
     '<p class="lnote">Started tasks run detached in tmux. Open one to attach a Terminal window.</p></div>';
 }
 function portsBody(){
-  return'<div class="lst">'+PORTS.map(x=>{const on=S[x.s]&&S[x.s].state==='running';const hp=hostOf(x),moved=hp!==x.p,u='http://localhost:'+hp;
+  return'<div class="lst" data-ms="M6">'+PORTS.map(x=>{const on=S[x.s]&&S[x.s].state==='running';const hp=hostOf(x),moved=hp!==x.p,u='http://localhost:'+hp;
     return'<div class="sr"><span class="tico big">'+ico('globe',18)+'<span class="dot '+(on?'running':'')+'"></span></span><div class="sinfo"><div class="sn"><b>localhost:'+hp+'</b>'+(moved?'<span class="remap">→ :'+x.p+' in container</span>':'')+'<span class="tg2 '+(on?'running':'stopped')+'">'+(on?'listening':'not listening')+'</span></div><code class="scmd">task '+esc(x.s)+(moved?' · '+x.p+' is taken by '+esc(portOwner(x.p)||'another project'):' · appPort '+x.p)+'</code></div>'+
     '<div class="sact"><button class="pb" data-copy="'+u+'" title="Copy URL" aria-label="Copy '+u+'">'+BI('<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/>')+'</button><button class="pb" data-port="'+hp+'" title="Open in browser" aria-label="Open '+u+'">'+BI('<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>')+'</button></div></div>'}).join('')+
     '<p class="lnote">Ports come from <code>appPort</code> in devcontainer.json. When another open project already publishes the same port, Lookout maps this one to the next free port on your Mac. The dev container CLI publishes them; it doesn\'t auto-forward like VS Code.</p></div>';
@@ -1040,33 +1053,34 @@ function sideHtml(w){
     const ns=Object.keys(S).length;
     const rb=(attr,title,icon,extra,sel)=>'<button class="rb'+(sel?' sel':'')+'" '+attr+' title="'+title+'" aria-label="'+title+'">'+icon+(extra||'')+'</button>';
     const idleN=Object.keys(TASKS).filter(k=>!S[k]).length;
-    return '<nav class="rail" aria-label="Views">'+
+    return '<nav class="rail" data-ms="M1" aria-label="Views">'+
      '<button class="rb" data-xs="1" title="'+(container.up?'Container running':'Container stopped')+' · open sidebar" aria-label="'+(container.up?'Container running':'Container stopped')+', open sidebar">'+BI('<rect x="3" y="7" width="18" height="13" rx="2"/><path d="M8 7V4h8v3"/>')+'<span class="rst"><span class="dot '+(container.up?'running':'dead')+'"></span></span></button>'+
      '<hr>'+
      rb('data-m="all"','Files',BI('<path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'),'',w.mode==='all')+
-     rb('data-m="changes"','Changes',BI('<circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="9" r="2.5"/><path d="M6 8.5v7M18 11.5c0 4-6 3-11.5 5"/>'),nc?'<span class="rbb">'+nc+'</span>':'',w.mode==='changes')+
+     rb('data-m="changes"','Changes',BI('<circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="9" r="2.5"/><path d="M6 8.5v7M18 11.5c0 4-6 3-11.5 5"/>'),nc?'<span class="rbb" data-ms="M3" data-mss>'+nc+'</span>':'',w.mode==='changes')+
      rb('data-m="history"','History',BI('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'),'',w.mode==='history')+
-     rb('data-m="sessions"','Sessions ('+ns+')',BI('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/>'),ns?'<span class="rbb n">'+ns+'</span>':'',w.mode==='sessions')+
+     rb('data-m="sessions"','Sessions ('+ns+')',BI('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/>'),ns?'<span class="rbb n" data-ms="M3" data-mss>'+ns+'</span>':'',w.mode==='sessions')+
      (container.up?rb('data-new="1"','New terminal',BI('<path d="M12 5v14M5 12h14"/>')):'')+
-     rb('data-m="tasks"','Tasks',BI('<path d="M7 5l12 7-12 7z"/>'),idleN?'<span class="rbb n">'+idleN+'</span>':'',w.mode==='tasks')+
-     rb('data-m="ports"','Ports: '+livePorts()+' of '+PORTS.length+' listening',BI('<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/>'),'<span class="rbb '+(livePorts()?'g':'n')+'">'+livePorts()+'</span>',w.mode==='ports')+
+     rb('data-m="tasks"','Tasks',BI('<path d="M7 5l12 7-12 7z"/>'),idleN?'<span class="rbb n" data-ms="M3" data-mss>'+idleN+'</span>':'',w.mode==='tasks')+
+     rb('data-m="ports"','Ports: '+livePorts()+' of '+PORTS.length+' listening',BI('<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/>'),'<span class="rbb '+(livePorts()?'g':'n')+'" data-ms="M6" data-mss>'+livePorts()+'</span>',w.mode==='ports')+
      '<hr>'+
-     rb('data-show="guide"','Demo guide',BI('<path d="M5 4h14v16H5zM9 9h6M9 13h6"/>'))+
+     rb('data-show="guide" data-ms="out" data-mss','Demo guide',BI('<path d="M5 4h14v16H5zM9 9h6M9 13h6"/>'))+
      '</nav>';
   }
-  return '<aside class="sb" aria-label="Project">'+
+  return '<aside class="sb" data-ms="M1" aria-label="Project">'+
    
    '<div class="pj"><div class="pjn"><span class="dot '+(container.busy?'working':container.up?'running':'dead')+'"></span><b>'+esc(cur.name)+'</b><span class="grow"></span>'+
    '<button class="pb" data-rb="1" title="Rebuild container" aria-label="Rebuild container"'+(container.busy?' disabled':'')+'>'+BI('<path d="M20 11a8 8 0 0 0-14.9-3.6M4 4v4h4M4 13a8 8 0 0 0 14.9 3.6M20 20v-4h-4"/>')+'</button>'+
    '<button class="pb" data-c="1" title="'+(container.up?'Stop container':'Start container')+'" aria-label="'+(container.up?'Stop container':'Start container')+'"'+(container.busy?' disabled':'')+'>'+(container.up?BI('<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/>'):BI('<path d="M7 5l12 7-12 7z" fill="currentColor"/>'))+'</button></div>'+
    '<div class="pjm">'+(container.busy?'rebuilding…':container.up?'container '+container.id.slice(0,7):'container stopped')+'</div></div>'+
-   '<nav class="nav" aria-label="Views"><button class="si2 nv'+(w.mode==='all'?' sel':'')+'" data-m="all" aria-current="'+(w.mode==='all')+'">'+BI('<path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>')+'<span class="nm">Files</span></button><button class="si2 nv'+(w.mode==='changes'?' sel':'')+'" data-m="changes" aria-current="'+(w.mode==='changes')+'">'+BI('<circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="9" r="2.5"/><path d="M6 8.5v7M18 11.5c0 4-6 3-11.5 5"/>')+'<span class="nm">Changes</span>'+(nc?'<span class="cnt">'+nc+'</span>':'')+'</button><button class="si2 nv'+(w.mode==='history'?' sel':'')+'" data-m="history" aria-current="'+(w.mode==='history')+'">'+BI('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>')+'<span class="nm">History</span><span class="tg">⌘2</span></button><button class="si2 nv'+(w.mode==='sessions'?' sel':'')+'" data-m="sessions">'+BI('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/>')+'<span class="nm">Sessions</span>'+(ss.length?'<span class="cnt">'+ss.length+'</span>':'')+'</button><button class="si2 nv'+(w.mode==='tasks'?' sel':'')+'" data-m="tasks">'+BI('<path d="M7 5l12 7-12 7z"/>')+'<span class="nm">Tasks</span><span class="cnt">'+Object.keys(TASKS).length+'</span></button><button class="si2 nv'+(w.mode==='ports'?' sel':'')+'" data-m="ports">'+BI('<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/>')+'<span class="nm">Ports</span><span class="pc'+(livePorts()?' on':'')+'">'+livePorts()+'/'+PORTS.length+'</span></button></nav>'+
-   '<div class="sbh">Views</div><button class="si2" data-show="guide">'+BI('<path d="M5 4h14v16H5zM9 9h6M9 13h6"/>')+'<span class="nm">Demo guide</span></button>'+
+   '<nav class="nav" aria-label="Views"><button class="si2 nv'+(w.mode==='all'?' sel':'')+'" data-m="all" aria-current="'+(w.mode==='all')+'">'+BI('<path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>')+'<span class="nm">Files</span></button><button class="si2 nv'+(w.mode==='changes'?' sel':'')+'" data-m="changes" aria-current="'+(w.mode==='changes')+'">'+BI('<circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="9" r="2.5"/><path d="M6 8.5v7M18 11.5c0 4-6 3-11.5 5"/>')+'<span class="nm">Changes</span>'+(nc?'<span class="cnt" data-ms="M3" data-mss>'+nc+'</span>':'')+'</button><button class="si2 nv'+(w.mode==='history'?' sel':'')+'" data-m="history" aria-current="'+(w.mode==='history')+'">'+BI('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>')+'<span class="nm">History</span><span class="tg" data-ms="M5" data-mss>⌘2</span></button><button class="si2 nv'+(w.mode==='sessions'?' sel':'')+'" data-m="sessions">'+BI('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/>')+'<span class="nm">Sessions</span>'+(ss.length?'<span class="cnt" data-ms="M3" data-mss>'+ss.length+'</span>':'')+'</button><button class="si2 nv'+(w.mode==='tasks'?' sel':'')+'" data-m="tasks">'+BI('<path d="M7 5l12 7-12 7z"/>')+'<span class="nm">Tasks</span><span class="cnt" data-ms="M3" data-mss>'+Object.keys(TASKS).length+'</span></button><button class="si2 nv'+(w.mode==='ports'?' sel':'')+'" data-m="ports">'+BI('<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/>')+'<span class="nm">Ports</span><span class="pc'+(livePorts()?' on':'')+'" data-ms="M6" data-mss>'+livePorts()+'/'+PORTS.length+'</span></button></nav>'+
+   '<div class="sbh" data-ms="out" data-mss>Views</div><button class="si2" data-show="guide" data-ms="out" data-mss>'+BI('<path d="M5 4h14v16H5zM9 9h6M9 13h6"/>')+'<span class="nm">Demo guide</span></button>'+
    '</aside>';
 }
 document.addEventListener('pointerdown',e=>{if(!menu.hidden&&!menu.contains(e.target)&&!e.target.closest('.mb [data-mm]'))closeMenu()});
 document.addEventListener('keydown',e=>{if((e.metaKey||e.ctrlKey)&&e.shiftKey&&e.key===')'||((e.metaKey||e.ctrlKey)&&e.shiftKey&&e.code==='Digit0')){e.preventDefault();showProjects()}});
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeMenu()});
+$('#msToggle').onclick=e=>{const on=document.body.classList.toggle('ms-on');e.currentTarget.setAttribute('aria-pressed',on)};
 document.addEventListener('keydown',e=>{if((e.metaKey||e.ctrlKey)&&e.key==='1'){e.preventDefault();showChanges()}if((e.metaKey||e.ctrlKey)&&e.key==='2'){e.preventDefault();showHistory()}});
 function updBadge(){const prev=cur;let n=0;for(const q of PROJ){use(q);n+=changed('head').length}use(prev)}
 function openGuide(){openWin('guide','guide',{label:'Demo guide',x:16,y:Math.max(16,desk.clientHeight-350),w:310,h:330})}

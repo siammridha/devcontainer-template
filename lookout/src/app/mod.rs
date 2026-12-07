@@ -1,8 +1,10 @@
+mod file_list;
 mod list_view;
 mod project_window;
 mod projects_window;
 mod style;
 mod terminal_window;
+mod watch;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -352,7 +354,13 @@ fn main_menu(mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
                 ("Select All", "a", Some(sel!(selectAll:))),
             ][..],
         ),
-        ("View", &[("Refresh", "r", Some(sel!(refresh:)))][..]),
+        (
+            "View",
+            &[
+                ("Changes", "1", Some(sel!(showChanges:))),
+                ("Refresh", "r", Some(sel!(refresh:))),
+            ][..],
+        ),
         (
             "Window",
             &[

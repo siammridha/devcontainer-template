@@ -27,8 +27,9 @@ cargo build --release
 app=build/Lookout.app
 # A signed binary overwritten in place gets killed at launch: macOS keeps the old file's signature.
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$CARGO_TARGET_DIR/release/lookout" "$app/Contents/MacOS/Lookout"
+cp -R icons "$app/Contents/Resources/icons"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
