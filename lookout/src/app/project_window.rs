@@ -1,13 +1,15 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::time::Instant;
 
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBackingStoreType, NSControl, NSFont, NSFontWeightSemibold, NSImageView, NSLayoutConstraint,
-    NSScreen, NSTextField, NSView, NSVisualEffectMaterial, NSVisualEffectView, NSWindow,
-    NSWindowDelegate, NSWindowStyleMask,
+    NSBackingStoreType, NSControl, NSFont, NSFontWeightBold, NSFontWeightSemibold, NSImageView,
+    NSLayoutConstraint, NSScreen, NSTableView, NSTextField, NSView, NSVisualEffectMaterial,
+    NSVisualEffectView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize, NSString, ns_string};
 
@@ -15,19 +17,25 @@ use lookout::container::{
     Cmd, Output, State, Toggle, kiri_status_cmd, kiri_stopped, last_lines, parse_state,
     rebuild_cmd, start_cmd, start_kiri_cmd, state_cmd, stop_cmd,
 };
+use lookout::git::{self, Repo};
 use lookout::lists::{Body, Row, Tag, open_command, sessions_body, shown_command, tasks_body};
 use lookout::projects::Project;
 use lookout::refresh::Throttle;
 use lookout::sessions::{self, Sessions, next_shell_name};
 use lookout::tasks::{self, Task};
+use lookout::tree::{self, Kind as TreeKind, change_rows, tree_rows};
 
+use super::file_list::{self, FileList};
 use super::style::{
-    ACC, AMBER, DIM, FlatButton, GLASS, GREEN, INK, Kind, Panel, RED, RowControl, WHITE, WIN, add,
-    at_most, dot, eq, fill, fill_width, frosted, height_of, hex, hex_alpha, line, panel, shrinks,
-    size, symbol_view, text,
+    ACC, AMBER, BADGE_GRAY, BADGE_INK, BUTTON_FILL, Badge, DIM, FlatButton, GLASS, GREEN, INK,
+    Kind, Panel, RED, RowControl, WHITE, WIN, add, at_most, dot, eq, fill, fill_width, frosted,
+    height_of, hex, hex_alpha, line, panel, shrinks, size, symbol_view, text,
 };
+use super::watch::Watcher;
 use super::{in_background, list_view, open_terminal, terminal_open};
 
+// Sidebar items and rail buttons are this far apart, so the icons line up either way.
+const NAV_PITCH: f64 = 40.0;
 const TASKS_NOTE: &str =
     "Started tasks run detached in abduco. Open one to attach a terminal window.";
 
@@ -39,14 +47,23 @@ const VIEWS: [(&str, &str, u8); 6] = [
     ("Tasks", "play", 2),
     ("Ports", "globe", 6),
 ];
+const FILES: usize = 0;
+const CHANGES: usize = 1;
 const SESSIONS: usize = 3;
+const TASKS: usize = 4;
 const SIDEBAR_WIDTH: f64 = 196.0;
 const RAIL_WIDTH: f64 = 46.0;
 
 struct NavItem {
     row: Retained<RowControl>,
     icon: Retained<NSImageView>,
-    name: Retained<NSTextField>,
+    badge: Option<Badge>,
+}
+
+struct RailItem {
+    button: Retained<RowControl>,
+    icon: Retained<NSImageView>,
+    badge: Option<Badge>,
 }
 
 pub struct Ivars {
@@ -67,7 +84,7 @@ pub struct Ivars {
     sidebar_hidden: Retained<NSLayoutConstraint>,
     rail_container: Retained<RowControl>,
     rail_dot: Retained<Panel>,
-    rail_views: Vec<(Retained<RowControl>, Retained<NSImageView>)>,
+    rail_views: Vec<RailItem>,
     rail_new: Retained<RowControl>,
     rail_new_shown: Retained<NSLayoutConstraint>,
     rail_new_hidden: Retained<NSLayoutConstraint>,
@@ -83,6 +100,18 @@ pub struct Ivars {
     reading: Cell<bool>,
     reread: Cell<bool>,
     throttle: RefCell<Throttle>,
+    file_list: RefCell<Option<Retained<FileList>>>,
+    repo: RefCell<Option<Option<Repo>>>,
+    expanded: RefCell<HashSet<String>>,
+    selected_path: RefCell<Option<String>>,
+    git_reading: Cell<bool>,
+    git_again: Cell<bool>,
+    stale: Cell<bool>,
+    git_error: RefCell<Option<String>>,
+    closed: Cell<bool>,
+    watcher: RefCell<Option<Watcher>>,
+    /// `None` while nothing is watched, so a failed start is tried again on the next read.
+    watched_git_dir: RefCell<Option<Option<PathBuf>>>,
 }
 
 define_class!(
@@ -98,12 +127,18 @@ define_class!(
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _note: &NSNotification) {
             self.refresh(false);
+            let ivars = self.ivars();
+            if ivars.stale.get() {
+                self.read_git();
+            }
         }
 
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _note: &NSNotification) {
             let ivars = self.ivars();
             ivars.window.setDelegate(None);
+            ivars.closed.set(true);
+            ivars.watcher.take();
             super::project_window_closed(&ivars.project.path);
         }
     }
@@ -167,6 +202,32 @@ define_class!(
             if let Some(index) = sender.and_then(|s| usize::try_from(s.tag()).ok()) {
                 self.select(index);
             }
+        }
+
+        #[unsafe(method(showChanges:))]
+        fn show_changes(&self, _sender: Option<&AnyObject>) {
+            self.select(CHANGES);
+        }
+
+        #[unsafe(method(clickFile:))]
+        fn click_file(&self, sender: Option<&NSTableView>) {
+            let ivars = self.ivars();
+            let row = sender.and_then(|table| {
+                ivars.file_list.borrow().as_ref()?.row(table.clickedRow())
+            });
+            let Some(row) = row else { return };
+            match row.kind {
+                TreeKind::Folder { .. } => {
+                    let mut expanded = ivars.expanded.borrow_mut();
+                    if !expanded.remove(&row.path) {
+                        expanded.insert(row.path);
+                    }
+                }
+                TreeKind::File { .. } => {
+                    ivars.selected_path.replace(Some(row.path));
+                }
+            }
+            self.show_selected_view();
         }
 
         #[unsafe(method(toggleSidebar:))]
@@ -346,19 +407,34 @@ impl ProjectWindow {
                 eq(&row.leadingAnchor(), &sidebar.leadingAnchor(), 6.0);
                 eq(&sidebar.trailingAnchor(), &row.trailingAnchor(), 6.0);
                 height_of(&row, 28.0);
-                let icon = symbol_view(mtm, symbol, DIM, 16.0, 18.0);
+                let icon = symbol_view(mtm, symbol, DIM, 18.0, 20.0);
                 add(&row, &icon);
                 eq(&icon.leadingAnchor(), &row.leadingAnchor(), 8.0);
                 eq(&icon.centerYAnchor(), &row.centerYAnchor(), 0.0);
-                let name = text(mtm, title, NSFont::systemFontOfSize(13.0), INK);
+                let font = NSFont::boldSystemFontOfSize(13.0);
+                let name = text(mtm, title, font, INK);
                 shrinks(&name);
                 add(&row, &name);
                 eq(&name.leadingAnchor(), &icon.trailingAnchor(), 7.0);
                 eq(&name.centerYAnchor(), &row.centerYAnchor(), 0.0);
-                at_most(&name.trailingAnchor(), &row.trailingAnchor(), -6.0);
+                let badge = matches!(i, CHANGES | SESSIONS | TASKS).then(|| {
+                    let font = NSFont::monospacedSystemFontOfSize_weight(11.0, unsafe {
+                        NSFontWeightSemibold
+                    });
+                    Badge::new(mtm, font, INK, BUTTON_FILL, 6.0)
+                });
+                match &badge {
+                    Some(badge) => {
+                        add(&row, &badge.pill);
+                        eq(&row.trailingAnchor(), &badge.pill.trailingAnchor(), 6.0);
+                        eq(&badge.pill.centerYAnchor(), &row.centerYAnchor(), 0.0);
+                        at_most(&name.trailingAnchor(), &badge.pill.leadingAnchor(), -7.0);
+                    }
+                    None => at_most(&name.trailingAnchor(), &row.trailingAnchor(), -6.0),
+                }
                 top = row.bottomAnchor();
-                gap = 1.0;
-                NavItem { row, icon, name }
+                gap = NAV_PITCH - 28.0;
+                NavItem { row, icon, badge }
             })
             .collect();
 
@@ -368,7 +444,7 @@ impl ProjectWindow {
             size(&button, 34.0, 34.0);
             eq(&button.centerXAnchor(), &rail.centerXAnchor(), 0.0);
             button.setToolTip(Some(&NSString::from_str(tip)));
-            let icon = symbol_view(mtm, symbol, DIM, 17.0, 34.0);
+            let icon = symbol_view(mtm, symbol, DIM, 18.0, 34.0);
             add(&button, &icon);
             eq(&icon.centerXAnchor(), &button.centerXAnchor(), 0.0);
             eq(&icon.centerYAnchor(), &button.centerYAnchor(), 0.0);
@@ -403,20 +479,39 @@ impl ProjectWindow {
             .enumerate()
             .map(|(i, (title, symbol, _))| {
                 let (button, icon) = rail_button(sel!(selectView:), i, symbol, title);
-                if i != SESSIONS + 1 {
+                if i != TASKS {
                     eq(&button.topAnchor(), &top, gap);
                 }
                 top = button.bottomAnchor();
-                gap = 2.0;
-                (button, icon)
+                gap = NAV_PITCH - 34.0;
+                let badge = matches!(i, CHANGES | SESSIONS | TASKS).then(|| {
+                    let font = NSFont::monospacedSystemFontOfSize_weight(10.0, unsafe {
+                        NSFontWeightBold
+                    });
+                    let badge = if i == CHANGES {
+                        Badge::new(mtm, font, BADGE_INK, AMBER, 3.0)
+                    } else {
+                        Badge::new(mtm, font, INK, BADGE_GRAY, 3.0)
+                    };
+                    add(&button, &badge.pill);
+                    eq(&badge.pill.topAnchor(), &button.topAnchor(), 1.0);
+                    eq(&button.trailingAnchor(), &badge.pill.trailingAnchor(), 0.0);
+                    badge
+                });
+                RailItem {
+                    button,
+                    icon,
+                    badge,
+                }
             })
             .collect();
-        let after_sessions = rail_views[SESSIONS].0.bottomAnchor();
-        let tasks_top = rail_views[SESSIONS + 1].0.topAnchor();
-        eq(&rail_new.topAnchor(), &after_sessions, 2.0);
+        let after_sessions = rail_views[SESSIONS].button.bottomAnchor();
+        let tasks_top = rail_views[TASKS].button.topAnchor();
+        eq(&rail_new.topAnchor(), &after_sessions, NAV_PITCH - 34.0);
         let rail_new_shown =
-            tasks_top.constraintEqualToAnchor_constant(&rail_new.bottomAnchor(), 2.0);
-        let rail_new_hidden = tasks_top.constraintEqualToAnchor_constant(&after_sessions, 2.0);
+            tasks_top.constraintEqualToAnchor_constant(&rail_new.bottomAnchor(), NAV_PITCH - 34.0);
+        let rail_new_hidden =
+            tasks_top.constraintEqualToAnchor_constant(&after_sessions, NAV_PITCH - 34.0);
         rail_new_hidden.setActive(true);
 
         let error_strip = panel(mtm, Some(hex(WIN)), 0.0);
@@ -493,13 +588,24 @@ impl ProjectWindow {
             reading: Cell::new(false),
             reread: Cell::new(false),
             throttle: RefCell::new(Throttle::default()),
+            file_list: RefCell::new(None),
+            repo: RefCell::new(None),
+            expanded: RefCell::new(HashSet::new()),
+            selected_path: RefCell::new(None),
+            git_reading: Cell::new(false),
+            git_again: Cell::new(false),
+            stale: Cell::new(false),
+            git_error: RefCell::new(None),
+            closed: Cell::new(false),
+            watcher: RefCell::new(None),
+            watched_git_dir: RefCell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         let ivars = this.ivars();
         let controls = [&**ivars.toggle, &**ivars.rebuild]
             .into_iter()
             .chain(ivars.nav.iter().map(|item| -> &NSControl { &item.row }))
-            .chain(ivars.rail_views.iter().map(|(b, _)| -> &NSControl { b }))
+            .chain(ivars.rail_views.iter().map(|r| -> &NSControl { &r.button }))
             .chain([&**ivars.rail_container, &**ivars.rail_new]);
         for control in controls {
             unsafe { control.setTarget(Some(&this)) };
@@ -507,8 +613,10 @@ impl ProjectWindow {
         ivars
             .window
             .setDelegate(Some(ProtocolObject::from_ref(&*this)));
+        this.watch(None);
         this.select(SESSIONS);
         this.apply_state();
+        this.apply_badges();
         ivars.window.setContentMinSize(NSSize::new(660.0, 360.0));
         ivars.window.setContentMaxSize(NSSize::new(660.0, f64::MAX));
         ivars.window.center();
@@ -523,19 +631,11 @@ impl ProjectWindow {
             item.row.set_selected(on);
             let color = hex(if on { ACC } else { DIM });
             item.icon.setContentTintColor(Some(&color));
-            item.name
-                .setTextColor(Some(&hex(if on { ACC } else { INK })));
-            let weight = if on {
-                unsafe { NSFontWeightSemibold }
-            } else {
-                0.0
-            };
-            item.name
-                .setFont(Some(&NSFont::systemFontOfSize_weight(13.0, weight)));
         }
-        for (i, (button, icon)) in ivars.rail_views.iter().enumerate() {
-            button.set_selected(i == index);
-            icon.setContentTintColor(Some(&hex(if i == index { ACC } else { DIM })));
+        for (i, item) in ivars.rail_views.iter().enumerate() {
+            item.button.set_selected(i == index);
+            item.icon
+                .setContentTintColor(Some(&hex(if i == index { ACC } else { DIM })));
         }
         self.show_selected_view();
     }
@@ -560,6 +660,7 @@ impl ProjectWindow {
             return;
         }
         drop(throttle);
+        self.read_git();
         ivars.reading.set(true);
         let path = ivars.project.path.clone();
         in_background(
@@ -594,9 +695,122 @@ impl ProjectWindow {
                 *ivars.sessions.borrow_mut() = sessions;
                 *ivars.tasks.borrow_mut() = tasks;
                 this.apply_state();
+                this.apply_badges();
                 this.show_selected_view();
             },
         );
+    }
+
+    fn read_git(&self) {
+        let ivars = self.ivars();
+        if ivars.git_reading.get() {
+            ivars.git_again.set(true);
+            return;
+        }
+        ivars.git_reading.set(true);
+        ivars.stale.set(false);
+        let path = ivars.project.path.clone();
+        in_background(
+            self,
+            self.mtm(),
+            move || git::read(&path),
+            |this, result| {
+                let ivars = this.ivars();
+                ivars.git_reading.set(false);
+                match result {
+                    Ok(repo) => {
+                        let git_dir = repo.as_ref().map(|r| r.git_dir.clone());
+                        if !ivars.closed.get()
+                            && ivars.watched_git_dir.borrow().as_ref() != Some(&git_dir)
+                        {
+                            this.watch(git_dir);
+                        }
+                        ivars.repo.replace(Some(repo));
+                        let failed = ivars.git_error.take();
+                        // Another action may have put its own error in the strip since.
+                        if failed.is_some_and(|e| ivars.error_label.stringValue().to_string() == e)
+                        {
+                            this.show_error(None);
+                        }
+                    }
+                    Err(e) => {
+                        this.show_error(Some(&e));
+                        ivars.git_error.replace(Some(e));
+                    }
+                }
+                this.apply_badges();
+                this.show_selected_view();
+                if ivars.git_again.replace(false) {
+                    this.read_git();
+                }
+            },
+        );
+    }
+
+    fn watch(&self, git_dir: Option<PathBuf>) {
+        let ivars = self.ivars();
+        let weak = Weak::new(self);
+        ivars.watcher.take();
+        *ivars.watcher.borrow_mut() =
+            Watcher::start(&ivars.project.path, git_dir.as_deref(), move || {
+                if let Some(this) = weak.load() {
+                    this.files_changed();
+                }
+            });
+        let watching = ivars.watcher.borrow().is_some();
+        ivars.watched_git_dir.replace(watching.then_some(git_dir));
+    }
+
+    fn files_changed(&self) {
+        let ivars = self.ivars();
+        let not_repo = matches!(*ivars.repo.borrow(), Some(None));
+        if not_repo && !ivars.project.path.join(".git").exists() {
+            return;
+        }
+        if ivars.window.isKeyWindow() {
+            self.read_git();
+        } else {
+            ivars.stale.set(true);
+        }
+    }
+
+    fn apply_badges(&self) {
+        let ivars = self.ivars();
+        let changes = match &*ivars.repo.borrow() {
+            Some(Some(repo)) => repo.changes.len(),
+            _ => 0,
+        };
+        let tasks = ivars.tasks.borrow();
+        let counts = tree::badges(
+            changes,
+            ivars.sessions.borrow().as_ref(),
+            tasks.as_deref().unwrap_or_default(),
+        );
+        let above_zero = |n: usize| (n > 0).then_some(n);
+        let sidebar = [
+            (CHANGES, above_zero(counts.changes)),
+            (SESSIONS, above_zero(counts.sessions)),
+            (TASKS, above_zero(counts.tasks)),
+        ];
+        let rail = [
+            (CHANGES, above_zero(counts.changes)),
+            (SESSIONS, above_zero(counts.sessions)),
+            (TASKS, above_zero(counts.tasks_not_started)),
+        ];
+        for (i, count) in sidebar {
+            if let Some(badge) = &ivars.nav[i].badge {
+                badge.set(count);
+            }
+        }
+        for (i, count) in rail {
+            if let Some(badge) = &ivars.rail_views[i].badge {
+                badge.set(count);
+            }
+        }
+        let tip = format!("Sessions ({})", counts.sessions);
+        ivars.rail_views[SESSIONS]
+            .button
+            .setToolTip(Some(&NSString::from_str(&tip)));
     }
 
     fn run_action(&self, doing: &'static str, cmd: Cmd) {
@@ -721,11 +935,21 @@ impl ProjectWindow {
 
     fn show_selected_view(&self) {
         let ivars = self.ivars();
-        let (name, _, milestone) = VIEWS[ivars.selected.get()];
+        let index = ivars.selected.get();
+        let (name, _, milestone) = VIEWS[index];
         let running = matches!(*ivars.state.borrow(), Some(State::Running { .. }));
         let sessions = ivars.sessions.borrow();
         let tasks = ivars.tasks.borrow();
         let path = &ivars.project.path;
+        let new_terminal =
+            name == "Sessions" && running && matches!(&*sessions, Some(Sessions::List(_)));
+        if ivars.rail_new.isHidden() == new_terminal {
+            ivars.rail_new.setHidden(!new_terminal);
+            swap(&ivars.rail_new_shown, &ivars.rail_new_hidden, new_terminal);
+        }
+        if index == FILES || index == CHANGES {
+            return self.show_files(index == CHANGES);
+        }
         let body = match name {
             "Sessions" => sessions_body(
                 running,
@@ -739,12 +963,11 @@ impl ProjectWindow {
                 format!("{name} comes in milestone {milestone}."),
             ),
         };
-        let new_terminal =
-            name == "Sessions" && running && matches!(&*sessions, Some(Sessions::List(_)));
-        if ivars.rail_new.isHidden() == new_terminal {
-            ivars.rail_new.setHidden(!new_terminal);
-            swap(&ivars.rail_new_shown, &ivars.rail_new_hidden, new_terminal);
-        }
+        self.show_list(name, new_terminal, body);
+    }
+
+    fn show_list(&self, name: &'static str, new_terminal: bool, body: Body) {
+        let ivars = self.ivars();
         let shown = (name, new_terminal, body);
         // Rebuilding an unchanged list would reset its scroll position on every refresh.
         if ivars.shown.borrow().as_ref() == Some(&shown) {
@@ -752,17 +975,76 @@ impl ProjectWindow {
         }
         let (name, new_terminal, body) = shown.clone();
         ivars.shown.replace(Some(shown));
-        if let Some(old) = ivars.list.take() {
-            old.removeFromSuperview();
-        }
+        ivars.file_list.take();
         let note = (name == "Tasks" && matches!(body, Body::Rows(_))).then_some(TASKS_NOTE);
         let list = list_view::build(self.mtm(), name, new_terminal, &body, note, self);
-        add(&ivars.detail_box, &list);
-        fill(&list, &ivars.detail_box);
+        self.replace_list(list);
         *ivars.rows.borrow_mut() = match body {
             Body::Rows(rows) => rows,
             Body::Empty(..) => Vec::new(),
         };
+    }
+
+    fn show_files(&self, flat: bool) {
+        let ivars = self.ivars();
+        let name = if flat { "Changes" } else { "Files" };
+        let git_error = ivars.git_error.borrow();
+        let rows = match &*ivars.repo.borrow() {
+            None if git_error.is_some() => Err(("Could not read git", "The error is shown above.")),
+            None => Err(("Loading…", "")),
+            Some(None) => Err((
+                "Not a git repository",
+                "Lookout shows changes for folders under git.",
+            )),
+            Some(Some(repo)) => {
+                let rows = if flat {
+                    change_rows(repo, file_list::theme())
+                } else {
+                    let read_dir = |path: &str| list_dir(&ivars.project.path.join(path));
+                    tree_rows(
+                        repo,
+                        &ivars.expanded.borrow(),
+                        file_list::theme(),
+                        &read_dir,
+                    )
+                };
+                match (rows.is_empty(), flat) {
+                    (false, _) => Ok(rows),
+                    (true, true) => Err(("No changes", "Working tree matches HEAD.")),
+                    (true, false) => Err(("No files", "")),
+                }
+            }
+        };
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err((title, detail)) => {
+                return self.show_list(
+                    name,
+                    false,
+                    Body::Empty(title.to_string(), detail.to_string()),
+                );
+            }
+        };
+        let selected = ivars.selected_path.borrow().clone();
+        if let Some(list) = &*ivars.file_list.borrow()
+            && list.flat() == flat
+        {
+            return list.set(rows, selected);
+        }
+        ivars.shown.replace(None);
+        ivars.rows.borrow_mut().clear();
+        let (view, list) = file_list::build(self.mtm(), name, flat, rows, selected, self);
+        self.replace_list(view);
+        ivars.file_list.replace(Some(list));
+    }
+
+    fn replace_list(&self, list: Retained<NSView>) {
+        let ivars = self.ivars();
+        if let Some(old) = ivars.list.take() {
+            old.removeFromSuperview();
+        }
+        add(&ivars.detail_box, &list);
+        fill(&list, &ivars.detail_box);
         *ivars.list.borrow_mut() = Some(list);
     }
 }
@@ -771,4 +1053,20 @@ fn swap(on: &NSLayoutConstraint, off: &NSLayoutConstraint, first: bool) {
     let (on, off) = if first { (on, off) } else { (off, on) };
     off.setActive(false);
     on.setActive(true);
+}
+
+fn list_dir(dir: &std::path::Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => format!("{name}/"),
+                _ => name,
+            }
+        })
+        .collect()
 }

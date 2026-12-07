@@ -9,9 +9,10 @@ use objc2::{
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSControl, NSEvent, NSFont, NSGradient,
     NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLayoutAnchor,
-    NSLayoutConstraintOrientation, NSLineBreakMode, NSLineCapStyle, NSLineJoinStyle, NSTextField,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
+    NSLayoutConstraintOrientation, NSLineBreakMode, NSLineCapStyle, NSLineJoinStyle,
+    NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
@@ -29,6 +30,18 @@ pub const TAG_GRAY: u32 = 0x38383c;
 pub const BUTTON_FILL: u32 = 0x3a3a3e;
 pub const TILE: u32 = 0x1c1c1f;
 pub const WHITE: u32 = 0xffffff;
+pub const SEL: u32 = 0x13304f;
+pub const BADGE_GRAY: u32 = 0x4a4a4e;
+pub const BADGE_INK: u32 = 0x1d1d1f;
+// VS Code's dark theme gitDecoration colors.
+pub const GIT_MODIFIED: u32 = 0xe2c08d;
+pub const GIT_UNTRACKED: u32 = 0x73c991;
+pub const GIT_ADDED: u32 = 0x81b88b;
+pub const GIT_DELETED: u32 = 0xc74e39;
+pub const GIT_CONFLICT: u32 = 0xe4676b;
+pub const GIT_IGNORED: u32 = 0x8c8c8c;
+// VS Code's dark theme foreground and icon.foreground.
+pub const VS_FOREGROUND: u32 = 0xcccccc;
 
 const BUTTON_ICON: f64 = 16.0;
 
@@ -84,7 +97,7 @@ fn redraw(view: &NSView) {
     view.setNeedsDisplay(true);
 }
 
-fn track_hover(view: &NSView) {
+pub fn track_hover(view: &NSView) {
     let area = unsafe {
         NSTrackingArea::initWithRect_options_owner_userInfo(
             NSTrackingArea::alloc(),
@@ -141,6 +154,44 @@ impl Panel {
     pub fn set_fill(&self, color: u32) {
         self.ivars().fill.replace(Some(hex(color)));
         self.setNeedsDisplay(true);
+    }
+}
+
+pub struct Badge {
+    pub pill: Retained<Panel>,
+    label: Retained<NSTextField>,
+}
+
+impl Badge {
+    pub fn new(
+        mtm: MainThreadMarker,
+        font: Retained<NSFont>,
+        color: u32,
+        fill: u32,
+        pad: f64,
+    ) -> Self {
+        let pill = panel(mtm, Some(hex(fill)), 7.5);
+        let label = text(mtm, "", font, color);
+        label.setAlignment(NSTextAlignment::Center);
+        add(&pill, &label);
+        height_of(&pill, 15.0);
+        pill.widthAnchor()
+            .constraintGreaterThanOrEqualToConstant(15.0)
+            .setActive(true);
+        eq(&label.centerYAnchor(), &pill.centerYAnchor(), 0.0);
+        // A label already insets its text by about 2 pt on each side.
+        eq(&label.leadingAnchor(), &pill.leadingAnchor(), pad - 2.0);
+        eq(&pill.trailingAnchor(), &label.trailingAnchor(), pad - 2.0);
+        pill.setHidden(true);
+        Self { pill, label }
+    }
+
+    pub fn set(&self, count: Option<usize>) {
+        if let Some(n) = count {
+            self.label
+                .setStringValue(&NSString::from_str(&n.to_string()));
+        }
+        self.pill.setHidden(count.is_none());
     }
 }
 

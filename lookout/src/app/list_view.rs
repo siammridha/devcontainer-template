@@ -18,14 +18,12 @@ const BAR_HEIGHT: f64 = 40.0;
 const ROW_HEIGHT: f64 = 62.0;
 const ROW_MIDDLE: f64 = 30.5;
 
-pub fn build(
+pub fn frame(
     mtm: MainThreadMarker,
     title: &str,
     new_terminal: bool,
-    body: &Body,
-    note: Option<&str>,
     target: &AnyObject,
-) -> Retained<NSView> {
+) -> (Retained<Panel>, Retained<NSLayoutYAxisAnchor>) {
     let root = panel(mtm, Some(hex(WIN)), 0.0);
 
     let bar = panel(mtm, None, 0.0);
@@ -77,13 +75,25 @@ pub fn build(
     line.heightAnchor()
         .constraintEqualToConstant(1.0)
         .setActive(true);
+    let top = line.bottomAnchor();
+    (root, top)
+}
 
+pub fn build(
+    mtm: MainThreadMarker,
+    title: &str,
+    new_terminal: bool,
+    body: &Body,
+    note: Option<&str>,
+    target: &AnyObject,
+) -> Retained<NSView> {
+    let (root, top) = frame(mtm, title, new_terminal, target);
     let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::ZERO);
     scroll.setDrawsBackground(false);
     scroll.setHasVerticalScroller(true);
     scroll.setAutohidesScrollers(true);
     add(&root, &scroll);
-    eq(&scroll.topAnchor(), &line.bottomAnchor(), 0.0);
+    eq(&scroll.topAnchor(), &top, 0.0);
     eq(&scroll.bottomAnchor(), &root.bottomAnchor(), 0.0);
     fill_width(&scroll, &root);
 
