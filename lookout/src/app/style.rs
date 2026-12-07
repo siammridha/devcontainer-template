@@ -7,10 +7,10 @@ use objc2::{
     msg_send,
 };
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSControl, NSEvent, NSFont, NSGradient,
-    NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLayoutAnchor,
-    NSLayoutConstraintOrientation, NSLineBreakMode, NSLineCapStyle, NSLineJoinStyle,
-    NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSControl, NSEvent, NSFont,
+    NSFontWeightSemibold, NSGradient, NSImage, NSImageScaling, NSImageSymbolConfiguration,
+    NSImageView, NSLayoutAnchor, NSLayoutConstraintOrientation, NSLineBreakMode, NSLineCapStyle,
+    NSLineJoinStyle, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindow,
 };
@@ -41,6 +41,9 @@ pub const LINE_NO: u32 = 0x7a7a82;
 pub const SEG_TRACK: u32 = 0x3a3a3e;
 pub const SEG_SELECTED: u32 = 0x636366;
 pub const CODE_SEL: u32 = 0x264f78;
+pub const SIDE: u32 = 0x121214;
+pub const CHIP: u32 = 0x22324a;
+pub const LANES: [u32; 6] = [0x0a7cff, 0xe8590c, 0x2b9a4a, 0xae3ec9, 0xd6336c, 0x1098ad];
 // VS Code's dark theme gitDecoration colors.
 pub const GIT_MODIFIED: u32 = 0xe2c08d;
 pub const GIT_UNTRACKED: u32 = 0x73c991;
@@ -214,12 +217,16 @@ pub enum Kind {
     Plain,
     Primary,
     Icon(&'static str),
+    Chip,
+    Sync(&'static str),
 }
 
 pub struct ButtonIvars {
     kind: Kind,
     hover: Cell<bool>,
+    hot: Cell<bool>,
     icon: Option<Retained<NSImageView>>,
+    label: Option<Retained<NSTextField>>,
 }
 
 define_class!(
@@ -245,6 +252,11 @@ define_class!(
                     rounded(bounds, Some(&hex_alpha(WHITE, 0.1)), None, 6.0);
                 }
                 Kind::Icon(_) => {}
+                Kind::Chip => rounded(bounds, Some(&hex(CHIP)), None, 4.0),
+                Kind::Sync(_) if hover => {
+                    rounded(bounds, Some(&hex(BUTTON_FILL)), Some(&hex(LINE)), 5.0);
+                }
+                Kind::Sync(_) => {}
             }
         }
 
@@ -299,14 +311,26 @@ impl FlatButton {
         target: Option<&AnyObject>,
     ) -> Retained<Self> {
         let image = match kind {
-            Kind::Plain => None,
+            Kind::Plain | Kind::Chip => None,
             Kind::Primary => Some(symbol_view(mtm, "play.fill", WHITE, 11.0, 14.0)),
             Kind::Icon(symbol) => Some(symbol_view(mtm, symbol, DIM, BUTTON_ICON, 26.0)),
+            Kind::Sync(symbol) => Some(symbol_view(mtm, symbol, DIM, 12.0, 14.0)),
+        };
+        let sync_label = match kind {
+            Kind::Sync(_) if !title.is_empty() => Some(text(
+                mtm,
+                title,
+                NSFont::monospacedSystemFontOfSize_weight(12.0, unsafe { NSFontWeightSemibold }),
+                DIM,
+            )),
+            _ => None,
         };
         let this = Self::alloc(mtm).set_ivars(ButtonIvars {
             kind,
             hover: Cell::new(false),
+            hot: Cell::new(false),
             icon: image.clone(),
+            label: sync_label.clone(),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         unsafe {
@@ -324,6 +348,38 @@ impl FlatButton {
                 eq(&image.centerXAnchor(), &this.centerXAnchor(), 0.0);
                 eq(&image.centerYAnchor(), &this.centerYAnchor(), 0.0);
             }
+            return this;
+        }
+        if let (Kind::Sync(_), Some(image)) = (kind, &image) {
+            height_of(&this, 22.0);
+            add(&this, image);
+            eq(&image.leadingAnchor(), &this.leadingAnchor(), 4.0);
+            eq(&image.centerYAnchor(), &this.centerYAnchor(), 0.0);
+            match &sync_label {
+                Some(label) => {
+                    add(&this, label);
+                    // A label already insets its text by about 2 pt on each side.
+                    eq(&label.leadingAnchor(), &image.trailingAnchor(), 0.0);
+                    eq(&label.centerYAnchor(), &this.centerYAnchor(), 0.0);
+                    eq(&this.trailingAnchor(), &label.trailingAnchor(), 2.0);
+                }
+                None => eq(&this.trailingAnchor(), &image.trailingAnchor(), 4.0),
+            }
+            return this;
+        }
+        if kind == Kind::Chip {
+            let label = text(
+                mtm,
+                title,
+                NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0),
+                ACC,
+            );
+            add(&this, &label);
+            // A label already insets its text by about 2 pt on each side.
+            eq(&label.leadingAnchor(), &this.leadingAnchor(), 4.0);
+            eq(&this.trailingAnchor(), &label.trailingAnchor(), 4.0);
+            eq(&label.topAnchor(), &this.topAnchor(), 2.0);
+            eq(&this.bottomAnchor(), &label.bottomAnchor(), 2.0);
             return this;
         }
         let color = if kind == Kind::Primary { WHITE } else { INK };
@@ -349,11 +405,36 @@ impl FlatButton {
     fn set_hover(&self, hover: bool) {
         let ivars = self.ivars();
         ivars.hover.set(hover);
-        if let (Kind::Icon(_), Some(icon)) = (ivars.kind, &ivars.icon) {
-            let lit = hover && self.isEnabled();
-            icon.setContentTintColor(Some(&hex(if lit { INK } else { DIM })));
+        let lit = hover && self.isEnabled();
+        match (ivars.kind, &ivars.icon) {
+            (Kind::Icon(_), Some(icon)) => {
+                icon.setContentTintColor(Some(&hex(if lit { INK } else { DIM })));
+            }
+            (Kind::Sync(_), Some(icon)) => {
+                let color = hex(match (ivars.hot.get(), lit) {
+                    (true, _) => ACC,
+                    (false, true) => INK,
+                    (false, false) => DIM,
+                });
+                icon.setContentTintColor(Some(&color));
+                if let Some(label) = &ivars.label {
+                    label.setTextColor(Some(&color));
+                }
+            }
+            _ => {}
         }
         redraw(self);
+    }
+
+    /// Sets a sync button's count; it shows in acc when above 0.
+    pub fn set_count(&self, count: u32, tip: &str) {
+        let ivars = self.ivars();
+        if let Some(label) = &ivars.label {
+            label.setStringValue(&NSString::from_str(&count.to_string()));
+        }
+        ivars.hot.set(count > 0);
+        self.setToolTip(Some(&NSString::from_str(tip)));
+        self.set_hover(ivars.hover.get());
     }
 
     pub fn set_symbol(&self, symbol: &str, tip: &str) {

@@ -1,0 +1,3 @@
+[submodule "gate-m0/fixture"]
+	path = gate-m0/fixture
+	url = https://github.com/siammridha/lookout-fixture.git

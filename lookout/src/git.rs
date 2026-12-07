@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::container::Cmd;
 
-const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+pub(crate) const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -41,12 +41,94 @@ pub struct Repo {
     /// Ignored folders end in `/`; git does not list what is inside them.
     pub ignored: Vec<String>,
     pub git_dir: PathBuf,
+    pub branch: Branch,
 }
 
-fn git(project: &Path, args: &[&str]) -> Cmd {
+/// From the last fetched refs; reading it never contacts the remote.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Branch {
+    /// `None` when HEAD is detached.
+    pub name: Option<String>,
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    /// Short hash of HEAD, read only when HEAD is detached.
+    pub head: Option<String>,
+}
+
+/// Reads the `## ...` entry that `git status --branch` puts first.
+pub fn parse_branch(out: &str) -> Branch {
+    let Some(line) = out.split('\0').next().and_then(|l| l.strip_prefix("## ")) else {
+        return Branch::default();
+    };
+    if line.starts_with("HEAD (no branch)") {
+        return Branch::default();
+    }
+    if let Some(name) = line.strip_prefix("No commits yet on ") {
+        return Branch {
+            name: Some(name.to_string()),
+            ..Branch::default()
+        };
+    }
+    let (names, track) = match line.split_once(" [") {
+        Some((names, track)) => (names, track.trim_end_matches(']')),
+        None => (line, ""),
+    };
+    let (name, upstream) = match names.split_once("...") {
+        Some((name, upstream)) => (name, Some(upstream.to_string())),
+        None => (names, None),
+    };
+    let count = |word: &str| {
+        track
+            .split(", ")
+            .find_map(|part| part.strip_prefix(word)?.parse().ok())
+            .unwrap_or(0)
+    };
+    Branch {
+        name: Some(name.to_string()),
+        upstream,
+        ahead: count("ahead "),
+        behind: count("behind "),
+        head: None,
+    }
+}
+
+impl Branch {
+    /// Tooltips for Pull, Push and Fetch, in that order.
+    pub fn tips(&self) -> [String; 3] {
+        let plural = |n: u32| if n == 1 { "commit" } else { "commits" };
+        let remote = self
+            .upstream
+            .as_deref()
+            .and_then(|u| u.split_once('/'))
+            .map_or("origin", |(remote, _)| remote);
+        let fetch = format!("Fetch from {remote}");
+        match (&self.name, &self.upstream) {
+            (Some(_), Some(up)) => [
+                format!("Pull {} {} from {up}", self.behind, plural(self.behind)),
+                format!("Push {} {} to {up}", self.ahead, plural(self.ahead)),
+                fetch,
+            ],
+            _ => [
+                "No upstream branch".to_string(),
+                "No upstream branch".to_string(),
+                fetch,
+            ],
+        }
+    }
+}
+
+pub(crate) fn git(project: &Path, args: &[&str]) -> Cmd {
     let folder = project.to_string_lossy();
-    // English messages, so "not a git repository" can be matched.
-    let mut all = vec!["LC_ALL=C", "git", "--no-optional-locks", "-C", &folder];
+    // English messages, so "not a git repository" can be matched; no prompt, since there is no terminal.
+    let mut all = vec![
+        "LC_ALL=C",
+        "GIT_TERMINAL_PROMPT=0",
+        "git",
+        "--no-optional-locks",
+        "-C",
+        &folder,
+    ];
     all.extend_from_slice(args);
     Cmd::new("env", &all)
 }
@@ -59,7 +141,9 @@ pub fn parse_status(out: &str, prefix: &str) -> Vec<(String, Status)> {
     out.split('\0')
         .filter_map(|entry| {
             let (xy, path) = (entry.get(..2)?, entry.get(3..)?);
-            let status = if xy == "??" {
+            let status = if xy == "##" {
+                return None;
+            } else if xy == "??" {
                 Status::Untracked
             } else if xy.contains('U') || xy == "AA" || xy == "DD" {
                 Status::Conflict
@@ -73,6 +157,22 @@ pub fn parse_status(out: &str, prefix: &str) -> Vec<(String, Status)> {
             Some((strip_prefix(path, prefix)?.to_string(), status))
         })
         .collect()
+}
+
+/// Reads `git diff --name-status -z --no-renames`: a letter, then the path.
+pub fn parse_name_status(out: &str) -> Vec<(String, Status)> {
+    let mut parts = out.split('\0').filter(|p| !p.is_empty());
+    let mut found = Vec::new();
+    while let (Some(letter), Some(path)) = (parts.next(), parts.next()) {
+        let status = match letter.chars().next() {
+            Some('A') => Status::Added,
+            Some('D') => Status::Deleted,
+            Some('U') => Status::Conflict,
+            _ => Status::Modified,
+        };
+        found.push((path.to_string(), status));
+    }
+    found
 }
 
 pub fn parse_numstat(out: &str, prefix: &str) -> HashMap<String, (Option<u32>, Option<u32>)> {
@@ -145,14 +245,14 @@ pub fn read_text(path: &Path) -> Text {
     }
 }
 
-/// `Missing` when the file is not in HEAD, there is no commit yet, or the folder is not in git.
-pub fn head_text(project: &Path, path: &str) -> Result<Text, String> {
-    let object = format!("HEAD:./{path}");
+/// `Missing` when the file is not in `rev`, there is no commit yet, or the folder is not in git.
+pub fn blob_text(project: &Path, rev: &str, path: &str) -> Result<Text, String> {
+    let object = format!("{rev}:./{path}");
     let size = git(project, &["cat-file", "-s", &object]).run();
     if !size.ok {
         let absent = [
             "does not exist",
-            "not in 'HEAD'",
+            "not in '",
             "invalid object name",
             "not a git repository",
         ];
@@ -195,7 +295,7 @@ pub fn ignored_event(rel: &str) -> bool {
         .is_some_and(|i| parts.len() > i + 2)
 }
 
-fn failed(out: &crate::container::Output) -> String {
+pub(crate) fn failed(out: &crate::container::Output) -> String {
     match out.stderr.trim() {
         "" => "git failed".to_string(),
         e => crate::container::last_lines(e, 5),
@@ -226,6 +326,7 @@ pub fn read(project: &Path, with_counts: bool) -> Result<Option<Repo>, String> {
             "status",
             "--porcelain",
             "-z",
+            "--branch",
             "--untracked-files=all",
             "--no-renames",
             "--",
@@ -295,6 +396,11 @@ pub fn read(project: &Path, with_counts: bool) -> Result<Option<Repo>, String> {
         })
         .collect();
     changes.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut branch = parse_branch(&status.stdout);
+    if branch.name.is_none() {
+        let head = git(project, &["rev-parse", "--short", "HEAD"]).run();
+        branch.head = head.ok.then(|| head.stdout.trim().to_string());
+    }
     let mut files = parse_files(&files.stdout);
     files.extend(changes.iter().map(|c| c.path.clone()));
     files.sort();
@@ -304,6 +410,7 @@ pub fn read(project: &Path, with_counts: bool) -> Result<Option<Repo>, String> {
         files,
         ignored: parse_files(&ignored.stdout),
         git_dir,
+        branch,
     }))
 }
 
@@ -311,6 +418,48 @@ pub fn read(project: &Path, with_counts: bool) -> Result<Option<Repo>, String> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn branch_line_gives_name_upstream_and_counts() {
+        let branch = |name: Option<&str>, upstream: Option<&str>, ahead, behind| Branch {
+            name: name.map(String::from),
+            upstream: upstream.map(String::from),
+            ahead,
+            behind,
+            head: None,
+        };
+        let cases = [
+            (
+                "## main...origin/main [ahead 1, behind 2]\0 M a.ts\0",
+                branch(Some("main"), Some("origin/main"), 1, 2),
+            ),
+            (
+                "## dev...origin/dev [behind 3]\0",
+                branch(Some("dev"), Some("origin/dev"), 0, 3),
+            ),
+            (
+                "## main...origin/main\0",
+                branch(Some("main"), Some("origin/main"), 0, 0),
+            ),
+            (
+                "## main...origin/main [gone]\0",
+                branch(Some("main"), Some("origin/main"), 0, 0),
+            ),
+            ("## topic\0", branch(Some("topic"), None, 0, 0)),
+            ("## HEAD (no branch)\0", branch(None, None, 0, 0)),
+            (
+                "## No commits yet on main\0",
+                branch(Some("main"), None, 0, 0),
+            ),
+        ];
+        for (out, want) in cases {
+            assert_eq!(parse_branch(out), want, "{out:?}");
+        }
+        assert_eq!(
+            parse_status("## main\0 M a.ts\0", ""),
+            vec![("a.ts".to_string(), Status::Modified)]
+        );
+    }
 
     #[test]
     fn status_letters_follow_vscode() {
@@ -351,6 +500,19 @@ mod tests {
         assert_eq!(
             parse_status(out, "fixture/"),
             vec![("src/a.ts".to_string(), Status::Modified)]
+        );
+    }
+
+    #[test]
+    fn name_status_reads_letters_and_paths() {
+        assert_eq!(
+            parse_name_status("M\0src/a.ts\0A\0new.ts\0D\0gone.ts\0T\0link\0"),
+            vec![
+                ("src/a.ts".to_string(), Status::Modified),
+                ("new.ts".to_string(), Status::Added),
+                ("gone.ts".to_string(), Status::Deleted),
+                ("link".to_string(), Status::Modified),
+            ]
         );
     }
 
@@ -456,6 +618,103 @@ mod tests {
     }
 
     #[test]
+    fn read_counts_commits_ahead_and_behind_the_fetched_upstream() {
+        let root = tempfile::tempdir().unwrap();
+        let (origin, mine, theirs) = (
+            root.path().join("origin.git"),
+            root.path().join("mine"),
+            root.path().join("theirs"),
+        );
+        run(
+            root.path(),
+            &["init", "-q", "--bare", "-b", "trunk", "origin.git"],
+        );
+        run(
+            root.path(),
+            &["clone", "-q", origin.to_str().unwrap(), "mine"],
+        );
+        fs::write(mine.join("a"), "1\n").unwrap();
+        run(&mine, &["add", "."]);
+        run(&mine, &["commit", "-qm", "one"]);
+        run(&mine, &["push", "-q", "-u", "origin", "trunk"]);
+        run(
+            root.path(),
+            &["clone", "-q", origin.to_str().unwrap(), "theirs"],
+        );
+        fs::write(theirs.join("b"), "1\n").unwrap();
+        run(&theirs, &["add", "."]);
+        run(&theirs, &["commit", "-qm", "two"]);
+        run(&theirs, &["push", "-q"]);
+        fs::write(mine.join("c"), "1\n").unwrap();
+        run(&mine, &["add", "."]);
+        run(&mine, &["commit", "-qm", "three"]);
+        let before = read(&mine, false).unwrap().unwrap().branch;
+        assert_eq!((before.ahead, before.behind), (1, 0));
+        run(&mine, &["fetch", "-q"]);
+        let after = read(&mine, false).unwrap().unwrap().branch;
+        assert_eq!(after.name.as_deref(), Some("trunk"));
+        assert_eq!(after.upstream.as_deref(), Some("origin/trunk"));
+        assert_eq!((after.ahead, after.behind), (1, 1));
+        run(&mine, &["switch", "-q", "-c", "topic"]);
+        let topic = read(&mine, false).unwrap().unwrap().branch;
+        assert_eq!(
+            (topic.name.as_deref(), topic.upstream),
+            (Some("topic"), None)
+        );
+        assert_eq!(topic.head, None);
+        run(&mine, &["switch", "-q", "--detach", "HEAD~1"]);
+        let detached = read(&mine, false).unwrap().unwrap().branch;
+        let short = std::process::Command::new("git")
+            .args(["rev-parse", "--short", "HEAD"])
+            .current_dir(&mine)
+            .output()
+            .unwrap()
+            .stdout;
+        assert_eq!(detached.name, None);
+        assert_eq!(
+            detached.head.as_deref(),
+            Some(String::from_utf8(short).unwrap().trim())
+        );
+    }
+
+    #[test]
+    fn sync_tooltips_name_the_upstream_and_counts() {
+        let tracking = Branch {
+            name: Some("main".into()),
+            upstream: Some("origin/main".into()),
+            ahead: 1,
+            behind: 3,
+            head: None,
+        };
+        assert_eq!(
+            tracking.tips(),
+            [
+                "Pull 3 commits from origin/main".to_string(),
+                "Push 1 commit to origin/main".to_string(),
+                "Fetch from origin".to_string(),
+            ]
+        );
+        let alone = Branch {
+            name: Some("topic".into()),
+            ..Branch::default()
+        };
+        assert_eq!(
+            alone.tips(),
+            [
+                "No upstream branch".to_string(),
+                "No upstream branch".to_string(),
+                "Fetch from origin".to_string(),
+            ]
+        );
+        let detached = Branch {
+            upstream: Some("upstream/main".into()),
+            ..Branch::default()
+        };
+        assert_eq!(detached.tips()[0], "No upstream branch");
+        assert_eq!(detached.tips()[2], "Fetch from upstream");
+    }
+
+    #[test]
     fn read_lists_ignored_files_and_folders() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir_all(root.path().join("build/deep")).unwrap();
@@ -487,28 +746,34 @@ mod tests {
     }
 
     #[test]
-    fn head_text_reads_the_committed_file_relative_to_the_project() {
+    fn blob_text_reads_the_committed_file_relative_to_the_project() {
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("fixture");
         fs::create_dir_all(project.join("src")).unwrap();
-        assert_eq!(head_text(&project, "src/a.ts"), Ok(Text::Missing));
+        assert_eq!(blob_text(&project, "HEAD", "src/a.ts"), Ok(Text::Missing));
         run(root.path(), &["init", "-q"]);
         fs::write(project.join("src/a.ts"), "one\n").unwrap();
-        assert_eq!(head_text(&project, "src/a.ts"), Ok(Text::Missing));
+        assert_eq!(blob_text(&project, "HEAD", "src/a.ts"), Ok(Text::Missing));
         run(root.path(), &["add", "."]);
         run(root.path(), &["commit", "-qm", "first"]);
         fs::write(project.join("src/a.ts"), "two\n").unwrap();
         fs::write(project.join("new.ts"), "x\n").unwrap();
         assert_eq!(
-            head_text(&project, "src/a.ts"),
+            blob_text(&project, "HEAD", "src/a.ts"),
             Ok(Text::Text("one\n".into()))
         );
-        assert_eq!(head_text(&project, "new.ts"), Ok(Text::Missing));
-        assert_eq!(head_text(&project, "never.ts"), Ok(Text::Missing));
+        assert_eq!(blob_text(&project, "HEAD", "new.ts"), Ok(Text::Missing));
+        assert_eq!(blob_text(&project, "HEAD", "never.ts"), Ok(Text::Missing));
+        run(root.path(), &["commit", "-qam", "second"]);
+        assert_eq!(
+            blob_text(&project, "HEAD~1", "src/a.ts"),
+            Ok(Text::Text("one\n".into()))
+        );
+        assert_eq!(blob_text(&project, "HEAD~1", "new.ts"), Ok(Text::Missing));
     }
 
     #[test]
-    fn head_text_reads_the_stored_text_and_tells_binary_and_too_big_apart() {
+    fn blob_text_reads_the_stored_text_and_tells_binary_and_too_big_apart() {
         let root = tempfile::tempdir().unwrap();
         run(root.path(), &["init", "-q"]);
         fs::write(root.path().join(".gitattributes"), "*.txt eol=crlf\n").unwrap();
@@ -522,11 +787,11 @@ mod tests {
         run(root.path(), &["add", "."]);
         run(root.path(), &["commit", "-qm", "first"]);
         assert_eq!(
-            head_text(root.path(), "a.txt"),
+            blob_text(root.path(), "HEAD", "a.txt"),
             Ok(Text::Text("one\n".into()))
         );
-        assert_eq!(head_text(root.path(), "b.bin"), Ok(Text::Binary));
-        assert_eq!(head_text(root.path(), "big.md"), Ok(Text::TooBig));
+        assert_eq!(blob_text(root.path(), "HEAD", "b.bin"), Ok(Text::Binary));
+        assert_eq!(blob_text(root.path(), "HEAD", "big.md"), Ok(Text::TooBig));
     }
 
     #[test]
@@ -544,9 +809,9 @@ mod tests {
     }
 
     #[test]
-    fn git_runs_with_english_messages() {
+    fn git_runs_with_english_messages_and_never_prompts() {
         let cmd = git(Path::new("/p"), &["status"]);
         assert_eq!(cmd.program, "env");
-        assert_eq!(cmd.args[..2], ["LC_ALL=C", "git"]);
+        assert_eq!(cmd.args[..3], ["LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "git"]);
     }
 }

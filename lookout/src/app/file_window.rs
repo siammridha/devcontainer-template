@@ -27,6 +27,7 @@ use objc2_foundation::{
 
 use lookout::diff::{self, Kind as LineKind, Line, Mark};
 use lookout::git::{self, Status, Text};
+use lookout::history;
 use lookout::selection::{self, Pos, TAB, display_width, snap, widest};
 use lookout::syntax::{self, Span};
 
@@ -38,10 +39,12 @@ use super::style::{
     height_of, hex, hex_alpha, panel, shrinks, text, track_hover,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum View {
     Diff,
     File,
+    /// A commit's change to the file, compared with its first parent.
+    Commit(String),
 }
 
 pub type Key = (PathBuf, String, View);
@@ -81,6 +84,8 @@ struct Loaded {
     stamps: Stamps,
     body: Body,
     exists: bool,
+    /// The bar's `<parent> → <hash>`, for a commit diff.
+    versus: Option<String>,
 }
 
 fn stamp(path: &Path) -> Stamp {
@@ -89,7 +94,7 @@ fn stamp(path: &Path) -> Stamp {
 }
 
 // As VS Code: any change among the git folder's own entries counts, except index.lock.
-fn git_stamp(git_dir: &Path) -> u64 {
+pub fn git_stamp(git_dir: &Path) -> u64 {
     let mut entries: Vec<_> = std::fs::read_dir(git_dir)
         .into_iter()
         .flatten()
@@ -111,24 +116,91 @@ fn binary() -> Body {
     Body::Empty("Binary file", "Lookout shows text files only.".into())
 }
 
-fn load(project: &Path, path: &str, view: View, git_dir: Option<&Path>) -> Loaded {
+fn too_big() -> Body {
+    Body::Empty("File too large", TOO_BIG.into())
+}
+
+fn diff_body(name: &str, old: Result<Text, String>, new: Option<String>) -> Body {
+    let old = match old {
+        Err(e) => return Body::Empty("Could not read git", e),
+        Ok(Text::Binary) => return binary(),
+        Ok(Text::TooBig) => return too_big(),
+        Ok(Text::Missing) if new.is_none() => {
+            return Body::Empty("Nothing to compare", String::new());
+        }
+        Ok(Text::Missing) => None,
+        Ok(Text::Text(old)) => Some(diff::one_ending(old)),
+    };
+    let lines = diff::lines(old.as_deref(), new.as_deref());
+    let spans = |text: &Option<String>| {
+        text.as_deref()
+            .map(|t| syntax::highlight(name, t))
+            .unwrap_or_default()
+    };
+    Body::Diff {
+        pairs: diff::side_by_side(&lines),
+        old_spans: spans(&old),
+        new_spans: spans(&new),
+        width: widest(lines.iter().map(|l| l.text.as_str())),
+        lines,
+    }
+}
+
+fn commit_body(project: &Path, path: &str, name: &str, hash: &str) -> (Body, String) {
+    let parent = match history::first_parent(project, hash) {
+        Ok(parent) => parent,
+        Err(e) => return (Body::Empty("Could not read git", e), String::new()),
+    };
+    let versus = format!(
+        "{} → {}",
+        parent.as_deref().map_or("empty", history::short),
+        history::short(hash)
+    );
+    let new = match git::blob_text(project, hash, path) {
+        Err(e) => return (Body::Empty("Could not read git", e), versus),
+        Ok(Text::Binary) => return (binary(), versus),
+        Ok(Text::TooBig) => return (too_big(), versus),
+        Ok(Text::Missing) => None,
+        Ok(Text::Text(new)) => Some(diff::one_ending(new)),
+    };
+    let old = parent.map_or(Ok(Text::Missing), |p| git::blob_text(project, &p, path));
+    (diff_body(name, old, new), versus)
+}
+
+fn load(project: &Path, path: &str, view: &View, git_dir: Option<&Path>) -> Loaded {
     let file = project.join(path);
     let stamps = stamps(&file, git_dir);
     let name = path.rsplit('/').next().unwrap_or(path);
+    if let View::Commit(hash) = view {
+        let (body, versus) = commit_body(project, path, name, hash);
+        return Loaded {
+            stamps,
+            body,
+            exists: file.is_file(),
+            versus: Some(versus),
+        };
+    }
     let new = match git::read_text(&file) {
         Text::Text(text) => Text::Text(diff::one_ending(text)),
         other => other,
     };
     let exists = !matches!(new, Text::Missing);
-    let body = match (view, new) {
-        (_, Text::Binary) => binary(),
-        (_, Text::TooBig) => Body::Empty("File too large", TOO_BIG.into()),
-        (View::File, Text::Missing) => Body::Empty(
+    let body = match new {
+        Text::Binary => binary(),
+        Text::TooBig => too_big(),
+        _ if *view == View::Diff => {
+            let new = match new {
+                Text::Text(new) => Some(new),
+                _ => None,
+            };
+            diff_body(name, git::blob_text(project, "HEAD", path), new)
+        }
+        Text::Missing => Body::Empty(
             "File no longer exists",
             "It was deleted from the working tree.".into(),
         ),
-        (View::File, Text::Text(new)) => {
-            let head = git_dir.map(|_| git::head_text(project, path));
+        Text::Text(new) => {
+            let head = git_dir.map(|_| git::blob_text(project, "HEAD", path));
             let marks = match head {
                 Some(Ok(Text::Text(old))) => {
                     diff::marks(&diff::lines(Some(&diff::one_ending(old)), Some(&new)))
@@ -143,45 +215,12 @@ fn load(project: &Path, path: &str, view: View, git_dir: Option<&Path>) -> Loade
                 marks,
             }
         }
-        (View::Diff, new) => {
-            let new = match new {
-                Text::Text(new) => Some(new),
-                _ => None,
-            };
-            let old = match git::head_text(project, path) {
-                Err(e) => Err(Body::Empty("Could not read git", e)),
-                Ok(Text::Binary) => Err(binary()),
-                Ok(Text::TooBig) => Err(Body::Empty("File too large", TOO_BIG.into())),
-                Ok(Text::Missing) if new.is_none() => {
-                    Err(Body::Empty("Nothing to compare", String::new()))
-                }
-                Ok(Text::Missing) => Ok(None),
-                Ok(Text::Text(old)) => Ok(Some(diff::one_ending(old))),
-            };
-            match old {
-                Err(body) => body,
-                Ok(old) => {
-                    let lines = diff::lines(old.as_deref(), new.as_deref());
-                    let spans = |text: &Option<String>| {
-                        text.as_deref()
-                            .map(|t| syntax::highlight(name, t))
-                            .unwrap_or_default()
-                    };
-                    Body::Diff {
-                        pairs: diff::side_by_side(&lines),
-                        old_spans: spans(&old),
-                        new_spans: spans(&new),
-                        width: widest(lines.iter().map(|l| l.text.as_str())),
-                        lines,
-                    }
-                }
-            }
-        }
     };
     Loaded {
         stamps,
         body,
         exists,
+        versus: None,
     }
 }
 
@@ -685,6 +724,7 @@ pub struct Ivars {
     status: Retained<NSTextField>,
     segments: Vec<Retained<Segment>>,
     open_button: Option<Retained<FlatButton>>,
+    versus: Option<Retained<NSTextField>>,
     /// The switch ends at the Open file button, or at the bar's edge while the button is hidden.
     switch_ends: Option<(Retained<NSLayoutConstraint>, Retained<NSLayoutConstraint>)>,
     split: Cell<bool>,
@@ -788,6 +828,7 @@ define_class!(
 );
 
 struct DiffBar {
+    versus: Retained<NSTextField>,
     segments: Vec<Retained<Segment>>,
     open: Retained<FlatButton>,
     to_button: Retained<NSLayoutConstraint>,
@@ -795,13 +836,8 @@ struct DiffBar {
 }
 
 impl DiffBar {
-    fn new(mtm: MainThreadMarker, bar: &Panel, path_label: &NSTextField) -> Self {
-        let vs = text(
-            mtm,
-            "HEAD → working tree",
-            NSFont::systemFontOfSize(12.0),
-            DIM,
-        );
+    fn new(mtm: MainThreadMarker, bar: &Panel, path_label: &NSTextField, versus: &str) -> Self {
+        let vs = text(mtm, versus, NSFont::systemFontOfSize(12.0), DIM);
         add(bar, &vs);
         eq(&vs.leadingAnchor(), &path_label.trailingAnchor(), 8.0);
         eq(&vs.centerYAnchor(), &bar.centerYAnchor(), 0.0);
@@ -838,6 +874,7 @@ impl DiffBar {
             .constraintEqualToAnchor_constant(&bar.trailingAnchor(), -10.0);
         to_edge.setActive(true);
         Self {
+            versus: vs,
             segments,
             open,
             to_button,
@@ -858,7 +895,7 @@ impl FileWindow {
         git_dir: Option<PathBuf>,
     ) -> Retained<Self> {
         let (_, path, view) = &key;
-        let diff = *view == View::Diff;
+        let diff = *view != View::File;
         let name = path.rsplit('/').next().unwrap_or(path);
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(660.0, 440.0));
         let style = NSWindowStyleMask::Titled
@@ -875,7 +912,11 @@ impl FileWindow {
             )
         };
         unsafe { window.setReleasedWhenClosed(false) };
-        let kind = if diff { "working tree" } else { "viewer" };
+        let kind = match view {
+            View::Diff => "working tree",
+            View::File => "viewer",
+            View::Commit(hash) => history::short(hash),
+        };
         window.setTitle(&NSString::from_str(&format!(
             "{name} — {project_name} · {kind}"
         )));
@@ -963,13 +1004,22 @@ impl FileWindow {
         table.setFocusRingType(NSFocusRingType::None);
         scroll.setDocumentView(Some(&table));
 
-        let diff_bar = diff.then(|| DiffBar::new(mtm, &bar, &path_label));
+        let versus = match view {
+            View::Commit(hash) => history::short(hash),
+            _ => "HEAD → working tree",
+        };
+        let diff_bar = diff.then(|| DiffBar::new(mtm, &bar, &path_label, versus));
         if !diff {
             eq(&bar.trailingAnchor(), &path_label.trailingAnchor(), 10.0);
         }
-        let (segments, open_button, switch_ends) = match diff_bar {
-            Some(b) => (b.segments, Some(b.open), Some((b.to_button, b.to_edge))),
-            None => (Vec::new(), None, None),
+        let (versus, segments, open_button, switch_ends) = match diff_bar {
+            Some(b) => (
+                Some(b.versus),
+                b.segments,
+                Some(b.open),
+                Some((b.to_button, b.to_edge)),
+            ),
+            None => (None, Vec::new(), None, None),
         };
         let this = Self::alloc(mtm).set_ivars(Ivars {
             key,
@@ -982,6 +1032,7 @@ impl FileWindow {
             status,
             segments,
             open_button,
+            versus,
             switch_ends,
             split: Cell::new(false),
             selection: Cell::new(None),
@@ -1072,6 +1123,10 @@ impl FileWindow {
         if ivars.closed.get() {
             return;
         }
+        // A commit never changes, so its diff is read once.
+        if matches!(ivars.key.2, View::Commit(_)) && ivars.stamps.get().is_some() {
+            return;
+        }
         if ivars.reading.get() {
             ivars.again.set(true);
             return;
@@ -1085,7 +1140,7 @@ impl FileWindow {
             self.mtm(),
             move || {
                 let now = stamps(&project.join(&path), git_dir.as_deref());
-                (known != Some(now)).then(|| load(&project, &path, view, git_dir.as_deref()))
+                (known != Some(now)).then(|| load(&project, &path, &view, git_dir.as_deref()))
             },
             |this, loaded| {
                 let ivars = this.ivars();
@@ -1105,6 +1160,9 @@ impl FileWindow {
     fn apply(&self, loaded: Loaded) {
         let ivars = self.ivars();
         ivars.stamps.set(Some(loaded.stamps));
+        if let (Some(label), Some(versus)) = (&ivars.versus, &loaded.versus) {
+            label.setStringValue(&NSString::from_str(versus));
+        }
         if let (Some(open), Some((to_button, to_edge))) = (&ivars.open_button, &ivars.switch_ends) {
             open.setHidden(!loaded.exists);
             to_edge.setActive(!loaded.exists);
