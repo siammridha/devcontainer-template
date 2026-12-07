@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run on the Mac after lookout/vm-build.sh: lookout/test-on-mac.sh, or lookout/test-on-mac.sh m3 for only the M3 checks
+# Run on the Mac after lookout/vm-build.sh: lookout/test-on-mac.sh, or lookout/test-on-mac.sh m3 (or m4) for only those checks
 set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -68,7 +68,7 @@ sleep 3
 check "the app is running" '[ -n "$(app_pid)" ]'
 do_this "If fixture is not in the Projects window, add $FIX with Open Project…. Double-click fixture and wait for the state."
 ask "The fixture window shows the green dot and a line like \"container 3f2a1b9\" (click Start if it is stopped)"
-if [ "$ONLY" != m3 ]; then
+if [ -z "$ONLY" ]; then
 	do_this "Close the Projects window, then press Command-0."
 	ask "Command-0 brings the Projects window back"
 	do_this "Click the fixture window, then click the Lookout icon in the Dock."
@@ -133,10 +133,11 @@ if [ "$ONLY" != m3 ]; then
 	ask "The open ticker window came to the front, and no second one opened"
 fi
 
-echo "== M3 Changes and Files"
 git_children() {
 	ps -ax -o ppid=,comm= | awk -v p="$1" '$1 == p && $2 ~ /git$/'
 }
+if [ "$ONLY" != m4 ]; then
+echo "== M3 Changes and Files"
 do_this "Click Changes in the sidebar of the fixture window."
 ask "Changes says No changes / Working tree matches HEAD. (or lists files you already changed in gate-m0/fixture)"
 devcontainer exec --workspace-folder "$FIX" sh -c 'printf "one\ntwo\nthree\n" >m3-new.ts && echo changed >>mount/marker && mkdir -p m3-ignored && printf "*\n" >m3-ignored/.gitignore && echo x >m3-ignored/out.bin' >/dev/null
@@ -160,7 +161,7 @@ ask "m3-ignored opened and shows .gitignore and out.bin with gray names and no l
 do_this "Click the .devcontainer folder row again."
 ask "The folder closed and its files are hidden"
 do_this "Click m3-new.ts."
-ask "The row turns dark blue (selected), and stays that way after you hover other rows"
+ask "A diff window for m3-new.ts opens; close it. In the fixture window the row is dark blue (selected), and stays that way after you hover other rows"
 do_this "Click the sidebar button at the left of the Files bar to show the rail."
 ask "The rail's Changes icon has an amber badge with dark text, Sessions a gray badge when sessions run, Tasks a gray badge with the tasks not started; hovering Sessions says Sessions (n)"
 do_this "Click the box icon at the top of the rail to bring the sidebar back, click Sessions, then press Command-1."
@@ -177,7 +178,59 @@ echo "top: $sample" | tee -a "$RESULTS"
 check "idle CPU is 0.0% with the Files view open" '[ "$(echo "$sample" | awk "{print \$1}")" = 0.0 ]'
 check "no idle wakeups with the Files view open" '[ "$(echo "$sample" | awk "{print \$2}")" = 0 ]'
 check "no git runs while nothing changes" '[ -z "$(git_children "$pid")" ]'
+fi
+
 if [ "$ONLY" != m3 ]; then
+	echo "== M4 File and diff windows"
+	devcontainer exec --workspace-folder "$FIX" sh -c 'printf "fn main() {\n    // hi\n    let n = 3;\n}\n" >m4-new.rs && echo changed >>mount/marker' >/dev/null
+	mv "$FIX/.devcontainer/devcontainer-lock.json" "$FIX/.devcontainer/devcontainer-lock.json.m4"
+	do_this "Click the fixture window, click Changes, then click mount/marker."
+	ask "A window \"marker — fixture · working tree\" opens in the middle of the screen with a tan M at the right of its title bar; its bar shows mount/marker, HEAD → working tree, the Inline / Side by side switch with Inline selected, and Open file"
+	ask "The whole file shows on a near-black background in SF Mono: old and new line numbers in gray, and the added last line on dark green with a green +"
+	do_this "Click Side by side."
+	ask "Side by side is selected; the old file is on the left and the new on the right with a thin line between, and the left side next to the added line is hatched with diagonal stripes"
+	do_this "Click Inline, then click the fixture window and click m4-new.rs in Changes."
+	ask "A second diff window opens 30 pt right and down from the first; every line is added, fn and let are purple, main blue, 3 orange, and the comment gray italic"
+	do_this "Click Open file."
+	ask "A window \"m4-new.rs — fixture · viewer\" opens a further 30 pt right and down, with a green bar at the left of every line, line numbers and syntax colors, and no switch"
+	do_this "Click the fixture window, then click devcontainer-lock.json in Changes."
+	ask "Its diff shows every line removed on dark red with a red −, and there is no Open file button"
+	do_this "Click Side by side in that window."
+	ask "The right side is hatched all the way down"
+	do_this "Click Files in the fixture window, open .devcontainer and click devcontainer.json."
+	ask "A file window \"devcontainer.json — fixture · viewer\" opens with keys in blue, strings in green and no change bars"
+	do_this "Click the fixture window, click Changes, then click mount/marker again."
+	ask "The first marker diff window came to the front and no second one opened"
+	do_this "Click the marker diff window and keep it in front. The script changes the file from the container in 5 seconds."
+	sleep 5
+	devcontainer exec --workspace-folder "$FIX" sh -c 'echo more >>mount/marker' >/dev/null
+	ask "Within about two seconds a new green line \"more\" showed at the bottom of the marker diff"
+	rm "$FIX/m4-new.rs"
+	do_this "Click the m4-new.rs viewer window."
+	ask "It says File no longer exists / It was deleted from the working tree."
+	do_this "Click Tasks in the fixture window."
+	ask "The Tasks bar shows Edit tasks.toml on its right"
+	do_this "Click Edit tasks.toml."
+	ask "tasks.toml opens in a file window, with the table names and keys in blue and the strings in green"
+
+	echo "== M4 memory and idle"
+	do_this "Open a second project from the Projects window (any project). Close file and diff windows until three are left. Then click another app so Lookout is not in front, and keep your hands off for 30 seconds."
+	ask "Two project windows and three file or diff windows are open"
+	pid=$(app_pid)
+	sample=$(top -l 3 -s 10 -pid "$pid" -stats cpu,idlew | tail -1)
+	echo "top: $sample" | tee -a "$RESULTS"
+	check "idle CPU is 0.0% with file windows open" '[ "$(echo "$sample" | awk "{print \$1}")" = 0.0 ]'
+	check "no idle wakeups with file windows open" '[ "$(echo "$sample" | awk "{print \$2}")" = 0 ]'
+	footprint "$pid" | grep "Footprint:" | tee -a "$RESULTS"
+	mb=$(footprint "$pid" | awk '/Footprint:/ { for (i = 1; i < NF; i++) if ($i == "Footprint:") { v = $(i + 1); u = $(i + 2) } } END { if (u == "KB") v /= 1024; if (u == "GB") v *= 1024; print int(v) }')
+	check "Lookout uses under 70 MB (${mb} MB)" '[ "$mb" -lt 70 ]'
+	do_this "Close every file and diff window."
+	ask "All file and diff windows are closed"
+	check "no git child process is left" '[ -z "$(git_children "$pid")" ]'
+	mv "$FIX/.devcontainer/devcontainer-lock.json.m4" "$FIX/.devcontainer/devcontainer-lock.json"
+	git -C "$FIX" checkout -q -- mount/marker
+fi
+if [ -z "$ONLY" ]; then
 	do_this "Click Sessions in the fixture window."
 
 	echo "== Idle with a terminal open"

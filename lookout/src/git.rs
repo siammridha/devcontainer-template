@@ -94,8 +94,13 @@ pub fn parse_files(out: &str) -> Vec<String> {
         .collect()
 }
 
+/// Git's rule: a NUL byte near the start means binary.
+pub fn is_binary(bytes: &[u8]) -> bool {
+    bytes[..bytes.len().min(8000)].contains(&0)
+}
+
 pub fn line_count(bytes: &[u8]) -> Option<u32> {
-    if bytes[..bytes.len().min(8000)].contains(&0) {
+    if is_binary(bytes) {
         return None;
     }
     let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
@@ -113,6 +118,67 @@ pub fn new_file_lines(path: &Path) -> Option<u32> {
         return None;
     }
     line_count(&std::fs::read(path).ok()?)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Text {
+    Missing,
+    Binary,
+    TooBig,
+    Text(String),
+}
+
+pub fn read_text(path: &Path) -> Text {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Text::Missing;
+    };
+    if !meta.is_file() {
+        return Text::Missing;
+    }
+    if meta.len() > COUNT_LIMIT {
+        return Text::TooBig;
+    }
+    match std::fs::read(path) {
+        Err(_) => Text::Missing,
+        Ok(bytes) if is_binary(&bytes) => Text::Binary,
+        Ok(bytes) => Text::Text(String::from_utf8_lossy(&bytes).into_owned()),
+    }
+}
+
+/// `Missing` when the file is not in HEAD, there is no commit yet, or the folder is not in git.
+pub fn head_text(project: &Path, path: &str) -> Result<Text, String> {
+    let object = format!("HEAD:./{path}");
+    let size = git(project, &["cat-file", "-s", &object]).run();
+    if !size.ok {
+        let absent = [
+            "does not exist",
+            "not in 'HEAD'",
+            "invalid object name",
+            "not a git repository",
+        ];
+        if absent.iter().any(|m| size.stderr.contains(m)) {
+            return Ok(Text::Missing);
+        }
+        return Err(failed(&size));
+    }
+    if size
+        .stdout
+        .trim()
+        .parse::<u64>()
+        .is_ok_and(|n| n > COUNT_LIMIT)
+    {
+        return Ok(Text::TooBig);
+    }
+    // --filters applies eol and smudge settings, so the text matches the working tree's form.
+    let out = git(project, &["cat-file", "--filters", &object]).run();
+    if !out.ok {
+        return Err(failed(&out));
+    }
+    Ok(if is_binary(out.stdout.as_bytes()) {
+        Text::Binary
+    } else {
+        Text::Text(out.stdout)
+    })
 }
 
 /// Paths in the git folder come as `.git/...`, even when it is outside the project.
@@ -419,6 +485,63 @@ mod tests {
     fn a_folder_outside_git_is_not_a_repo() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(read(dir.path(), true), Ok(None));
+    }
+
+    #[test]
+    fn head_text_reads_the_committed_file_relative_to_the_project() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("fixture");
+        fs::create_dir_all(project.join("src")).unwrap();
+        assert_eq!(head_text(&project, "src/a.ts"), Ok(Text::Missing));
+        run(root.path(), &["init", "-q"]);
+        fs::write(project.join("src/a.ts"), "one\n").unwrap();
+        assert_eq!(head_text(&project, "src/a.ts"), Ok(Text::Missing));
+        run(root.path(), &["add", "."]);
+        run(root.path(), &["commit", "-qm", "first"]);
+        fs::write(project.join("src/a.ts"), "two\n").unwrap();
+        fs::write(project.join("new.ts"), "x\n").unwrap();
+        assert_eq!(
+            head_text(&project, "src/a.ts"),
+            Ok(Text::Text("one\n".into()))
+        );
+        assert_eq!(head_text(&project, "new.ts"), Ok(Text::Missing));
+        assert_eq!(head_text(&project, "never.ts"), Ok(Text::Missing));
+    }
+
+    #[test]
+    fn head_text_applies_eol_attributes_and_tells_binary_and_too_big_apart() {
+        let root = tempfile::tempdir().unwrap();
+        run(root.path(), &["init", "-q"]);
+        fs::write(root.path().join(".gitattributes"), "*.txt eol=crlf\n").unwrap();
+        fs::write(root.path().join("a.txt"), "one\r\n").unwrap();
+        fs::write(root.path().join("b.bin"), b"PK\0\x03").unwrap();
+        fs::write(
+            root.path().join("big.md"),
+            "a\n".repeat(COUNT_LIMIT as usize / 2 + 1),
+        )
+        .unwrap();
+        run(root.path(), &["add", "."]);
+        run(root.path(), &["commit", "-qm", "first"]);
+        assert_eq!(
+            head_text(root.path(), "a.txt"),
+            Ok(Text::Text("one\r\n".into()))
+        );
+        assert_eq!(head_text(root.path(), "b.bin"), Ok(Text::Binary));
+        assert_eq!(head_text(root.path(), "big.md"), Ok(Text::TooBig));
+    }
+
+    #[test]
+    fn read_text_tells_missing_binary_and_too_big_files_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        fs::write(path("a.txt"), "hi\n").unwrap();
+        fs::write(path("b.bin"), b"PK\0\x03").unwrap();
+        fs::write(path("big.txt"), "a\n".repeat(COUNT_LIMIT as usize / 2 + 1)).unwrap();
+        assert_eq!(read_text(&path("a.txt")), Text::Text("hi\n".into()));
+        assert_eq!(read_text(&path("b.bin")), Text::Binary);
+        assert_eq!(read_text(&path("big.txt")), Text::TooBig);
+        assert_eq!(read_text(&path("none")), Text::Missing);
+        assert_eq!(read_text(dir.path()), Text::Missing);
     }
 
     #[test]

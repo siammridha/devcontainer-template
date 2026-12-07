@@ -33,6 +33,13 @@ pub const WHITE: u32 = 0xffffff;
 pub const SEL: u32 = 0x13304f;
 pub const BADGE_GRAY: u32 = 0x4a4a4e;
 pub const BADGE_INK: u32 = 0x1d1d1f;
+pub const CODE_BG: u32 = 0x050506;
+pub const ADD_BG: u32 = 0x0f2617;
+pub const DEL_BG: u32 = 0x2c1214;
+pub const HATCH: u32 = 0x141416;
+pub const LINE_NO: u32 = 0x7a7a82;
+pub const SEG_TRACK: u32 = 0x3a3a3e;
+pub const SEG_SELECTED: u32 = 0x636366;
 // VS Code's dark theme gitDecoration colors.
 pub const GIT_MODIFIED: u32 = 0xe2c08d;
 pub const GIT_UNTRACKED: u32 = 0x73c991;
