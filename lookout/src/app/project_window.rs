@@ -26,16 +26,21 @@ use lookout::tasks::{self, Task};
 use lookout::tree::{self, Kind as TreeKind, change_rows, tree_rows};
 
 use super::file_list::{self, FileList};
+use super::file_window::View;
+use super::list_view::Button;
 use super::style::{
     ACC, AMBER, BADGE_GRAY, BADGE_INK, BUTTON_FILL, Badge, DIM, FlatButton, GLASS, GREEN, INK,
     Kind, Panel, RED, RowControl, WHITE, WIN, add, at_most, dot, eq, fill, fill_width, frosted,
     height_of, hex, hex_alpha, line, panel, shrinks, size, symbol_view, text,
 };
 use super::watch::Watcher;
-use super::{in_background, list_view, open_terminal, terminal_open};
+use super::{
+    file_windows_changed, in_background, list_view, open_file, open_terminal, terminal_open,
+};
 
 // Sidebar items and rail buttons are this far apart, so the icons line up either way.
 const NAV_PITCH: f64 = 40.0;
+const TASKS_FILE: &str = ".devcontainer/tasks.toml";
 const TASKS_NOTE: &str =
     "Started tasks run detached in abduco. Open one to attach a terminal window.";
 
@@ -92,7 +97,7 @@ pub struct Ivars {
     detail_box: Retained<Panel>,
     list: RefCell<Option<Retained<NSView>>>,
     rows: RefCell<Vec<Row>>,
-    shown: RefCell<Option<(&'static str, bool, Body)>>,
+    shown: RefCell<Option<(&'static str, Option<Button>, Body)>>,
     sessions: RefCell<Option<Sessions>>,
     tasks: RefCell<Result<Vec<Task>, String>>,
     state: RefCell<Option<State>>,
@@ -225,11 +230,21 @@ define_class!(
                         expanded.insert(row.path);
                     }
                 }
-                TreeKind::File { .. } => {
+                TreeKind::File { change } => {
+                    if ivars.selected.get() == CHANGES {
+                        self.open_file(&row.path, View::Diff, change.map(|c| c.status));
+                    } else {
+                        self.open_file(&row.path, View::File, None);
+                    }
                     ivars.selected_path.replace(Some(row.path));
                 }
             }
             self.show_selected_view();
+        }
+
+        #[unsafe(method(editTasks:))]
+        fn edit_tasks(&self, _sender: Option<&AnyObject>) {
+            self.open_file(TASKS_FILE, View::File, None);
         }
 
         #[unsafe(method(toggleSidebar:))]
@@ -770,8 +785,19 @@ impl ProjectWindow {
         ivars.watched_git_dir.replace(watching.then_some(git_dir));
     }
 
+    fn open_file(&self, path: &str, view: View, status: Option<git::Status>) {
+        let ivars = self.ivars();
+        let git_dir = match &*ivars.repo.borrow() {
+            Some(Some(repo)) => Some(repo.git_dir.clone()),
+            _ => None,
+        };
+        open_file(self.mtm(), &ivars.project.path, path, view, git_dir, status);
+    }
+
     fn files_changed(&self) {
         let ivars = self.ivars();
+        let git_dir = ivars.watched_git_dir.borrow().clone().flatten();
+        file_windows_changed(&ivars.project.path, git_dir);
         let not_repo = matches!(*ivars.repo.borrow(), Some(None));
         if not_repo && !ivars.project.path.join(".git").exists() {
             return;
@@ -959,6 +985,13 @@ impl ProjectWindow {
         if index == FILES || index == CHANGES {
             return self.show_files(index == CHANGES);
         }
+        let button = match name {
+            "Sessions" if new_terminal => Some(("+ New terminal", sel!(newTerminal:))),
+            "Tasks" if path.join(TASKS_FILE).is_file() => {
+                Some(("Edit tasks.toml", sel!(editTasks:)))
+            }
+            _ => None,
+        };
         let body = match name {
             "Sessions" => sessions_body(
                 running,
@@ -972,21 +1005,21 @@ impl ProjectWindow {
                 format!("{name} comes in milestone {milestone}."),
             ),
         };
-        self.show_list(name, new_terminal, body);
+        self.show_list(name, button, body);
     }
 
-    fn show_list(&self, name: &'static str, new_terminal: bool, body: Body) {
+    fn show_list(&self, name: &'static str, button: Option<Button>, body: Body) {
         let ivars = self.ivars();
-        let shown = (name, new_terminal, body);
+        let shown = (name, button, body);
         // Rebuilding an unchanged list would reset its scroll position on every refresh.
         if ivars.shown.borrow().as_ref() == Some(&shown) {
             return;
         }
-        let (name, new_terminal, body) = shown.clone();
+        let (name, button, body) = shown.clone();
         ivars.shown.replace(Some(shown));
         ivars.file_list.take();
         let note = (name == "Tasks" && matches!(body, Body::Rows(_))).then_some(TASKS_NOTE);
-        let list = list_view::build(self.mtm(), name, new_terminal, &body, note, self);
+        let list = list_view::build(self.mtm(), name, button, &body, note, self);
         self.replace_list(list);
         *ivars.rows.borrow_mut() = match body {
             Body::Rows(rows) => rows,
@@ -1029,7 +1062,7 @@ impl ProjectWindow {
             Err((title, detail)) => {
                 return self.show_list(
                     name,
-                    false,
+                    None,
                     Body::Empty(title.to_string(), detail.to_string()),
                 );
             }

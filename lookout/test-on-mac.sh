@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run on the Mac after lookout/vm-build.sh: lookout/test-on-mac.sh, or lookout/test-on-mac.sh m3 for only the M3 checks
+# Run on the Mac after lookout/vm-build.sh: lookout/test-on-mac.sh, or lookout/test-on-mac.sh m3 (or m4, or m4-retest) for only those checks
 set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -7,6 +7,8 @@ APP="$HERE/build/Lookout.app"
 FIX=$(cd "$HERE/../gate-m0/fixture" && pwd)
 RESULTS="$HERE/build/results.txt"
 FAILED=0
+PEAK_MB=0
+PEAK_AT=
 ONLY=${1:-}
 
 if [ ! -d "$APP" ]; then
@@ -17,10 +19,27 @@ fi
 : >"$RESULTS"
 BOLD=$(printf '\033[1m') CYAN=$(printf '\033[36m') YELLOW=$(printf '\033[33m')
 GREEN=$(printf '\033[32m') RED=$(printf '\033[31m') RESET=$(printf '\033[0m')
+mem_mb() {
+	footprint "$1" 2>/dev/null | awk '/Footprint:/ { for (i = 1; i < NF; i++) if ($i == "Footprint:") { v = $(i + 1); u = $(i + 2) } } END { if (u == "KB") v /= 1024; if (u == "GB") v *= 1024; print int(v) }'
+}
+usage() {
+	usage_pid=$(app_pid | head -1)
+	if [ -z "$usage_pid" ]; then
+		USAGE="app not running"
+		return
+	fi
+	usage_mb=$(mem_mb "$usage_pid")
+	USAGE="$usage_mb MB, $(ps -o %cpu= -p "$usage_pid" | tr -d ' ')% CPU"
+	if [ "${usage_mb:-0}" -gt "$PEAK_MB" ]; then
+		PEAK_MB=$usage_mb
+		PEAK_AT=$1
+	fi
+}
 record() {
-	echo "$1  $2" >>"$RESULTS"
+	usage "$2"
+	echo "$1  $2 [$USAGE]" >>"$RESULTS"
 	if [ "$1" = PASS ]; then color=$GREEN; else color=$RED; fi
-	echo "$color$1$RESET  $2"
+	echo "$color$1$RESET  $2 [$USAGE]"
 	[ "$1" = PASS ] || FAILED=$((FAILED + 1))
 }
 check() {
@@ -33,7 +52,11 @@ ask() {
 		case "$answer" in
 		"" | y | Y) record PASS "$1"; return ;;
 		n | N) record FAIL "$1"; return ;;
-		s | S | skip | Skip) echo "SKIP  $1" | tee -a "$RESULTS"; return ;;
+		s | S | skip | Skip)
+			usage "$1"
+			echo "SKIP  $1 [$USAGE]" | tee -a "$RESULTS"
+			return
+			;;
 		*) echo "NOTE  $answer" >>"$RESULTS" ;;
 		esac
 	done
@@ -41,8 +64,27 @@ ask() {
 do_this() {
 	echo "$CYAN$1$RESET"
 }
+ready() {
+	printf '%s%s, then press Enter here.%s ' "$YELLOW$BOLD" "$1" "$RESET"
+	read -r _
+}
 app_pid() {
 	pgrep -x Lookout
+}
+front_window() {
+	osascript -e 'tell application "System Events"' -e 'set p to first process whose frontmost is true' -e 'if name of p is not "Lookout" then return ""' -e 'try' -e 'return name of window 1 of p' -e 'end try' -e 'return ""' -e 'end tell' 2>/dev/null
+}
+# The title is a case pattern, so a trailing * matches terminal titles that end with the command.
+wait_window() {
+	do_this "$2"
+	while true; do
+		now=$(front_window)
+		# shellcheck disable=SC2254
+		case "$now" in $1) break ;; esac
+		printf '\r\033[K%sWaiting for "%s" to be in front (now: %s)%s' "$YELLOW" "$1" "${now:-not Lookout}" "$RESET"
+		sleep 0.5
+	done
+	printf '\r\033[K%s✓ %s is open%s\n' "$GREEN" "$now" "$RESET"
 }
 wait_for_quit() {
 	i=0
@@ -53,6 +95,10 @@ wait_for_quit() {
 	[ -z "$(app_pid)" ]
 }
 
+if ! osascript -e 'tell application "System Events" to get name of first process whose frontmost is true' >/dev/null 2>&1; then
+	echo "Allow Terminal in System Settings → Privacy & Security → Accessibility, then run this again."
+	exit 1
+fi
 if [ -n "$(app_pid)" ]; then
 	echo "Quit Lookout first, then run this again."
 	exit 1
@@ -66,12 +112,12 @@ echo "== M1 smoke checks"
 open "$APP"
 sleep 3
 check "the app is running" '[ -n "$(app_pid)" ]'
-do_this "If fixture is not in the Projects window, add $FIX with Open Project…. Double-click fixture and wait for the state."
+wait_window "Lookout — fixture" "If fixture is not in the Projects window, add $FIX with Open Project…. Double-click fixture and wait for the state."
 ask "The fixture window shows the green dot and a line like \"container 3f2a1b9\" (click Start if it is stopped)"
-if [ "$ONLY" != m3 ]; then
-	do_this "Close the Projects window, then press Command-0."
+if [ -z "$ONLY" ]; then
+	wait_window "Projects" "Close the Projects window, then press Command-0."
 	ask "Command-0 brings the Projects window back"
-	do_this "Click the fixture window, then click the Lookout icon in the Dock."
+	wait_window "Projects" "Click the fixture window, then click the Lookout icon in the Dock."
 	ask "The Projects window comes to the front even though the fixture window was open"
 	ask "The Projects window is about twice as tall as before, and the fixture window can only be resized up and down, not sideways"
 	ask "The Lookout menu has Change Project List Location…"
@@ -103,12 +149,12 @@ if [ "$ONLY" != m3 ]; then
 	do_this "Click Start ▶ on ticker."
 	ask "ticker turns to a green running tag, a green dot shows on its icon, and its button says Open"
 	check "the ticker session runs in the container" 'has_session ticker'
-	do_this "Click Open on ticker."
+	wait_window "fixture: ticker — *" "Click Open on ticker."
 	ask "A window \"fixture: ticker — abduco — while true; do date; sleep 5; done\" opens and prints the date every 5 seconds"
 	ask "The terminal is black with the terminal's default text color (Claude Code is not tinted) in SF Mono, a small black margin around the text, and lines spaced like the demo terminal"
 	do_this "Close the ticker window."
 	check "the ticker session still runs after its window closed" 'has_session ticker'
-	do_this "Click Open on ticker again."
+	wait_window "fixture: ticker — *" "Click Open on ticker again."
 	ask "The window opens again and keeps printing dates"
 	do_this "Click Start ▶ on check and wait 5 seconds, then press Command-R in the fixture window."
 	ask "check shows a red exited tag, a red dot on its icon and Start again"
@@ -116,7 +162,8 @@ if [ "$ONLY" != m3 ]; then
 	ask "check ran again and shows exited again, with no error"
 
 	echo "== Claude"
-	do_this "Click Open on claude (Start ▶ first if it says stopped, then Open). Type a short message, select some of the reply and press Command-C, then paste it somewhere."
+	wait_window "fixture: claude — *" "Click Open on claude (Start ▶ first if it says stopped, then Open)."
+	do_this "Type a short message, select some of the reply and press Command-C, then paste it somewhere."
 	ask "Claude runs in the window with colors (not plain white text), typing works and the copied text pastes"
 	do_this "Close the Claude window."
 	check "the claude session still runs after its window closed" 'has_session claude'
@@ -126,27 +173,50 @@ if [ "$ONLY" != m3 ]; then
 	ask "The Sessions bar is at the top with + New terminal on its right"
 	ask "Sessions lists claude, ticker and check with icons; ticker says open (green), claude says detached (gray), check says exited (red); each row has Open or Show and an ×"
 	ask "Moving the mouse over Open turns its border blue; over × the × gets a light gray square"
-	do_this "Click + New terminal."
+	wait_window "fixture: shell-1 — *" "Click + New terminal."
 	ask "A window \"fixture: shell-1 — abduco — \$SHELL -l\" opens with a shell prompt, a bit right and down from the last terminal window, and typing works"
 	ask "The shell-1 row says \$SHELL -l as its command"
-	do_this "Click Show on ticker in the Sessions view."
+	wait_window "fixture: ticker — *" "Click Show on ticker in the Sessions view."
 	ask "The open ticker window came to the front, and no second one opened"
 fi
 
-echo "== M3 Changes and Files"
 git_children() {
 	ps -ax -o ppid=,comm= | awk -v p="$1" '$1 == p && $2 ~ /git$/'
 }
-do_this "Click Changes in the sidebar of the fixture window."
+m4_memory_and_idle() {
+	echo "== M4 memory and idle"
+	do_this "Close file and diff windows until three are left. Then open a second project from the Projects window (any project)."
+	ask "Two project windows and three file or diff windows are open"
+	ready "Come back to this Terminal (so Lookout is not in front); after Enter, keep your hands off for 30 seconds"
+	pid=$(app_pid)
+	check "Lookout is still running, once" '[ -n "$pid" ] && [ "$(echo "$pid" | wc -l)" -eq 1 ]'
+	sample=$(top -l 3 -s 10 -pid "$pid" -stats cpu,idlew | tail -1)
+	echo "top: $sample" | tee -a "$RESULTS"
+	check "idle CPU is 0.0% with file windows open" '[ "$(echo "$sample" | awk "{print \$1}")" = 0.0 ]'
+	check "no idle wakeups with file windows open" '[ "$(echo "$sample" | awk "{print \$2}")" = 0 ]'
+	footprint "$pid" | grep "Footprint:" | tee -a "$RESULTS"
+	mb=$(mem_mb "$pid")
+	check "Lookout uses under 70 MB (${mb} MB)" '[ "$mb" -gt 0 ] && [ "$mb" -lt 70 ]'
+	heap -s "$pid" 2>&1 | grep -E "^(Process|All zones)" | tee -a "$RESULTS"
+	vmmap --summary "$pid" 2>&1 | grep -E "^(MALLOC|Physical footprint|TOTAL)" | tee -a "$RESULTS"
+	do_this "Close every file and diff window."
+	ask "All file and diff windows are closed"
+	check "no git child process is left" '[ -z "$(git_children "$pid")" ]'
+	git -C "$FIX" checkout -q -- mount/marker
+}
+if [ "$ONLY" != m4 ] && [ "$ONLY" != m4-retest ]; then
+echo "== M3 Changes and Files"
+wait_window "Lookout — fixture" "Click the fixture window."
+do_this "Click Changes in the sidebar."
 ask "Changes says No changes / Working tree matches HEAD. (or lists files you already changed in gate-m0/fixture)"
 devcontainer exec --workspace-folder "$FIX" sh -c 'printf "one\ntwo\nthree\n" >m3-new.ts && echo changed >>mount/marker && mkdir -p m3-ignored && printf "*\n" >m3-ignored/.gitignore && echo x >m3-ignored/out.bin' >/dev/null
-do_this "Click the fixture window."
+wait_window "Lookout — fixture" "Click the fixture window."
 ask "Changes shows mount/marker with M in tan and m3-new.ts with U in green, both with green +n counts and a file icon, and nothing from m3-ignored (made from the container while Lookout was behind)"
 echo "git diff --numstat for comparison:" | tee -a "$RESULTS"
 git -C "$FIX" diff --numstat -- . | tee -a "$RESULTS"
 ask "The +n and −n numbers match the git output above (m3-new.ts is new, so +3)"
 mv "$FIX/.devcontainer/devcontainer-lock.json" "$FIX/.devcontainer/devcontainer-lock.json.m3"
-do_this "Click the fixture window."
+wait_window "Lookout — fixture" "Click the fixture window."
 ask "devcontainer-lock.json shows D in red with its name struck through (made on the Mac); devcontainer-lock.json.m3 shows as U"
 do_this "Keep the fixture window in front. In another window run: echo x >>$FIX/m3-new.ts"
 ask "Within about two seconds the m3-new.ts count goes up by one while the fixture window stays in front"
@@ -154,13 +224,13 @@ ask "The sidebar Changes item shows a gray count badge, Sessions shows one when 
 do_this "Click Files in the sidebar."
 ask "Files shows a tree with every folder closed, folders first with VS Code's thin right chevrons: .devcontainer with a green name and green dot on the right, m3-ignored with a gray name, gray folder icon and no dot, mount with a tan name, tan folder icon and tan dot; then m3-new.ts in green with a blue TS icon"
 do_this "Click the .devcontainer folder row."
-ask "The folder opened (the chevron points down, as in VS Code) and shows its files one level in, each with a colored file icon; devcontainer-lock.json is there, struck through in red"
+ask "The folder opened (the chevron points down, as in VS Code) and shows its files one level in, each with a colored file icon; devcontainer-lock.json is not there (deleted files are left out, as in VS Code)"
 do_this "Click the m3-ignored folder row."
 ask "m3-ignored opened and shows .gitignore and out.bin with gray names and no letters"
 do_this "Click the .devcontainer folder row again."
 ask "The folder closed and its files are hidden"
-do_this "Click m3-new.ts."
-ask "The row turns dark blue (selected), and stays that way after you hover other rows"
+wait_window "m3-new.ts — fixture · viewer" "Click m3-new.ts."
+ask "A file window for m3-new.ts opens (not a diff, as in VS Code); close it. In the fixture window the row is dark blue (selected), and stays that way after you hover other rows"
 do_this "Click the sidebar button at the left of the Files bar to show the rail."
 ask "The rail's Changes icon has an amber badge with dark text, Sessions a gray badge when sessions run, Tasks a gray badge with the tasks not started; hovering Sessions says Sessions (n)"
 do_this "Click the box icon at the top of the rail to bring the sidebar back, click Sessions, then press Command-1."
@@ -168,20 +238,97 @@ ask "Command-1 showed the Changes view"
 mv "$FIX/.devcontainer/devcontainer-lock.json.m3" "$FIX/.devcontainer/devcontainer-lock.json"
 rm -rf "$FIX/m3-new.ts" "$FIX/m3-ignored"
 git -C "$FIX" checkout -q -- mount/marker
-do_this "Click the fixture window."
+wait_window "Lookout — fixture" "Click the fixture window."
 ask "Changes says No changes, and the badges on Changes are gone"
-do_this "Click Files, click another app so Lookout is not in front, and keep your hands off for 30 seconds."
+wait_window "Lookout — fixture" "Click the fixture window."
+do_this "Click Files."
+ready "Come back to this Terminal (so Lookout is not in front); after Enter, keep your hands off for 30 seconds"
 pid=$(app_pid)
 sample=$(top -l 3 -s 10 -pid "$pid" -stats cpu,idlew | tail -1)
 echo "top: $sample" | tee -a "$RESULTS"
 check "idle CPU is 0.0% with the Files view open" '[ "$(echo "$sample" | awk "{print \$1}")" = 0.0 ]'
 check "no idle wakeups with the Files view open" '[ "$(echo "$sample" | awk "{print \$2}")" = 0 ]'
 check "no git runs while nothing changes" '[ -z "$(git_children "$pid")" ]'
-if [ "$ONLY" != m3 ]; then
-	do_this "Click Sessions in the fixture window."
+fi
+
+if [ "$ONLY" != m3 ] && [ "$ONLY" != m4-retest ]; then
+	echo "== M4 File and diff windows"
+	devcontainer exec --workspace-folder "$FIX" sh -c 'printf "fn main() {\n    // hi\n    let n = 3;\n}\n" >m4-new.rs && echo changed >>mount/marker' >/dev/null
+	mv "$FIX/.devcontainer/devcontainer-lock.json" "$FIX/.devcontainer/devcontainer-lock.json.m4"
+	wait_window "marker — fixture · working tree" "Click the fixture window, click Changes, then click mount/marker."
+	ask "A window \"marker — fixture · working tree\" opens in the middle of the screen with a tan M at the right of its title bar; its bar shows mount/marker, HEAD → working tree, the Inline / Side by side switch with Inline selected, and Open file"
+	ask "The whole file shows on a near-black background in SF Mono: old and new line numbers in gray, and the added last line on dark green with a green +"
+	do_this "Click Side by side."
+	ask "Side by side is selected; the old file is on the left and the new on the right with a thin line between, and the left side next to the added line is hatched with diagonal stripes"
+	do_this "Click Inline."
+	wait_window "m4-new.rs — fixture · working tree" "Click the fixture window and click m4-new.rs in Changes."
+	ask "A second diff window opens 30 pt right and down from the first; every line is added, fn and let are purple, main blue, 3 orange, and the comment gray italic"
+	wait_window "m4-new.rs — fixture · viewer" "Click Open file."
+	ask "A window \"m4-new.rs — fixture · viewer\" opens a further 30 pt right and down, with a green bar at the left of every line, line numbers and syntax colors, and no switch"
+	wait_window "devcontainer-lock.json — fixture · working tree" "Click the fixture window, then click devcontainer-lock.json in Changes."
+	ask "Its diff shows every line removed on dark red with a red −, and there is no Open file button"
+	do_this "Click Side by side in that window."
+	ask "The right side is hatched all the way down"
+	wait_window "devcontainer.json — fixture · viewer" "Click Files in the fixture window, open .devcontainer and click devcontainer.json."
+	ask "A file window \"devcontainer.json — fixture · viewer\" opens with keys in blue, strings in green and no change bars"
+	do_this "In that window, drag from the middle of one line to the middle of a line further down."
+	ask "The pointer is an I-beam over the code, and the text from where you started to where you stopped shows on blue, across the lines"
+	do_this "Press Cmd+C and paste into any text editor."
+	ask "The pasted text is exactly the part you selected"
+	do_this "Make the window short so the file does not fit, then drag and hold the mouse below the window for a moment, then above it."
+	ask "Holding the mouse past the bottom or top kept scrolling and the selection grew with it"
+	do_this "Press the mouse on a line, keep it down and scroll with the wheel, then let go and scroll again."
+	ask "The wheel scrolled and the selection grew while the button was down, and the selection stayed after you let go"
+	do_this "Double-click a word, then triple-click a line, then press Cmd+A."
+	ask "Double-click selected the word, triple-click the whole line, and Cmd+A every line"
+	wait_window "m4-new.rs — fixture · working tree" "Click the m4-new.rs diff window."
+	do_this "Click Side by side, then drag down across a few lines on the right half."
+	ask "Only the right half shows the selection"
+	do_this "Click Inline."
+	printf '# Notes\n\nSome **bold**, *slant*, `code` and [link](https://example.com).\n\n- item\n' >"$FIX/m4-notes.md"
+	{
+		echo '<p class="a">before</p>'
+		printf '<p title="long">%s</p>\n' "$(printf 'x%.0s' $(seq 15000))"
+		echo '<a href="after">after</a>'
+	} >"$FIX/m4-page.html"
+	wait_window "m4-notes.md — fixture · working tree" "Click the fixture window, click Changes, then click m4-notes.md."
+	ask "In m4-notes.md the heading is bold blue, bold is bold, slant is italic, code is green, the link is blue and the - bullet is purple"
+	wait_window "m4-page.html — fixture · working tree" "Click the fixture window, click Changes, then click m4-page.html."
+	ask "In m4-page.html the tags are blue, attribute names yellow and strings green, on the lines before and after the 15,000-character line too"
+	wait_window "marker — fixture · working tree" "Click the fixture window, click Changes, then click mount/marker again."
+	ask "The first marker diff window came to the front and no second one opened"
+	wait_window "marker — fixture · working tree" "Click the marker diff window and keep it in front; the script then changes the file from the container."
+	devcontainer exec --workspace-folder "$FIX" sh -c 'echo more >>mount/marker' >/dev/null
+	ask "Within about two seconds a new green line \"more\" showed at the bottom of the marker diff"
+	rm "$FIX/m4-new.rs" "$FIX/m4-notes.md" "$FIX/m4-page.html"
+	wait_window "m4-new.rs — fixture · viewer" "Click the m4-new.rs viewer window."
+	ask "It says File no longer exists / It was deleted from the working tree."
+	wait_window "Lookout — fixture" "Click the fixture window."
+	do_this "Click Tasks."
+	ask "The Tasks bar shows Edit tasks.toml on its right"
+	wait_window "tasks.toml — fixture · viewer" "Click Edit tasks.toml."
+	ask "tasks.toml opens in a file window, with the table names and keys in blue and the strings in green"
+
+	m4_memory_and_idle
+	mv "$FIX/.devcontainer/devcontainer-lock.json.m4" "$FIX/.devcontainer/devcontainer-lock.json"
+fi
+if [ "$ONLY" = m4-retest ]; then
+	echo "== M4 retest: the checks that failed last time"
+	wait_window "page.html — fixture · viewer" "Click the fixture window, click Files, open samples and click page.html."
+	ask "In page.html: on line 387 (CSS), .msl span{padding:2px ..., is padding blue and 2 orange; on line 390, <div class=\"menu\" ..., is div blue, class yellow and \"menu\" green; on line 396 (JavaScript), const \$=(s,r=document)=>..., is const purple"
+	wait_window "notes.md — fixture · viewer" "Click the fixture window and click notes.md in Files."
+	ask "In notes.md: is line 1, # Lookout, bold blue including the #; on line 3, is \`LOOKOUT_PLAN.md\` green; on line 7, is **Projects window.** bold with a purple - before it; on line 23, is abduco blue"
+	wait_window "main.rs — fixture · viewer" "Click the fixture window and click main.rs in Files."
+	ask "In main.rs: on line 16, pub struct FileRow {, are pub and struct purple and FileRow yellow; on line 26, is split blue; on line 29, is \"\" green; on line 61, is the // comment gray italic"
+	m4_memory_and_idle
+fi
+if [ -z "$ONLY" ]; then
+	wait_window "Lookout — fixture" "Click the fixture window."
+	do_this "Click Sessions."
 
 	echo "== Idle with a terminal open"
-	do_this "Leave only the shell-1 window and the fixture window open, click another app so Lookout is not in front, and keep your hands off for 30 seconds."
+	do_this "Leave only the shell-1 window and the fixture window open."
+	ready "Come back to this Terminal (so Lookout is not in front); after Enter, keep your hands off for 30 seconds"
 	pid=$(app_pid)
 	# The first top sample has no CPU figure yet; the last one covers the last 10 seconds.
 	sample=$(top -l 3 -s 10 -pid "$pid" -stats cpu,idlew | tail -1)
@@ -205,6 +352,7 @@ do_this "Close every Lookout window."
 ask "All windows are closed"
 check "the app quit" 'wait_for_quit'
 
+echo "Highest memory: $PEAK_MB MB, at: $PEAK_AT" | tee -a "$RESULTS"
 echo
 if [ "$FAILED" -eq 0 ]; then
 	echo "All passed. Results are in $RESULTS"

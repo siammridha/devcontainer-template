@@ -1,10 +1,13 @@
 pub mod container;
+pub mod diff;
 pub mod env;
 pub mod git;
 pub mod icons;
 pub mod lists;
 pub mod projects;
 pub mod refresh;
+pub mod selection;
 pub mod sessions;
+pub mod syntax;
 pub mod tasks;
 pub mod tree;

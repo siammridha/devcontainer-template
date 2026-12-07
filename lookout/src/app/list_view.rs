@@ -1,5 +1,5 @@
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
     NSFont, NSFontWeightSemibold, NSLayoutYAxisAnchor, NSScrollView, NSTextAlignment, NSTextField,
@@ -18,10 +18,12 @@ const BAR_HEIGHT: f64 = 40.0;
 const ROW_HEIGHT: f64 = 62.0;
 const ROW_MIDDLE: f64 = 30.5;
 
+pub type Button = (&'static str, Sel);
+
 pub fn frame(
     mtm: MainThreadMarker,
     title: &str,
-    new_terminal: bool,
+    button: Option<Button>,
     target: &AnyObject,
 ) -> (Retained<Panel>, Retained<NSLayoutYAxisAnchor>) {
     let root = panel(mtm, Some(hex(WIN)), 0.0);
@@ -53,15 +55,8 @@ pub fn frame(
     eq(&sidebar.centerYAnchor(), &bar.centerYAnchor(), 0.0);
     eq(&name.leadingAnchor(), &sidebar.trailingAnchor(), 8.0);
     eq(&name.centerYAnchor(), &bar.centerYAnchor(), 0.0);
-    if new_terminal {
-        let button = FlatButton::new(
-            mtm,
-            Kind::Plain,
-            "+ New terminal",
-            sel!(newTerminal:),
-            0,
-            Some(target),
-        );
+    if let Some((label, action)) = button {
+        let button = FlatButton::new(mtm, Kind::Plain, label, action, 0, Some(target));
         add(&bar, &button);
         eq(&bar.trailingAnchor(), &button.trailingAnchor(), 10.0);
         eq(&button.centerYAnchor(), &bar.centerYAnchor(), 0.0);
@@ -82,12 +77,12 @@ pub fn frame(
 pub fn build(
     mtm: MainThreadMarker,
     title: &str,
-    new_terminal: bool,
+    button: Option<Button>,
     body: &Body,
     note: Option<&str>,
     target: &AnyObject,
 ) -> Retained<NSView> {
-    let (root, top) = frame(mtm, title, new_terminal, target);
+    let (root, top) = frame(mtm, title, button, target);
     let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::ZERO);
     scroll.setDrawsBackground(false);
     scroll.setHasVerticalScroller(true);
@@ -270,7 +265,7 @@ fn tag_view(mtm: MainThreadMarker, tag: Tag) -> Retained<Panel> {
     pill
 }
 
-fn empty_view(mtm: MainThreadMarker, doc: &NSView, title: &str, detail: &str) {
+pub fn empty_view(mtm: MainThreadMarker, doc: &NSView, title: &str, detail: &str) {
     let title = text(mtm, title, NSFont::boldSystemFontOfSize(14.0), INK);
     add(doc, &title);
     eq(&title.topAnchor(), &doc.topAnchor(), 28.0);

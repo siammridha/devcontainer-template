@@ -1,0 +1,536 @@
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashSet};
+
+use crate::git::{Change, Repo, Status};
+use crate::icons::{Icon, Theme};
+use crate::sessions::Sessions;
+use crate::tasks::Task;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Folder { open: bool, status: Option<Status> },
+    File { change: Option<Change> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileRow {
+    pub path: String,
+    pub name: String,
+    pub folder: String,
+    pub depth: usize,
+    pub icon: Option<Icon>,
+    pub kind: Kind,
+    pub ignored: bool,
+}
+
+fn split(path: &str) -> (&str, &str) {
+    match path.rsplit_once('/') {
+        Some((folder, name)) => (folder, name),
+        None => ("", path),
+    }
+}
+
+pub fn change_rows(repo: &Repo, theme: &Theme) -> Vec<FileRow> {
+    let mut rows = repo
+        .changes
+        .iter()
+        .map(|c| {
+            let nested_repo = c.path.ends_with('/');
+            let (folder, name) = split(c.path.trim_end_matches('/'));
+            FileRow {
+                path: c.path.clone(),
+                name: name.to_string(),
+                folder: folder.to_string(),
+                depth: 0,
+                icon: if nested_repo {
+                    theme.folder_icon(name)
+                } else {
+                    theme.file_icon(name)
+                },
+                kind: Kind::File {
+                    change: Some(c.clone()),
+                },
+                ignored: false,
+            }
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by(|a, b| a.path.cmp(&b.path));
+    rows
+}
+
+// VS Code's default `files.exclude`.
+const HIDDEN: [&str; 6] = [".git", ".svn", ".hg", "CVS", ".DS_Store", "Thumbs.db"];
+
+#[derive(Default)]
+struct Dir {
+    dirs: BTreeMap<String, Dir>,
+    files: Vec<(String, bool)>,
+    ignored: bool,
+    on_disk: bool,
+}
+
+impl Dir {
+    fn insert(&mut self, path: &str, ignored: bool) {
+        let (name, rest) = path.split_once('/').unwrap_or((path, ""));
+        if HIDDEN.contains(&name) {
+            return;
+        }
+        if !path.contains('/') {
+            self.files.push((name.to_string(), ignored));
+            return;
+        }
+        let dir = self.dirs.entry(name.to_string()).or_default();
+        if rest.is_empty() {
+            dir.on_disk = true;
+            dir.ignored = ignored;
+        } else {
+            dir.insert(rest, ignored);
+        }
+    }
+}
+
+fn by_name(a: &str, b: &str) -> Ordering {
+    a.to_lowercase().cmp(&b.to_lowercase()).then(a.cmp(b))
+}
+
+/// `read_dir` lists a folder git does not look into; its subfolders end in `/`.
+pub fn tree_rows(
+    repo: &Repo,
+    expanded: &HashSet<String>,
+    theme: &Theme,
+    read_dir: &dyn Fn(&str) -> Vec<String>,
+) -> Vec<FileRow> {
+    let deleted: HashSet<&str> = repo
+        .changes
+        .iter()
+        .filter(|c| c.status == Status::Deleted)
+        .map(|c| c.path.as_str())
+        .collect();
+    let mut root = Dir::default();
+    for path in repo.files.iter().filter(|p| !deleted.contains(p.as_str())) {
+        root.insert(path, false);
+    }
+    for path in &repo.ignored {
+        root.insert(path, true);
+    }
+    let changed: BTreeMap<&str, &Change> =
+        repo.changes.iter().map(|c| (c.path.as_str(), c)).collect();
+    let mut rows = Vec::new();
+    let walk_with = Walk {
+        changed: &changed,
+        expanded,
+        theme,
+        read_dir,
+    };
+    walk_with.walk(&root, "", 0, &mut rows);
+    rows
+}
+
+struct Walk<'a> {
+    changed: &'a BTreeMap<&'a str, &'a Change>,
+    expanded: &'a HashSet<String>,
+    theme: &'a Theme,
+    read_dir: &'a dyn Fn(&str) -> Vec<String>,
+}
+
+impl Walk<'_> {
+    fn walk(&self, dir: &Dir, prefix: &str, depth: usize, rows: &mut Vec<FileRow>) {
+        let mut dirs: Vec<_> = dir.dirs.iter().collect();
+        dirs.sort_by(|a, b| by_name(a.0, b.0));
+        for (name, sub) in dirs {
+            let path = format!("{prefix}{name}");
+            let open = self.expanded.contains(&path);
+            let inside = format!("{path}/");
+            // As in VS Code: the first change inside colors the folder, and deletes do not.
+            let status = self
+                .changed
+                .range(inside.as_str()..)
+                .take_while(|(p, _)| p.starts_with(&inside))
+                .map(|(_, c)| c.status)
+                .find(|&s| s != Status::Deleted);
+            rows.push(FileRow {
+                name: name.to_string(),
+                folder: prefix.trim_end_matches('/').to_string(),
+                depth,
+                icon: self.theme.folder_icon(name),
+                kind: Kind::Folder { open, status },
+                ignored: sub.ignored,
+                path: path.clone(),
+            });
+            if !open {
+                continue;
+            }
+            if sub.on_disk {
+                let mut loaded = Dir::default();
+                for entry in (self.read_dir)(&path) {
+                    loaded.insert(&entry, sub.ignored);
+                }
+                self.walk(&loaded, &inside, depth + 1, rows);
+            } else {
+                self.walk(sub, &inside, depth + 1, rows);
+            }
+        }
+        let mut files = dir.files.clone();
+        files.sort_by(|a, b| by_name(&a.0, &b.0));
+        for (name, ignored) in files {
+            let path = format!("{prefix}{name}");
+            rows.push(FileRow {
+                folder: prefix.trim_end_matches('/').to_string(),
+                depth,
+                icon: self.theme.file_icon(&name),
+                kind: Kind::File {
+                    change: self.changed.get(path.as_str()).map(|c| (*c).clone()),
+                },
+                ignored,
+                name,
+                path,
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Badges {
+    pub changes: usize,
+    pub sessions: usize,
+    pub tasks: usize,
+    pub tasks_not_started: usize,
+}
+
+pub fn badges(changes: usize, sessions: Option<&Sessions>, tasks: &[Task]) -> Badges {
+    let list = match sessions {
+        Some(Sessions::List(list)) => list.as_slice(),
+        _ => &[],
+    };
+    Badges {
+        changes,
+        sessions: list.len(),
+        tasks: tasks.len(),
+        tasks_not_started: tasks
+            .iter()
+            .filter(|t| !list.iter().any(|s| s.name == t.name))
+            .count(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::Status;
+    use crate::icons::bundled;
+    use crate::sessions::Session;
+
+    fn change(path: &str, status: Status) -> Change {
+        Change {
+            path: path.to_string(),
+            status,
+            added: Some(1),
+            removed: Some(0),
+        }
+    }
+
+    fn repo() -> Repo {
+        Repo {
+            changes: vec![
+                change("src/routes/users.ts", Status::Modified),
+                change("README.md", Status::Added),
+            ],
+            files: [
+                "src/routes/users.ts",
+                "src/server.ts",
+                "README.md",
+                "package.json",
+                "Zeta/a.ts",
+                ".devcontainer/devcontainer.json",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..Repo::default()
+        }
+    }
+
+    fn no_disk(_: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn ignored(rows: &[FileRow]) -> Vec<&str> {
+        rows.iter()
+            .filter(|r| r.ignored)
+            .map(|r| r.path.as_str())
+            .collect()
+    }
+
+    fn names(rows: &[FileRow]) -> Vec<String> {
+        rows.iter()
+            .map(|r| format!("{}{}", "  ".repeat(r.depth), r.name))
+            .collect()
+    }
+
+    fn all_open() -> HashSet<String> {
+        [".devcontainer", "src", "src/routes", "Zeta"]
+            .map(String::from)
+            .into()
+    }
+
+    #[test]
+    fn folders_start_closed() {
+        let rows = tree_rows(&repo(), &HashSet::new(), &bundled(), &no_disk);
+        assert_eq!(
+            names(&rows),
+            [".devcontainer", "src", "Zeta", "package.json", "README.md"]
+        );
+    }
+
+    #[test]
+    fn opening_a_folder_shows_one_level() {
+        let rows = tree_rows(
+            &repo(),
+            &HashSet::from(["src".to_string()]),
+            &bundled(),
+            &no_disk,
+        );
+        assert_eq!(
+            names(&rows),
+            [
+                ".devcontainer",
+                "src",
+                "  routes",
+                "  server.ts",
+                "Zeta",
+                "package.json",
+                "README.md",
+            ]
+        );
+    }
+
+    #[test]
+    fn folders_come_before_files_then_by_name() {
+        let rows = tree_rows(&repo(), &all_open(), &bundled(), &no_disk);
+        assert_eq!(
+            names(&rows),
+            [
+                ".devcontainer",
+                "  devcontainer.json",
+                "src",
+                "  routes",
+                "    users.ts",
+                "  server.ts",
+                "Zeta",
+                "  a.ts",
+                "package.json",
+                "README.md",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_closed_folder_hides_its_rows_and_shows_the_closed_icon() {
+        let rows = tree_rows(&repo(), &HashSet::new(), &bundled(), &no_disk);
+        let src = rows.iter().find(|r| r.path == "src").unwrap();
+        assert_eq!(
+            src.kind,
+            Kind::Folder {
+                open: false,
+                status: Some(Status::Modified)
+            }
+        );
+        assert_eq!(src.icon.as_ref().unwrap().id, "_folder");
+        assert!(!rows.iter().any(|r| r.path == "src/server.ts"));
+    }
+
+    #[test]
+    fn folders_take_the_status_of_the_first_change_inside_but_not_deletes() {
+        let mut repo = repo();
+        repo.files
+            .extend(["src/a.ts", "Zeta/gone.ts", "Zeta/kept.ts"].map(String::from));
+        repo.changes.push(change("src/a.ts", Status::Untracked));
+        repo.changes.push(change("Zeta/gone.ts", Status::Deleted));
+        let rows = tree_rows(&repo, &all_open(), &bundled(), &no_disk);
+        let status = |path: &str| match &rows.iter().find(|r| r.path == path).unwrap().kind {
+            Kind::Folder { status, .. } => *status,
+            Kind::File { .. } => panic!("not a folder"),
+        };
+        assert_eq!(status("src"), Some(Status::Untracked));
+        assert_eq!(status("src/routes"), Some(Status::Modified));
+        assert_eq!(status("Zeta"), None);
+        assert_eq!(status(".devcontainer"), None);
+    }
+
+    #[test]
+    fn deleted_files_are_left_out_as_vscode_does() {
+        let mut repo = repo();
+        repo.files
+            .extend(["Gone/a.ts", "src/gone.ts"].map(String::from));
+        repo.changes.push(change("Gone/a.ts", Status::Deleted));
+        repo.changes.push(change("src/gone.ts", Status::Deleted));
+        let rows = tree_rows(&repo, &all_open(), &bundled(), &no_disk);
+        assert!(!rows.iter().any(|r| r.path.starts_with("Gone")));
+        assert!(!rows.iter().any(|r| r.path == "src/gone.ts"));
+        assert!(rows.iter().any(|r| r.path == "src/server.ts"));
+    }
+
+    #[test]
+    fn changed_files_carry_their_change() {
+        let rows = tree_rows(&repo(), &all_open(), &bundled(), &no_disk);
+        let file = rows.iter().find(|r| r.path == "README.md").unwrap();
+        assert_eq!(
+            file.kind,
+            Kind::File {
+                change: Some(change("README.md", Status::Added))
+            }
+        );
+        assert_eq!(file.icon, bundled().file_icon("README.md"));
+    }
+
+    #[test]
+    fn change_rows_split_name_and_folder() {
+        let rows = change_rows(&repo(), &bundled());
+        assert_eq!(rows[1].name, "users.ts");
+        assert_eq!(rows[1].folder, "src/routes");
+        assert_eq!(rows[0].folder, "");
+    }
+
+    #[test]
+    fn change_rows_are_sorted_by_path() {
+        let mut repo = repo();
+        repo.changes.push(change("a/zeta.ts", Status::Modified));
+        repo.changes.push(change("z/alpha.ts", Status::Added));
+        let names: Vec<_> = change_rows(&repo, &bundled())
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(names, ["README.md", "zeta.ts", "users.ts", "alpha.ts"]);
+    }
+
+    #[test]
+    fn ignored_files_and_folders_show_as_ignored() {
+        let mut repo = repo();
+        repo.ignored = ["build/", "debug.log", "src/cache.tmp"]
+            .map(String::from)
+            .to_vec();
+        let rows = tree_rows(&repo, &all_open(), &bundled(), &no_disk);
+        assert_eq!(
+            names(&rows),
+            [
+                ".devcontainer",
+                "  devcontainer.json",
+                "build",
+                "src",
+                "  routes",
+                "    users.ts",
+                "  cache.tmp",
+                "  server.ts",
+                "Zeta",
+                "  a.ts",
+                "debug.log",
+                "package.json",
+                "README.md",
+            ]
+        );
+        assert_eq!(ignored(&rows), ["build", "src/cache.tmp", "debug.log"]);
+    }
+
+    #[test]
+    fn an_open_ignored_folder_is_read_from_disk_one_level() {
+        let mut repo = repo();
+        repo.ignored = vec!["build/".to_string()];
+        let read_dir = |path: &str| match path {
+            "build" => ["out.bin", "cache/"].map(String::from).to_vec(),
+            "build/cache" => vec!["deep.bin".to_string()],
+            _ => panic!("read {path}"),
+        };
+        let expanded = HashSet::from(["build".to_string()]);
+        let rows = tree_rows(&repo, &expanded, &bundled(), &read_dir);
+        let build: Vec<_> = rows
+            .iter()
+            .filter(|r| r.path.starts_with("build"))
+            .map(|r| {
+                (
+                    r.path.as_str(),
+                    r.ignored,
+                    matches!(r.kind, Kind::Folder { .. }),
+                )
+            })
+            .collect();
+        assert_eq!(
+            build,
+            [
+                ("build", true, true),
+                ("build/cache", true, true),
+                ("build/out.bin", true, false),
+            ]
+        );
+        let expanded = HashSet::from(["build".to_string(), "build/cache".to_string()]);
+        let rows = tree_rows(&repo, &expanded, &bundled(), &read_dir);
+        assert!(
+            rows.iter()
+                .any(|r| r.path == "build/cache/deep.bin" && r.ignored)
+        );
+    }
+
+    #[test]
+    fn an_untracked_nested_repo_is_a_folder_read_from_disk() {
+        let mut repo = repo();
+        repo.files.push("nested/".to_string());
+        let read_dir = |_: &str| vec!["main.rs".to_string()];
+        let expanded = HashSet::from(["nested".to_string()]);
+        let rows = tree_rows(&repo, &expanded, &bundled(), &read_dir);
+        let nested: Vec<_> = rows
+            .iter()
+            .filter(|r| r.path.starts_with("nested"))
+            .map(|r| (r.path.as_str(), r.ignored))
+            .collect();
+        assert_eq!(nested, [("nested", false), ("nested/main.rs", false)]);
+    }
+
+    #[test]
+    fn an_untracked_nested_repo_shows_in_changes_by_its_folder_name() {
+        let mut repo = repo();
+        repo.changes = vec![change("lib/nested/", Status::Untracked)];
+        let theme = bundled();
+        let rows = change_rows(&repo, &theme);
+        assert_eq!(
+            (rows[0].name.as_str(), rows[0].folder.as_str()),
+            ("nested", "lib")
+        );
+        assert_eq!(rows[0].icon, theme.folder_icon("nested"));
+    }
+
+    #[test]
+    fn vscode_excluded_names_are_hidden() {
+        let mut repo = repo();
+        repo.ignored = [".DS_Store", "build/"].map(String::from).to_vec();
+        let read_dir = |_: &str| [".git/", "Thumbs.db", "a.o"].map(String::from).to_vec();
+        let expanded = HashSet::from(["build".to_string()]);
+        let rows = tree_rows(&repo, &expanded, &bundled(), &read_dir);
+        let paths: Vec<_> = rows.iter().map(|r| r.path.as_str()).collect();
+        assert!(paths.contains(&"build/a.o"));
+        for hidden in [".DS_Store", "build/.git", "build/Thumbs.db"] {
+            assert!(!paths.contains(&hidden), "{hidden}");
+        }
+    }
+
+    #[test]
+    fn badges_count_sessions_and_tasks_not_started() {
+        let task = |name: &str| Task {
+            name: name.to_string(),
+            cmd: "x".to_string(),
+            icon: "terminal".to_string(),
+        };
+        let sessions = Sessions::List(vec![Session {
+            name: "claude".to_string(),
+            exited: false,
+        }]);
+        let b = badges(2, Some(&sessions), &[task("claude"), task("server")]);
+        assert_eq!(
+            b,
+            Badges {
+                changes: 2,
+                sessions: 1,
+                tasks: 2,
+                tasks_not_started: 1
+            }
+        );
+        assert_eq!(badges(0, None, &[]), Badges::default());
+    }
+}

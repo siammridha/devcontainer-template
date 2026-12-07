@@ -89,7 +89,7 @@ fn icon_font(icon: &Icon) -> Option<Retained<NSFont>> {
     bundled_font(&icon.font, ICON_POINT * icon.size as f64 / 100.0)
 }
 
-fn status_color(status: Status) -> u32 {
+pub fn status_color(status: Status) -> u32 {
     match status {
         Status::Modified => GIT_MODIFIED,
         Status::Untracked => GIT_UNTRACKED,
@@ -527,7 +527,7 @@ pub fn build(
     selected: Option<String>,
     target: &AnyObject,
 ) -> (Retained<NSView>, Retained<FileList>) {
-    let (root, top) = list_view::frame(mtm, title, false, target);
+    let (root, top) = list_view::frame(mtm, title, None, target);
 
     let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::ZERO);
     scroll.setDrawsBackground(false);

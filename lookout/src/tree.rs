@@ -100,8 +100,14 @@ pub fn tree_rows(
     theme: &Theme,
     read_dir: &dyn Fn(&str) -> Vec<String>,
 ) -> Vec<FileRow> {
+    let deleted: HashSet<&str> = repo
+        .changes
+        .iter()
+        .filter(|c| c.status == Status::Deleted)
+        .map(|c| c.path.as_str())
+        .collect();
     let mut root = Dir::default();
-    for path in &repo.files {
+    for path in repo.files.iter().filter(|p| !deleted.contains(p.as_str())) {
         root.insert(path, false);
     }
     for path in &repo.ignored {
@@ -336,7 +342,7 @@ mod tests {
     fn folders_take_the_status_of_the_first_change_inside_but_not_deletes() {
         let mut repo = repo();
         repo.files
-            .extend(["src/a.ts", "Zeta/gone.ts"].map(String::from));
+            .extend(["src/a.ts", "Zeta/gone.ts", "Zeta/kept.ts"].map(String::from));
         repo.changes.push(change("src/a.ts", Status::Untracked));
         repo.changes.push(change("Zeta/gone.ts", Status::Deleted));
         let rows = tree_rows(&repo, &all_open(), &bundled(), &no_disk);
@@ -348,6 +354,19 @@ mod tests {
         assert_eq!(status("src/routes"), Some(Status::Modified));
         assert_eq!(status("Zeta"), None);
         assert_eq!(status(".devcontainer"), None);
+    }
+
+    #[test]
+    fn deleted_files_are_left_out_as_vscode_does() {
+        let mut repo = repo();
+        repo.files
+            .extend(["Gone/a.ts", "src/gone.ts"].map(String::from));
+        repo.changes.push(change("Gone/a.ts", Status::Deleted));
+        repo.changes.push(change("src/gone.ts", Status::Deleted));
+        let rows = tree_rows(&repo, &all_open(), &bundled(), &no_disk);
+        assert!(!rows.iter().any(|r| r.path.starts_with("Gone")));
+        assert!(!rows.iter().any(|r| r.path == "src/gone.ts"));
+        assert!(rows.iter().any(|r| r.path == "src/server.ts"));
     }
 
     #[test]

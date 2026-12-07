@@ -1,4 +1,5 @@
 mod file_list;
+mod file_window;
 mod list_view;
 mod project_window;
 mod projects_window;
@@ -22,8 +23,10 @@ use objc2_foundation::{NSNotification, NSPoint, NSSize, NSString, NSUserDefaults
 
 use lookout::container::Cmd;
 use lookout::env::{child_path, login_shell_path};
+use lookout::git::Status;
 use lookout::projects::{self, Project};
 
+use file_window::{FileWindow, View};
 use project_window::ProjectWindow;
 use projects_window::ProjectsWindow;
 use terminal_window::{Key, TerminalWindow};
@@ -39,7 +42,12 @@ struct State {
     project_windows: RefCell<HashMap<PathBuf, Retained<ProjectWindow>>>,
     terminal_windows: RefCell<HashMap<Key, Retained<TerminalWindow>>>,
     last_terminal_top_left: Cell<Option<NSPoint>>,
+    file_windows: RefCell<HashMap<file_window::Key, Retained<FileWindow>>>,
+    file_cascade: Cell<Option<(NSPoint, usize)>>,
 }
+
+const CASCADE_STEP: f64 = 30.0;
+const CASCADE_STEPS: usize = 6;
 
 thread_local! {
     static STATE: State = State::default();
@@ -276,6 +284,74 @@ fn terminal_window_closed(mtm: MainThreadMarker, key: &Key) {
         drop(window);
         terminals_changed(&key.0);
     });
+}
+
+pub fn open_file(
+    mtm: MainThreadMarker,
+    project: &Path,
+    path: &str,
+    view: View,
+    git_dir: Option<PathBuf>,
+    status: Option<Status>,
+) {
+    let key = (project.to_path_buf(), path.to_string(), view);
+    if let Some(w) = STATE.with(|s| s.file_windows.borrow().get(&key).cloned()) {
+        if view == View::Diff {
+            w.set_status(status);
+        }
+        w.show();
+        return;
+    }
+    let name = Project {
+        path: project.to_path_buf(),
+    }
+    .name();
+    let w = FileWindow::new(mtm, key.clone(), &name, git_dir);
+    if view == View::Diff {
+        w.set_status(status);
+    }
+    STATE.with(|s| {
+        let mut windows = s.file_windows.borrow_mut();
+        let cascade = s.file_cascade.get().filter(|_| !windows.is_empty());
+        let next = match cascade {
+            Some((first, step)) if step < CASCADE_STEPS => {
+                let offset = CASCADE_STEP * (step + 1) as f64;
+                let wanted = NSPoint::new(first.x + offset, first.y - offset);
+                let placed = w.place(Some(wanted));
+                // An off-screen window is centered instead; the cascade starts again from there.
+                if placed == wanted {
+                    (first, step + 1)
+                } else {
+                    (placed, 0)
+                }
+            }
+            Some((first, _)) => (w.place(Some(first)), 0),
+            None => (w.place(None), 0),
+        };
+        s.file_cascade.set(Some(next));
+        windows.insert(key, w.clone());
+    });
+    w.show();
+}
+
+fn file_window_closed(mtm: MainThreadMarker, key: &file_window::Key) {
+    let window = STATE.with(|s| s.file_windows.borrow_mut().remove(key));
+    let window = MainThreadBound::new(window, mtm);
+    later(move || drop(window));
+}
+
+fn file_windows_changed(project: &Path, git_dir: Option<PathBuf>) {
+    let windows: Vec<_> = STATE.with(|s| {
+        s.file_windows
+            .borrow()
+            .iter()
+            .filter(|(key, _)| key.0 == project)
+            .map(|(_, w)| w.clone())
+            .collect()
+    });
+    for w in windows {
+        w.files_changed(git_dir.clone());
+    }
 }
 
 fn terminals_changed(path: &Path) {
