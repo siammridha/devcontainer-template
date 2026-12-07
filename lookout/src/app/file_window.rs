@@ -10,8 +10,9 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAttributedStringNSStringDrawing, NSBackingStoreType, NSBezierPath, NSControl,
-    NSControlTextEditingDelegate, NSCursor, NSEvent, NSEventModifierFlags, NSFocusRingType, NSFont,
-    NSFontAttributeName, NSFontManager, NSFontTraitMask, NSFontWeightBold, NSFontWeightSemibold,
+    NSControlTextEditingDelegate, NSCursor, NSEvent, NSEventMask, NSEventModifierFlags,
+    NSEventTrackingRunLoopMode, NSEventType, NSFocusRingType, NSFont, NSFontAttributeName,
+    NSFontManager, NSFontTraitMask, NSFontWeightBold, NSFontWeightSemibold,
     NSForegroundColorAttributeName, NSGraphicsContext, NSLayoutAttribute, NSLayoutConstraint,
     NSPasteboard, NSPasteboardTypeString, NSResponder, NSScrollView, NSShadow, NSTableColumn,
     NSTableView, NSTableViewColumnAutoresizingStyle, NSTableViewDataSource, NSTableViewDelegate,
@@ -20,7 +21,7 @@ use objc2_app_kit::{
     NSViewFrameDidChangeNotification, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSAttributedString, NSAttributedStringKey, NSDictionary, NSMutableAttributedString,
+    NSAttributedString, NSAttributedStringKey, NSDate, NSDictionary, NSMutableAttributedString,
     NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString, ns_string,
 };
 
@@ -489,17 +490,23 @@ define_class!(
                 window.makeFirstResponder(Some(self));
             }
             let extend = event.modifierFlags().contains(NSEventModifierFlags::Shift);
-            if let Some(owner) = self.owner() {
-                owner.mouse_down(self.point(event), event.clickCount(), extend);
-            }
+            let Some(owner) = self.owner() else {
+                return;
+            };
+            owner.mouse_down(self.point(event), event.clickCount(), extend);
+            self.track(&owner);
         }
 
-        #[unsafe(method(mouseDragged:))]
-        fn mouse_dragged(&self, event: &NSEvent) {
-            self.autoscroll(event);
-            if let Some(owner) = self.owner() {
-                owner.mouse_dragged(self.point(event));
-            }
+        // As VS Code's scrollBeyondLastLine; a scroll view bottom inset made only the top row clickable.
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, size: NSSize) {
+            let rows = self.numberOfRows() as f64 * ROW_HEIGHT;
+            let visible = self
+                .enclosingScrollView()
+                .map_or(0.0, |s| s.contentSize().height);
+            let height = size.height.max(rows + (visible - ROW_HEIGHT).max(0.0));
+            let size = NSSize::new(size.width, height);
+            let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
         }
 
         #[unsafe(method(copy:))]
@@ -526,6 +533,44 @@ define_class!(
 impl CodeTable {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         unsafe { msg_send![Self::alloc(mtm), initWithFrame: NSRect::ZERO] }
+    }
+
+    // A mouse held still past the edge sends no drags, so periodic events keep it scrolling.
+    fn track(&self, owner: &FileWindow) {
+        let Some(window) = self.window() else {
+            return;
+        };
+        let mask = NSEventMask::LeftMouseDragged
+            | NSEventMask::LeftMouseUp
+            | NSEventMask::Periodic
+            | NSEventMask::ScrollWheel;
+        let mut last: Option<Retained<NSEvent>> = None;
+        NSEvent::startPeriodicEventsAfterDelay_withPeriod(0.1, 0.05);
+        while let Some(next) = window.nextEventMatchingMask_untilDate_inMode_dequeue(
+            mask,
+            Some(&NSDate::distantFuture()),
+            unsafe { NSEventTrackingRunLoopMode },
+            true,
+        ) {
+            match next.r#type() {
+                NSEventType::LeftMouseUp => break,
+                NSEventType::LeftMouseDragged => last = Some(next),
+                NSEventType::ScrollWheel => {
+                    if let Some(scroll) = self.enclosingScrollView() {
+                        scroll.scrollWheel(&next);
+                    }
+                    owner.mouse_dragged(self.point(&next));
+                    continue;
+                }
+                _ => {}
+            }
+            let Some(last) = &last else {
+                continue;
+            };
+            self.autoscroll(last);
+            owner.mouse_dragged(self.point(last));
+        }
+        NSEvent::stopPeriodicEvents();
     }
 
     fn point(&self, event: &NSEvent) -> NSPoint {
@@ -710,6 +755,7 @@ define_class!(
         #[unsafe(method(resized:))]
         fn resized(&self, _note: &NSNotification) {
             self.size_column();
+            self.size_bottom();
         }
     }
 
@@ -912,6 +958,8 @@ impl FileWindow {
         table.setBackgroundColor(&hex(CODE_BG));
         table.setGridStyleMask(NSTableViewGridLineStyle::GridNone);
         table.setSelectionHighlightStyle(NSTableViewSelectionHighlightStyle::None);
+        // NSTableView turns off Select All (Cmd+A) unless several rows may be selected.
+        table.setAllowsMultipleSelection(true);
         table.setFocusRingType(NSFocusRingType::None);
         scroll.setDocumentView(Some(&table));
 
@@ -1092,6 +1140,11 @@ impl FileWindow {
         ivars.scroll.setHasHorizontalScroller(!split);
         self.size_column();
         ivars.table.reloadData();
+    }
+
+    fn size_bottom(&self) {
+        let table = &self.ivars().table;
+        table.setFrameSize(table.frame().size);
     }
 
     fn size_column(&self) {

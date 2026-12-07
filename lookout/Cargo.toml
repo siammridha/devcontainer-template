@@ -8,11 +8,25 @@ publish = false
 members = ["terminal"]
 
 [dependencies]
+arborium = { version = "2.18", features = [
+    "lang-bash",
+    "lang-css",
+    "lang-dockerfile",
+    "lang-html",
+    "lang-javascript",
+    "lang-json",
+    "lang-markdown",
+    "lang-python",
+    "lang-rust",
+    "lang-toml",
+    "lang-tsx",
+    "lang-typescript",
+    "lang-yaml",
+] }
 serde_json = "1"
 similar = "3.2.1"
-syntect = { version = "5.3.0", default-features = false, features = ["parsing", "regex-fancy"] }
 toml = { version = "0.9", features = ["preserve_order"] }
-two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
+tree-sitter-md = "0.5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

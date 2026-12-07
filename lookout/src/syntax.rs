@@ -1,13 +1,9 @@
+use std::cmp::Reverse;
 use std::ops::Range;
-use std::str::FromStr;
-use std::sync::OnceLock;
+use std::sync::Arc;
 
-use syntect::easy::HighlightLines;
-use syntect::highlighting::{
-    Color, FontStyle, ScopeSelectors, StyleModifier, Theme, ThemeItem, ThemeSettings,
-};
-use syntect::parsing::{SyntaxReference, SyntaxSet};
-use syntect::util::LinesWithEndings;
+use arborium::advanced::{CompiledGrammar, GrammarConfig};
+use arborium::{GrammarStore, Highlighter};
 
 const PLAIN_ABOVE_BYTES: usize = 2 * 1024 * 1024;
 // VS Code's editor.maxTokenizationLineLength.
@@ -22,93 +18,125 @@ pub struct Span {
     pub italic: bool,
 }
 
-const RULES: &[(&str, Option<u32>, FontStyle)] = &[
-    (
-        "keyword - keyword.operator, storage, constant.language, \
-         punctuation.definition.list_item, punctuation.definition.list",
-        Some(0xd38cf0),
-        FontStyle::empty(),
-    ),
-    (
-        "string, markup.inline.raw, markup.raw",
-        Some(0xa5d68a),
-        FontStyle::empty(),
-    ),
-    ("constant.numeric", Some(0xf5a35a), FontStyle::empty()),
-    (
-        "entity.name.function, support.function, variable.function, meta.mapping.key string, \
-         entity.name.tag, entity.name.table, meta.object-literal.key, \
-         markup.underline.link, string.other.link, meta.link.inline.description, \
-         meta.link.reference.description",
-        Some(0x7cb4ff),
-        FontStyle::empty(),
-    ),
-    (
-        "entity.name.type, entity.name.class, support.type, support.class, \
-         entity.other.attribute-name",
-        Some(0xe8c46a),
-        FontStyle::empty(),
-    ),
-    ("comment", Some(0x7a7a82), FontStyle::ITALIC),
-    ("markup.quote", Some(0x7a7a82), FontStyle::empty()),
-    ("markup.heading", Some(0x7cb4ff), FontStyle::BOLD),
-    ("markup.bold", None, FontStyle::BOLD),
-    ("markup.italic", None, FontStyle::ITALIC),
+const KEYWORD: u32 = 0xd38cf0;
+const STRING: u32 = 0xa5d68a;
+const NUMBER: u32 = 0xf5a35a;
+const NAME: u32 = 0x7cb4ff;
+const TYPE: u32 = 0xe8c46a;
+const DIM: u32 = 0x7a7a82;
+
+/// Capture names → (color, bold, italic); a capture takes the longest dot-prefix listed here, as in Zed.
+const THEME: &[(&str, Option<u32>, bool, bool)] = &[
+    ("none", None, false, false),
+    ("keyword", Some(KEYWORD), false, false),
+    ("punctuation.special", Some(KEYWORD), false, false),
+    ("string", Some(STRING), false, false),
+    ("text.literal", Some(STRING), false, false),
+    ("number", Some(NUMBER), false, false),
+    ("boolean", Some(NUMBER), false, false),
+    ("constant", Some(NUMBER), false, false),
+    ("function", Some(NAME), false, false),
+    ("property", Some(NAME), false, false),
+    ("string.special.key", Some(NAME), false, false),
+    ("tag", Some(NAME), false, false),
+    ("text.uri", Some(NAME), false, false),
+    ("text.reference", Some(NAME), false, false),
+    ("type", Some(TYPE), false, false),
+    ("constructor", Some(TYPE), false, false),
+    ("attribute", Some(TYPE), false, false),
+    ("comment", Some(DIM), false, true),
+    ("text.quote", Some(DIM), false, false),
+    ("text.title", Some(NAME), true, false),
+    ("text.strong", None, true, false),
+    ("text.emphasis", None, false, true),
 ];
 
-fn rgb(c: u32) -> Color {
-    Color {
-        r: (c >> 16) as u8,
-        g: (c >> 8) as u8,
-        b: c as u8,
-        a: 0xff,
-    }
+const INK: u8 = 0;
+
+fn style(capture: &str) -> Option<u8> {
+    THEME
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            capture
+                .strip_prefix(t.0)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        })
+        .max_by_key(|(_, t)| t.0.len())
+        .map(|(i, _)| i as u8)
 }
 
-const INK_MARK: Color = Color {
-    r: 0,
-    g: 0,
-    b: 0,
-    a: 0,
-};
-
-fn theme() -> &'static Theme {
-    static THEME: OnceLock<Theme> = OnceLock::new();
-    THEME.get_or_init(|| Theme {
-        settings: ThemeSettings {
-            foreground: Some(INK_MARK),
-            ..ThemeSettings::default()
-        },
-        scopes: RULES
-            .iter()
-            .map(|&(scope, color, font_style)| ThemeItem {
-                scope: ScopeSelectors::from_str(scope).expect("theme selector"),
-                style: StyleModifier {
-                    foreground: color.map(rgb),
-                    background: None,
-                    font_style: Some(font_style),
-                },
-            })
-            .collect(),
-        ..Theme::default()
+fn language(name: &str) -> Option<&'static str> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "rs" => "rust",
+        "toml" => "toml",
+        "json" | "jsonc" => "json",
+        "md" | "markdown" => "markdown",
+        "html" | "htm" => "html",
+        "css" => "css",
+        "js" | "mjs" | "cjs" | "jsx" => "javascript",
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "tsx",
+        "sh" | "bash" | "zsh" => "bash",
+        "yml" | "yaml" => "yaml",
+        "py" => "python",
+        "dockerfile" | "containerfile" => "dockerfile",
+        _ => return None,
     })
 }
 
-// syntect keeps each language's rules packed until a file of that language is highlighted.
-fn syntaxes() -> &'static SyntaxSet {
-    static SET: OnceLock<SyntaxSet> = OnceLock::new();
-    SET.get_or_init(two_face::syntax::extra_newlines)
+fn language_of(name: &str, text: &str) -> Option<&'static str> {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    let by_name = match base {
+        "Dockerfile" | "Containerfile" => Some("dockerfile"),
+        ".bashrc" | ".bash_profile" | ".profile" | ".zshrc" => Some("bash"),
+        "Cargo.lock" => Some("toml"),
+        _ => None,
+    };
+    let by_extension = || language(base.rsplit_once('.')?.1);
+    let by_first_line = || {
+        let first = text.lines().next()?.strip_prefix("#!")?;
+        if first.contains("python") {
+            Some("python")
+        } else if ["bash", "/sh", " sh", "zsh"]
+            .iter()
+            .any(|s| first.contains(s))
+        {
+            Some("bash")
+        } else {
+            None
+        }
+    };
+    by_name.or_else(by_extension).or_else(by_first_line)
 }
 
-fn find<'a>(set: &'a SyntaxSet, name: &str, text: &str) -> Option<&'a SyntaxReference> {
-    let extension = || {
-        let (_, ext) = name.rsplit_once('.')?;
-        set.find_syntax_by_extension(ext)
-            .or_else(|| set.find_syntax_by_extension(&ext.to_lowercase()))
-    };
-    set.find_syntax_by_extension(name)
-        .or_else(extension)
-        .or_else(|| set.find_syntax_by_first_line(text.lines().next()?))
+/// arborium's Markdown has no inline part, so ours adds it (bold, italic, code, links).
+fn markdown_grammars(store: &GrammarStore) {
+    let grammars = [
+        (
+            "markdown",
+            GrammarConfig {
+                language: arborium::lang_markdown::language().into(),
+                highlights_query: include_str!("../queries/markdown-highlights.scm"),
+                injections_query: include_str!("../queries/markdown-injections.scm"),
+                locals_query: "",
+            },
+        ),
+        (
+            "markdown_inline",
+            GrammarConfig {
+                language: tree_sitter_md::INLINE_LANGUAGE.into(),
+                highlights_query: include_str!("../queries/markdown-inline-highlights.scm"),
+                injections_query: "",
+                locals_query: "",
+            },
+        ),
+    ];
+    for (name, config) in grammars {
+        if let Ok(grammar) = CompiledGrammar::new(config) {
+            store.insert(name, Arc::new(grammar));
+        }
+    }
 }
 
 fn plain(text: &str) -> Vec<Vec<Span>> {
@@ -120,47 +148,54 @@ pub fn highlight(name: &str, text: &str) -> Vec<Vec<Span>> {
     if text.len() > PLAIN_ABOVE_BYTES {
         return plain(text);
     }
-    let set = syntaxes();
-    let Some(syntax) = find(set, name, text) else {
+    let Some(lang) = language_of(name, text) else {
         return plain(text);
     };
-    let mut lines = HighlightLines::new(syntax, theme());
-    let mut out = Vec::new();
-    for line in LinesWithEndings::from(text) {
-        if line.len() > PLAIN_ABOVE_LINE {
-            out.push(Vec::new());
+    // Made per call and dropped on return: compiled grammars are not kept between files.
+    let store = GrammarStore::new();
+    if lang == "markdown" {
+        markdown_grammars(&store);
+    }
+    let Ok(mut found) = Highlighter::with_store(Arc::new(store)).highlight_spans(lang, text) else {
+        return plain(text);
+    };
+    // Wider spans first so nested ones paint over them; on the same range the earlier pattern wins, as in tree-sitter-highlight.
+    found.sort_by_key(|s| (Reverse(s.end - s.start), Reverse(s.pattern_index)));
+    let mut paint = vec![INK; text.len()];
+    for span in found {
+        let Some(style) = style(&span.capture) else {
             continue;
-        }
-        let Ok(regions) = lines.highlight_line(line, set) else {
-            out.resize(text.lines().count(), Vec::new());
-            break;
         };
-        let end = line.trim_end_matches(['\n', '\r']).len();
+        if let Some(bytes) = paint.get_mut(span.start as usize..span.end as usize) {
+            bytes.fill(style);
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let start = at;
+        let len = line.trim_end_matches(['\n', '\r']).len();
+        at += line.len();
         let mut spans: Vec<Span> = Vec::new();
-        let mut at = 0;
-        for (style, piece) in regions {
-            let range = at..(at + piece.len()).min(end);
-            at += piece.len();
-            let ink = style.foreground == INK_MARK;
-            if range.is_empty() || (ink && style.font_style.is_empty()) {
-                continue;
-            }
-            let c = style.foreground;
-            let span = Span {
-                range,
-                color: (!ink).then(|| u32::from_be_bytes([0, c.r, c.g, c.b])),
-                bold: style.font_style.contains(FontStyle::BOLD),
-                italic: style.font_style.contains(FontStyle::ITALIC),
-            };
-            match spans.last_mut() {
-                Some(last)
-                    if last.range.end == span.range.start
-                        && (last.color, last.bold, last.italic)
-                            == (span.color, span.bold, span.italic) =>
-                {
-                    last.range.end = span.range.end;
+        if len <= PLAIN_ABOVE_LINE {
+            let mut i = 0;
+            while i < len {
+                let s = paint[start + i];
+                let run = paint[start + i..start + len]
+                    .iter()
+                    .take_while(|&&p| p == s)
+                    .count();
+                let (_, color, bold, italic) = THEME[s as usize];
+                if color.is_some() || bold || italic {
+                    spans.push(Span {
+                        range: i..i + run,
+                        color,
+                        bold,
+                        italic,
+                    });
                 }
-                _ => spans.push(span),
+                i += run;
             }
         }
         out.push(spans);
@@ -278,11 +313,20 @@ mod tests {
                 .iter()
                 .any(|s| s.0.contains("link") && s.1 == Some(0x7cb4ff))
         );
-        assert!(styled(line[1], &lines[1]).iter().any(|s| s.0 == "-"));
+        assert!(styled(line[1], &lines[1]).iter().any(|s| s.0.trim() == "-"));
         assert!(
             styled(line[3], &lines[3])
                 .iter()
                 .any(|s| s.0.contains("quote"))
         );
+    }
+
+    #[test]
+    fn javascript_inside_an_html_script_gets_colors() {
+        let html = "<script>\nconst n = 42;\n</script>\n";
+        let lines = highlight("page.html", html);
+        let spans = styled("const n = 42;", &lines[1]);
+        assert!(spans.contains(&("const", Some(0xd38cf0), false, false)));
+        assert!(spans.contains(&("42", Some(0xf5a35a), false, false)));
     }
 }

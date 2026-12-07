@@ -22,6 +22,8 @@ set -eu
 cd "/Volumes/My Shared Files/dev_container_image/lookout"
 # Its own target dir: the container's Linux build must not share it.
 export CARGO_TARGET_DIR=~/lookout-target
+# The grammars are C, which the container cannot compile for macOS, so Mac clippy runs here.
+cargo clippy --all-targets
 cargo build --release
 
 app=build/Lookout.app

@@ -231,8 +231,11 @@ define_class!(
                     }
                 }
                 TreeKind::File { change } => {
-                    let view = if change.is_some() { View::Diff } else { View::File };
-                    self.open_file(&row.path, view, change.map(|c| c.status));
+                    if ivars.selected.get() == CHANGES {
+                        self.open_file(&row.path, View::Diff, change.map(|c| c.status));
+                    } else {
+                        self.open_file(&row.path, View::File, None);
+                    }
                     ivars.selected_path.replace(Some(row.path));
                 }
             }
