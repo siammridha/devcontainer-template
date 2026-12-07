@@ -169,8 +169,7 @@ pub fn head_text(project: &Path, path: &str) -> Result<Text, String> {
     {
         return Ok(Text::TooBig);
     }
-    // --filters applies eol and smudge settings, so the text matches the working tree's form.
-    let out = git(project, &["cat-file", "--filters", &object]).run();
+    let out = git(project, &["show", "--textconv", &object]).run();
     if !out.ok {
         return Err(failed(&out));
     }
@@ -509,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn head_text_applies_eol_attributes_and_tells_binary_and_too_big_apart() {
+    fn head_text_reads_the_stored_text_and_tells_binary_and_too_big_apart() {
         let root = tempfile::tempdir().unwrap();
         run(root.path(), &["init", "-q"]);
         fs::write(root.path().join(".gitattributes"), "*.txt eol=crlf\n").unwrap();
@@ -524,7 +523,7 @@ mod tests {
         run(root.path(), &["commit", "-qm", "first"]);
         assert_eq!(
             head_text(root.path(), "a.txt"),
-            Ok(Text::Text("one\r\n".into()))
+            Ok(Text::Text("one\n".into()))
         );
         assert_eq!(head_text(root.path(), "b.bin"), Ok(Text::Binary));
         assert_eq!(head_text(root.path(), "big.md"), Ok(Text::TooBig));

@@ -10,7 +10,8 @@ use syntect::parsing::{SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
 const PLAIN_ABOVE_BYTES: usize = 2 * 1024 * 1024;
-const PLAIN_ABOVE_LINE: usize = 10_000;
+// VS Code's editor.maxTokenizationLineLength.
+const PLAIN_ABOVE_LINE: usize = 20_000;
 
 /// A run of one style in a line; `color` is `None` for the default ink.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,27 +22,38 @@ pub struct Span {
     pub italic: bool,
 }
 
-const RULES: &[(&str, u32, FontStyle)] = &[
+const RULES: &[(&str, Option<u32>, FontStyle)] = &[
     (
-        "keyword - keyword.operator, storage, constant.language",
-        0xd38cf0,
+        "keyword - keyword.operator, storage, constant.language, \
+         punctuation.definition.list_item, punctuation.definition.list",
+        Some(0xd38cf0),
         FontStyle::empty(),
     ),
-    ("string", 0xa5d68a, FontStyle::empty()),
-    ("constant.numeric", 0xf5a35a, FontStyle::empty()),
+    (
+        "string, markup.inline.raw, markup.raw",
+        Some(0xa5d68a),
+        FontStyle::empty(),
+    ),
+    ("constant.numeric", Some(0xf5a35a), FontStyle::empty()),
     (
         "entity.name.function, support.function, variable.function, meta.mapping.key string, \
-         entity.name.tag, entity.name.table, meta.object-literal.key",
-        0x7cb4ff,
+         entity.name.tag, entity.name.table, meta.object-literal.key, \
+         markup.underline.link, string.other.link, meta.link.inline.description, \
+         meta.link.reference.description",
+        Some(0x7cb4ff),
         FontStyle::empty(),
     ),
     (
-        "entity.name.type, entity.name.class, support.type, support.class",
-        0xe8c46a,
+        "entity.name.type, entity.name.class, support.type, support.class, \
+         entity.other.attribute-name",
+        Some(0xe8c46a),
         FontStyle::empty(),
     ),
-    ("comment", 0x7a7a82, FontStyle::ITALIC),
-    ("markup.heading", 0x7cb4ff, FontStyle::BOLD),
+    ("comment", Some(0x7a7a82), FontStyle::ITALIC),
+    ("markup.quote", Some(0x7a7a82), FontStyle::empty()),
+    ("markup.heading", Some(0x7cb4ff), FontStyle::BOLD),
+    ("markup.bold", None, FontStyle::BOLD),
+    ("markup.italic", None, FontStyle::ITALIC),
 ];
 
 fn rgb(c: u32) -> Color {
@@ -72,7 +84,7 @@ fn theme() -> &'static Theme {
             .map(|&(scope, color, font_style)| ThemeItem {
                 scope: ScopeSelectors::from_str(scope).expect("theme selector"),
                 style: StyleModifier {
-                    foreground: Some(rgb(color)),
+                    foreground: color.map(rgb),
                     background: None,
                     font_style: Some(font_style),
                 },
@@ -105,7 +117,7 @@ fn plain(text: &str) -> Vec<Vec<Span>> {
 
 /// One list of spans per line of `text`; byte ranges exclude the line ending.
 pub fn highlight(name: &str, text: &str) -> Vec<Vec<Span>> {
-    if text.len() > PLAIN_ABOVE_BYTES || text.lines().any(|l| l.len() > PLAIN_ABOVE_LINE) {
+    if text.len() > PLAIN_ABOVE_BYTES {
         return plain(text);
     }
     let set = syntaxes();
@@ -115,6 +127,10 @@ pub fn highlight(name: &str, text: &str) -> Vec<Vec<Span>> {
     let mut lines = HighlightLines::new(syntax, theme());
     let mut out = Vec::new();
     for line in LinesWithEndings::from(text) {
+        if line.len() > PLAIN_ABOVE_LINE {
+            out.push(Vec::new());
+            continue;
+        }
         let Ok(regions) = lines.highlight_line(line, set) else {
             out.resize(text.lines().count(), Vec::new());
             break;
@@ -125,13 +141,14 @@ pub fn highlight(name: &str, text: &str) -> Vec<Vec<Span>> {
         for (style, piece) in regions {
             let range = at..(at + piece.len()).min(end);
             at += piece.len();
-            if range.is_empty() || style.foreground == INK_MARK {
+            let ink = style.foreground == INK_MARK;
+            if range.is_empty() || (ink && style.font_style.is_empty()) {
                 continue;
             }
             let c = style.foreground;
             let span = Span {
                 range,
-                color: Some(u32::from_be_bytes([0, c.r, c.g, c.b])),
+                color: (!ink).then(|| u32::from_be_bytes([0, c.r, c.g, c.b])),
                 bold: style.font_style.contains(FontStyle::BOLD),
                 italic: style.font_style.contains(FontStyle::ITALIC),
             };
@@ -221,9 +238,51 @@ mod tests {
     }
 
     #[test]
-    fn unknown_and_huge_files_come_back_plain() {
+    fn unknown_files_come_back_plain() {
         assert_eq!(highlight("notes.zzz", "a\nb\n"), [vec![], vec![]]);
-        let long = format!("let x = \"{}\";\n", "a".repeat(PLAIN_ABOVE_LINE));
-        assert_eq!(highlight("a.rs", &long), [vec![]]);
+    }
+
+    #[test]
+    fn only_a_very_long_line_comes_back_plain() {
+        let text = format!(
+            "fn a() {{}}\nlet x = \"{}\";\nfn b() {{}}\n",
+            "a".repeat(PLAIN_ABOVE_LINE)
+        );
+        let lines = highlight("a.rs", &text);
+        assert_eq!(lines.len(), 3);
+        assert!(!lines[0].is_empty());
+        assert!(lines[1].is_empty());
+        assert!(!lines[2].is_empty());
+    }
+
+    #[test]
+    fn html_tags_and_attributes_and_markdown_markup_get_colors() {
+        let html = "<a href=\"x\">hi</a>";
+        let lines = highlight("index.html", html);
+        let spans = styled(html, &lines[0]);
+        assert!(spans.contains(&("a", Some(0x7cb4ff), false, false)));
+        assert!(spans.contains(&("href", Some(0xe8c46a), false, false)));
+        let md = "Some **bold**, *slant*, `code` and [link](u).\n- item\n\n> quote\n";
+        let lines = highlight("notes.md", md);
+        let line: Vec<&str> = md.lines().collect();
+        let first = styled(line[0], &lines[0]);
+        assert!(first.iter().any(|s| s.0.contains("bold") && s.2));
+        assert!(first.iter().any(|s| s.0.contains("slant") && s.3));
+        assert!(
+            first
+                .iter()
+                .any(|s| s.0.contains("code") && s.1 == Some(0xa5d68a))
+        );
+        assert!(
+            first
+                .iter()
+                .any(|s| s.0.contains("link") && s.1 == Some(0x7cb4ff))
+        );
+        assert!(styled(line[1], &lines[1]).iter().any(|s| s.0 == "-"));
+        assert!(
+            styled(line[3], &lines[3])
+                .iter()
+                .any(|s| s.0.contains("quote"))
+        );
     }
 }

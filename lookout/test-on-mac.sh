@@ -199,13 +199,31 @@ if [ "$ONLY" != m3 ]; then
 	ask "The right side is hatched all the way down"
 	do_this "Click Files in the fixture window, open .devcontainer and click devcontainer.json."
 	ask "A file window \"devcontainer.json — fixture · viewer\" opens with keys in blue, strings in green and no change bars"
+	do_this "In that window, drag from the middle of one line to the middle of a line further down."
+	ask "The pointer is an I-beam over the code, and the text from where you started to where you stopped shows on blue, across the lines"
+	do_this "Press Cmd+C and paste into any text editor."
+	ask "The pasted text is exactly the part you selected"
+	do_this "Double-click a word, then triple-click a line, then press Cmd+A."
+	ask "Double-click selected the word, triple-click the whole line, and Cmd+A every line"
+	do_this "Click the m4-new.rs diff window, click Side by side, then drag down across a few lines on the right half."
+	ask "Only the right half shows the selection"
+	do_this "Click Inline."
+	printf '# Notes\n\nSome **bold**, *slant*, `code` and [link](https://example.com).\n\n- item\n' >"$FIX/m4-notes.md"
+	{
+		echo '<p class="a">before</p>'
+		printf '<p title="long">%s</p>\n' "$(printf 'x%.0s' $(seq 15000))"
+		echo '<a href="after">after</a>'
+	} >"$FIX/m4-page.html"
+	do_this "Click the fixture window, click Changes, then click m4-notes.md and m4-page.html."
+	ask "In m4-notes.md the heading is bold blue, bold is bold, slant is italic, code is green, the link is blue and the - bullet is purple"
+	ask "In m4-page.html the tags are blue, attribute names yellow and strings green, on the lines before and after the 15,000-character line too"
 	do_this "Click the fixture window, click Changes, then click mount/marker again."
 	ask "The first marker diff window came to the front and no second one opened"
 	do_this "Click the marker diff window and keep it in front. The script changes the file from the container in 5 seconds."
 	sleep 5
 	devcontainer exec --workspace-folder "$FIX" sh -c 'echo more >>mount/marker' >/dev/null
 	ask "Within about two seconds a new green line \"more\" showed at the bottom of the marker diff"
-	rm "$FIX/m4-new.rs"
+	rm "$FIX/m4-new.rs" "$FIX/m4-notes.md" "$FIX/m4-page.html"
 	do_this "Click the m4-new.rs viewer window."
 	ask "It says File no longer exists / It was deleted from the working tree."
 	do_this "Click Tasks in the fixture window."

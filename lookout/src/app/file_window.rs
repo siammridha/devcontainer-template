@@ -1,22 +1,23 @@
 use std::cell::{Cell, RefCell};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{
-    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
     NSAttributedStringNSStringDrawing, NSBackingStoreType, NSBezierPath, NSControl,
-    NSControlTextEditingDelegate, NSEvent, NSFocusRingType, NSFont, NSFontAttributeName,
-    NSFontManager, NSFontTraitMask, NSFontWeightBold, NSFontWeightSemibold,
+    NSControlTextEditingDelegate, NSCursor, NSEvent, NSEventModifierFlags, NSFocusRingType, NSFont,
+    NSFontAttributeName, NSFontManager, NSFontTraitMask, NSFontWeightBold, NSFontWeightSemibold,
     NSForegroundColorAttributeName, NSGraphicsContext, NSLayoutAttribute, NSLayoutConstraint,
-    NSScrollView, NSShadow, NSTableColumn, NSTableView, NSTableViewColumnAutoresizingStyle,
-    NSTableViewDataSource, NSTableViewDelegate, NSTableViewGridLineStyle,
-    NSTableViewSelectionHighlightStyle, NSTableViewStyle, NSTextAlignment, NSTextField,
-    NSTitlebarAccessoryViewController, NSView, NSViewFrameDidChangeNotification, NSWindow,
-    NSWindowDelegate, NSWindowStyleMask,
+    NSPasteboard, NSPasteboardTypeString, NSResponder, NSScrollView, NSShadow, NSTableColumn,
+    NSTableView, NSTableViewColumnAutoresizingStyle, NSTableViewDataSource, NSTableViewDelegate,
+    NSTableViewGridLineStyle, NSTableViewSelectionHighlightStyle, NSTableViewStyle,
+    NSTextAlignment, NSTextField, NSTitlebarAccessoryViewController, NSView,
+    NSViewFrameDidChangeNotification, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSAttributedString, NSAttributedStringKey, NSDictionary, NSMutableAttributedString,
@@ -25,14 +26,15 @@ use objc2_foundation::{
 
 use lookout::diff::{self, Kind as LineKind, Line, Mark};
 use lookout::git::{self, Status, Text};
+use lookout::selection::{self, Pos, TAB, display_width, snap, widest};
 use lookout::syntax::{self, Span};
 
 use super::in_background;
 use super::list_view::empty_view;
 use super::style::{
-    ACC, ADD_BG, CODE_BG, DEL_BG, DIM, FlatButton, GREEN, HATCH, INK, Kind, LINE, LINE_NO, Panel,
-    RED, SEG_SELECTED, SEG_TRACK, WIN, add, at_most, dress, eq, fill, fill_width, height_of, hex,
-    hex_alpha, panel, shrinks, text, track_hover,
+    ACC, ADD_BG, CODE_BG, CODE_SEL, DEL_BG, DIM, FlatButton, GREEN, HATCH, INK, Kind, LINE,
+    LINE_NO, Panel, RED, SEG_SELECTED, SEG_TRACK, WIN, add, at_most, dress, eq, fill, fill_width,
+    height_of, hex, hex_alpha, panel, shrinks, text, track_hover,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -51,11 +53,10 @@ const SIGN: f64 = 1.6 * POINT;
 const BAR: f64 = 4.0;
 const NUMBER_PAD: f64 = 8.0;
 const CODE_PAD: f64 = 20.0;
-const TAB: usize = 4;
 const TOO_BIG: &str = "Lookout shows files up to 8 MB.";
 
 type Stamp = Option<(SystemTime, u64)>;
-type Stamps = [Stamp; 4];
+type Stamps = (Stamp, u64);
 
 enum Body {
     Loading,
@@ -86,29 +87,23 @@ fn stamp(path: &Path) -> Stamp {
     Some((meta.modified().ok()?, meta.len()))
 }
 
-// HEAD changes on checkout; a commit or reset rewrites the branch's ref, loose or packed.
+// As VS Code: any change among the git folder's own entries counts, except index.lock.
+fn git_stamp(git_dir: &Path) -> u64 {
+    let mut entries: Vec<_> = std::fs::read_dir(git_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name() != "index.lock")
+        .map(|e| (e.file_name(), stamp(&e.path())))
+        .collect();
+    entries.sort();
+    let mut hasher = DefaultHasher::new();
+    entries.hash(&mut hasher);
+    hasher.finish()
+}
+
 fn stamps(file: &Path, git_dir: Option<&Path>) -> Stamps {
-    let in_git = |name: &str| git_dir.and_then(|dir| stamp(&dir.join(name)));
-    let branch = git_dir
-        .and_then(|dir| std::fs::read_to_string(dir.join("HEAD")).ok())
-        .and_then(|head| Some(head.strip_prefix("ref: ")?.trim().to_string()));
-    [
-        stamp(file),
-        in_git("HEAD"),
-        branch.and_then(|r| in_git(&r)),
-        in_git("packed-refs"),
-    ]
-}
-
-fn display_width(line: &str) -> usize {
-    line.chars().fold(0, |col, c| match c {
-        '\t' => col + TAB - col % TAB,
-        _ => col + 1,
-    })
-}
-
-fn widest<'a>(lines: impl Iterator<Item = &'a str>) -> usize {
-    lines.map(display_width).max().unwrap_or(0)
+    (stamp(file), git_dir.map_or(0, git_stamp))
 }
 
 fn binary() -> Body {
@@ -307,6 +302,7 @@ pub struct RowIvars {
     data: RowData,
     /// The row's top in the table, so hatching lines up from row to row.
     top: f64,
+    selection: Cell<Option<(bool, usize, usize)>>,
 }
 
 fn text_top() -> f64 {
@@ -340,6 +336,11 @@ fn line_fill(kind: LineKind) -> Option<u32> {
     }
 }
 
+fn paint_selection(x: f64, (from, to): (usize, usize)) {
+    let cw = char_width();
+    fill_rect(x + from as f64 * cw, (to - from) as f64 * cw, CODE_SEL);
+}
+
 fn hatch(x: f64, width: f64, top: f64) {
     fill_rect(x, width, CODE_BG);
     NSGraphicsContext::saveGraphicsState_class();
@@ -365,7 +366,7 @@ fn hatch(x: f64, width: f64, top: f64) {
     NSGraphicsContext::restoreGraphicsState_class();
 }
 
-fn draw_half(half: Option<&Half>, x: f64, width: f64, top: f64) {
+fn draw_half(half: Option<&Half>, x: f64, width: f64, top: f64, selection: Option<(usize, usize)>) {
     let Some(half) = half else {
         return hatch(x, width, top);
     };
@@ -377,6 +378,9 @@ fn draw_half(half: Option<&Half>, x: f64, width: f64, top: f64) {
         NSPoint::new(x, 0.0),
         NSSize::new(width, ROW_HEIGHT),
     ));
+    if let Some(span) = selection {
+        paint_selection(x + NUMBER + SIGN, span);
+    }
     if let Some(n) = &half.number {
         right_aligned(n, x + NUMBER);
     }
@@ -405,6 +409,10 @@ define_class!(
         fn draw_rect(&self, _dirty: NSRect) {
             let width = self.bounds().size.width;
             let ivars = self.ivars();
+            let selection = ivars.selection.get();
+            let on = |right: bool| {
+                selection.and_then(|(r, from, to)| (r == right).then_some((from, to)))
+            };
             match &ivars.data {
                 RowData::Inline { kind, old, new, code } => {
                     if let Some(color) = line_fill(*kind) {
@@ -419,13 +427,17 @@ define_class!(
                     if let Some(s) = sign(*kind) {
                         centered(&s, 2.0 * NUMBER, SIGN);
                     }
+                    if let Some(span) = on(false) {
+                        paint_selection(2.0 * NUMBER + SIGN, span);
+                    }
                     code.drawAtPoint(NSPoint::new(2.0 * NUMBER + SIGN, text_top()));
                 }
                 RowData::Split(left, right) => {
-                    let half = ((width - 1.0) / 2.0).floor();
-                    draw_half(left.as_ref(), 0.0, half, ivars.top);
+                    let half = half_width(width);
+                    draw_half(left.as_ref(), 0.0, half, ivars.top, on(false));
                     fill_rect(half, 1.0, LINE);
-                    draw_half(right.as_ref(), half + 1.0, width - half - 1.0, ivars.top);
+                    let rest = width - half - 1.0;
+                    draw_half(right.as_ref(), half + 1.0, rest, ivars.top, on(true));
                 }
                 RowData::File { mark, number, code } => {
                     match mark {
@@ -436,6 +448,9 @@ define_class!(
                     if let Some(n) = number {
                         right_aligned(n, BAR + FILE_NUMBER);
                     }
+                    if let Some(span) = on(false) {
+                        paint_selection(BAR + FILE_NUMBER, span);
+                    }
                     code.drawAtPoint(NSPoint::new(BAR + FILE_NUMBER, text_top()));
                 }
             }
@@ -443,9 +458,85 @@ define_class!(
     }
 );
 
-fn code_row(mtm: MainThreadMarker, data: RowData, top: f64) -> Retained<CodeRow> {
-    let this = CodeRow::alloc(mtm).set_ivars(RowIvars { data, top });
+fn half_width(width: f64) -> f64 {
+    ((width - 1.0) / 2.0).floor()
+}
+
+fn code_row(
+    mtm: MainThreadMarker,
+    data: RowData,
+    top: f64,
+    selection: Option<(bool, usize, usize)>,
+) -> Retained<CodeRow> {
+    let this = CodeRow::alloc(mtm).set_ivars(RowIvars {
+        data,
+        top,
+        selection: Cell::new(selection),
+    });
     unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] }
+}
+
+define_class!(
+    #[unsafe(super(NSTableView, NSControl, NSView, NSResponder))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LookoutCodeTable"]
+    struct CodeTable;
+
+    impl CodeTable {
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            if let Some(window) = self.window() {
+                window.makeFirstResponder(Some(self));
+            }
+            let extend = event.modifierFlags().contains(NSEventModifierFlags::Shift);
+            if let Some(owner) = self.owner() {
+                owner.mouse_down(self.point(event), event.clickCount(), extend);
+            }
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            self.autoscroll(event);
+            if let Some(owner) = self.owner() {
+                owner.mouse_dragged(self.point(event));
+            }
+        }
+
+        #[unsafe(method(copy:))]
+        fn copy(&self, _sender: Option<&AnyObject>) {
+            if let Some(owner) = self.owner() {
+                owner.copy_selection();
+            }
+        }
+
+        #[unsafe(method(selectAll:))]
+        fn select_all(&self, _sender: Option<&AnyObject>) {
+            if let Some(owner) = self.owner() {
+                owner.select_all();
+            }
+        }
+
+        #[unsafe(method(resetCursorRects))]
+        fn reset_cursor_rects(&self) {
+            self.addCursorRect_cursor(self.visibleRect(), &NSCursor::IBeamCursor());
+        }
+    }
+);
+
+impl CodeTable {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        unsafe { msg_send![Self::alloc(mtm), initWithFrame: NSRect::ZERO] }
+    }
+
+    fn point(&self, event: &NSEvent) -> NSPoint {
+        self.convertPoint_fromView(event.locationInWindow(), None)
+    }
+
+    fn owner(&self) -> Option<Retained<FileWindow>> {
+        let delegate = unsafe { self.delegate() }?;
+        let object: &AnyObject = delegate.as_ref();
+        object.downcast_ref::<FileWindow>().map(|w| w.retain())
+    }
 }
 
 pub struct SegmentIvars {
@@ -552,6 +643,8 @@ pub struct Ivars {
     /// The switch ends at the Open file button, or at the bar's edge while the button is hidden.
     switch_ends: Option<(Retained<NSLayoutConstraint>, Retained<NSLayoutConstraint>)>,
     split: Cell<bool>,
+    selection: Cell<Option<(Pos, Pos)>>,
+    right: Cell<bool>,
     body: RefCell<Body>,
     stamps: Cell<Option<Stamps>>,
     reading: Cell<bool>,
@@ -595,6 +688,7 @@ define_class!(
             let split = sender.is_some_and(|s| s.tag() == 1);
             let ivars = self.ivars();
             if ivars.split.replace(split) != split {
+                ivars.selection.set(None);
                 self.show_layout();
             }
         }
@@ -622,14 +716,7 @@ define_class!(
     unsafe impl NSTableViewDataSource for FileWindow {
         #[unsafe(method(numberOfRowsInTableView:))]
         fn number_of_rows(&self, _table: &NSTableView) -> isize {
-            let ivars = self.ivars();
-            let rows = match &*ivars.body.borrow() {
-                Body::Diff { pairs, .. } if ivars.split.get() => pairs.len(),
-                Body::Diff { lines, .. } => lines.len(),
-                Body::File { lines, .. } => lines.len(),
-                Body::Loading | Body::Empty(..) => 0,
-            };
-            rows as isize
+            self.row_count() as isize
         }
     }
 
@@ -643,9 +730,12 @@ define_class!(
             _column: Option<&NSTableColumn>,
             index: isize,
         ) -> Option<Retained<NSView>> {
-            let data = usize::try_from(index).ok().and_then(|i| self.row_data(i));
-            data.map(|data| {
-                Retained::into_super(code_row(self.mtm(), data, index as f64 * ROW_HEIGHT))
+            let row = usize::try_from(index).ok();
+            row.and_then(|row| {
+                let data = self.row_data(row)?;
+                let top = index as f64 * ROW_HEIGHT;
+                let view = code_row(self.mtm(), data, top, self.row_selection(row));
+                Some(Retained::into_super(view))
             })
         }
     }
@@ -810,7 +900,7 @@ impl FileWindow {
         fill_width(&empty, &root);
         empty.setHidden(true);
 
-        let table = NSTableView::initWithFrame(NSTableView::alloc(mtm), NSRect::ZERO);
+        let table = Retained::into_super(CodeTable::new(mtm));
         let column =
             NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), ns_string!("code"));
         table.addTableColumn(&column);
@@ -846,6 +936,8 @@ impl FileWindow {
             open_button,
             switch_ends,
             split: Cell::new(false),
+            selection: Cell::new(None),
+            right: Cell::new(false),
             body: RefCell::new(Body::Loading),
             stamps: Cell::new(None),
             reading: Cell::new(false),
@@ -975,6 +1067,7 @@ impl FileWindow {
             _ => None,
         };
         ivars.body.replace(loaded.body);
+        ivars.selection.set(None);
         ivars.empty.setHidden(empty.is_none());
         ivars.scroll.setHidden(empty.is_some());
         if let Some((title, detail)) = empty {
@@ -1014,6 +1107,162 @@ impl FileWindow {
         let width = chars.max(visible).ceil();
         if ivars.column.width() != width {
             ivars.column.setWidth(width);
+        }
+    }
+
+    fn code_x(&self, right: bool) -> f64 {
+        let ivars = self.ivars();
+        match &*ivars.body.borrow() {
+            Body::File { .. } => BAR + FILE_NUMBER,
+            _ if !ivars.split.get() => 2.0 * NUMBER + SIGN,
+            _ if right => half_width(ivars.table.bounds().size.width) + 1.0 + NUMBER + SIGN,
+            _ => NUMBER + SIGN,
+        }
+    }
+
+    fn row_count(&self) -> usize {
+        let ivars = self.ivars();
+        match &*ivars.body.borrow() {
+            Body::Diff { pairs, .. } if ivars.split.get() => pairs.len(),
+            Body::Diff { lines, .. } => lines.len(),
+            Body::File { lines, .. } => lines.len(),
+            Body::Loading | Body::Empty(..) => 0,
+        }
+    }
+
+    /// `None` past the last row; `Some(None)` for a hatched half.
+    fn row_line(&self, row: usize) -> Option<Option<String>> {
+        let ivars = self.ivars();
+        let text = |line: &Option<Line>| line.as_ref().map(|l| l.text.clone());
+        match &*ivars.body.borrow() {
+            Body::Diff { pairs, .. } if ivars.split.get() => {
+                let (left, right) = pairs.get(row)?;
+                Some(text(if ivars.right.get() { right } else { left }))
+            }
+            Body::Diff { lines, .. } => Some(Some(lines.get(row)?.text.clone())),
+            Body::File { lines, .. } => Some(Some(lines.get(row)?.clone())),
+            Body::Loading | Body::Empty(..) => None,
+        }
+    }
+
+    fn row_width(&self, row: usize) -> usize {
+        self.row_line(row)
+            .flatten()
+            .map_or(0, |line| display_width(&line))
+    }
+
+    fn pos_at(&self, point: NSPoint) -> Pos {
+        let rows = self.row_count();
+        if rows == 0 || point.y < 0.0 {
+            return Pos { row: 0, col: 0 };
+        }
+        let row = (point.y / ROW_HEIGHT) as usize;
+        if row >= rows {
+            let row = rows - 1;
+            return Pos {
+                row,
+                col: self.row_width(row),
+            };
+        }
+        let x = point.x - self.code_x(self.ivars().right.get());
+        let col = (x / char_width()).round().max(0.0) as usize;
+        let line = self.row_line(row).flatten().unwrap_or_default();
+        Pos {
+            row,
+            col: snap(&line, col),
+        }
+    }
+
+    fn mouse_down(&self, point: NSPoint, clicks: isize, extend: bool) {
+        let ivars = self.ivars();
+        if self.row_count() == 0 {
+            return;
+        }
+        if extend && let Some((anchor, _)) = ivars.selection.get() {
+            ivars.selection.set(Some((anchor, self.pos_at(point))));
+            return self.show_selection();
+        }
+        let width = ivars.table.bounds().size.width;
+        ivars
+            .right
+            .set(ivars.split.get() && point.x > half_width(width));
+        let at = self.pos_at(point);
+        let line = self.row_line(at.row).flatten().unwrap_or_default();
+        let pos = |col| Pos { row: at.row, col };
+        let range = match clicks {
+            2 => {
+                let (from, to) = selection::word(&line, at.col);
+                (pos(from), pos(to))
+            }
+            n if n >= 3 && at.row + 1 < self.row_count() => (
+                pos(0),
+                Pos {
+                    row: at.row + 1,
+                    col: 0,
+                },
+            ),
+            n if n >= 3 => (pos(0), pos(display_width(&line))),
+            _ => (at, at),
+        };
+        ivars.selection.set(Some(range));
+        self.show_selection();
+    }
+
+    fn mouse_dragged(&self, point: NSPoint) {
+        let ivars = self.ivars();
+        if let Some((anchor, _)) = ivars.selection.get() {
+            ivars.selection.set(Some((anchor, self.pos_at(point))));
+            self.show_selection();
+        }
+    }
+
+    fn copy_selection(&self) {
+        let Some((a, b)) = self.ivars().selection.get() else {
+            return;
+        };
+        let lines: Vec<Option<String>> = (a.min(b).row..=a.max(b).row)
+            .map_while(|row| self.row_line(row))
+            .collect();
+        let rows: Vec<Option<&str>> = lines.iter().map(Option::as_deref).collect();
+        let text = selection::selected(&rows, a, b);
+        let board = NSPasteboard::generalPasteboard();
+        board.clearContents();
+        board.setString_forType(&NSString::from_str(&text), unsafe {
+            NSPasteboardTypeString
+        });
+    }
+
+    fn select_all(&self) {
+        let rows = self.row_count();
+        if rows == 0 {
+            return;
+        }
+        let end = Pos {
+            row: rows - 1,
+            col: self.row_width(rows - 1),
+        };
+        self.ivars()
+            .selection
+            .set(Some((Pos { row: 0, col: 0 }, end)));
+        self.show_selection();
+    }
+
+    fn row_selection(&self, row: usize) -> Option<(bool, usize, usize)> {
+        let ivars = self.ivars();
+        let (a, b) = ivars.selection.get()?;
+        let (from, to) = selection::row_span(a, b, row, self.row_width(row))?;
+        Some((ivars.right.get(), from, to))
+    }
+
+    fn show_selection(&self) {
+        let table = &self.ivars().table;
+        let rows = table.rowsInRect(table.visibleRect());
+        for row in rows.location..rows.location + rows.length {
+            let view = table.viewAtColumn_row_makeIfNecessary(0, row as isize, false);
+            if let Some(view) = view.as_deref().and_then(|v| v.downcast_ref::<CodeRow>()) {
+                view.ivars().selection.set(self.row_selection(row));
+                NSView::setNeedsDisplay(view, true);
+            }
         }
     }
 
@@ -1064,18 +1313,5 @@ impl FileWindow {
             },
             Body::Loading | Body::Empty(..) => return None,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tabs_count_to_the_next_stop_of_four() {
-        assert_eq!(display_width("ab"), 2);
-        assert_eq!(display_width("\tx"), 5);
-        assert_eq!(display_width("ab\tc"), 5);
-        assert_eq!(widest(["a", "\t\t", "abc"].into_iter()), 8);
     }
 }

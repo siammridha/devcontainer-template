@@ -40,6 +40,7 @@ pub const HATCH: u32 = 0x141416;
 pub const LINE_NO: u32 = 0x7a7a82;
 pub const SEG_TRACK: u32 = 0x3a3a3e;
 pub const SEG_SELECTED: u32 = 0x636366;
+pub const CODE_SEL: u32 = 0x264f78;
 // VS Code's dark theme gitDecoration colors.
 pub const GIT_MODIFIED: u32 = 0xe2c08d;
 pub const GIT_UNTRACKED: u32 = 0x73c991;
