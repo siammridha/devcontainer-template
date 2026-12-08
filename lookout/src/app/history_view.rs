@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -378,7 +378,11 @@ pub struct Ivars {
     commits: RefCell<Vec<Commit>>,
     graph: RefCell<Vec<GraphRow>>,
     lanes: Cell<usize>,
-    unpushed: RefCell<HashSet<String>>,
+    head: RefCell<Option<String>>,
+    /// Commits to read: a page more on each "Load more".
+    count: Cell<usize>,
+    /// For the selected commit.
+    unpushed: Cell<bool>,
     more: Cell<bool>,
     changes: RefCell<Vec<Change>>,
     selected: RefCell<Option<Pick>>,
@@ -426,7 +430,6 @@ define_class!(
                 Some(Item::More) => return self.load_more(),
                 None => return,
             };
-            // A second click on the selected row closes the details.
             let again = self.ivars().selected.borrow().as_ref() == Some(&pick);
             self.select((!again).then_some(pick));
         }
@@ -541,15 +544,6 @@ impl HistoryView {
             .borrow()
             .iter()
             .find(|c| &c.hash == hash)
-            .cloned()
-    }
-
-    fn head(&self) -> Option<Commit> {
-        self.ivars()
-            .commits
-            .borrow()
-            .iter()
-            .find(|c| c.refs.iter().any(|r| matches!(r, Ref::Head(_))))
             .cloned()
     }
 
@@ -670,8 +664,12 @@ impl HistoryView {
 
         let Some(c) = commit else {
             let head = self
-                .head()
-                .map_or("HEAD".to_string(), |h| h.short().to_string());
+                .ivars()
+                .head
+                .borrow()
+                .as_deref()
+                .map_or("HEAD", history::short)
+                .to_string();
             let meta = text(
                 mtm,
                 &format!("Compared with HEAD ({head})"),
@@ -734,7 +732,7 @@ impl HistoryView {
             );
             place(&chip, 4.0);
         }
-        if self.ivars().unpushed.borrow().contains(&c.hash) {
+        if self.ivars().unpushed.get() {
             place(&text(mtm, "not pushed", semibold(12.5), AMBER), 8.0);
         }
         if c.parents.len() > 1 {
@@ -788,7 +786,10 @@ impl HistoryView {
 
     fn regraph(&self) {
         let ivars = self.ivars();
-        let wip = !ivars.changes.borrow().is_empty();
+        let head = ivars.head.borrow();
+        let wip = head
+            .as_deref()
+            .filter(|_| !ivars.changes.borrow().is_empty());
         let graph = history::graph(&ivars.commits.borrow(), wip);
         let lanes = graph.iter().map(GraphRow::width).max().unwrap_or(1);
         ivars.lanes.set(lanes);
@@ -806,6 +807,10 @@ impl HistoryView {
     fn select(&self, pick: Option<Pick>) {
         let ivars = self.ivars();
         let same = *ivars.selected.borrow() == pick;
+        if !same {
+            ivars.generation.set(ivars.generation.get().wrapping_add(1));
+            ivars.unpushed.set(false);
+        }
         ivars.selected.replace(pick.clone());
         match &pick {
             Some(Pick::Wip) => {
@@ -851,20 +856,24 @@ impl HistoryView {
         let Some(commit) = self.selected_commit() else {
             return;
         };
-        let generation = ivars.generation.get().wrapping_add(1);
-        ivars.generation.set(generation);
+        let generation = ivars.generation.get();
         let project = ivars.project.clone();
         in_background(
             self,
             self.mtm(),
-            move || (generation, history::details(&project, &commit)),
+            move || {
+                let read = history::details(&project, &commit)
+                    .and_then(|changes| Ok((changes, history::unpushed(&project, &commit.hash)?)));
+                (generation, read)
+            },
             |this, (generation, result)| {
                 let ivars = this.ivars();
                 if generation != ivars.generation.get() {
                     return;
                 }
                 match result {
-                    Ok(changes) => {
+                    Ok((changes, unpushed)) => {
+                        ivars.unpushed.set(unpushed);
                         ivars
                             .files
                             .replace(change_rows(&changes, file_list::theme()));
@@ -882,13 +891,13 @@ impl HistoryView {
         if self.index_of(&pick).is_some() {
             return self.select(Some(pick));
         }
-        if self.ivars().more.get() {
+        if self.ivars().more.get() || self.ivars().reading.get() {
             self.ivars().wanted.replace(Some(hash));
             self.load_more();
         }
     }
 
-    /// Reads the log again when the git folder changed, or always with `force`.
+    /// Reads the log again when the git folder or its refs changed, or always with `force`.
     pub fn reread(&self, force: bool) {
         let ivars = self.ivars();
         if ivars.reading.get() {
@@ -898,7 +907,7 @@ impl HistoryView {
             return;
         }
         ivars.reading.set(true);
-        let pages = ivars.commits.borrow().len().div_ceil(PAGE).max(1);
+        let count = ivars.count.get();
         let known = if force { None } else { ivars.stamp.get() };
         let project = ivars.project.clone();
         let git_dir = ivars.git_dir.clone();
@@ -906,23 +915,29 @@ impl HistoryView {
             self,
             self.mtm(),
             move || {
-                let stamp = git_stamp(&git_dir);
+                let stamp = history_stamp(&git_dir);
                 if known == Some(stamp) {
-                    return (stamp, None);
+                    return (stamp, count, None);
                 }
-                (stamp, Some(read_pages(&project, pages)))
+                (stamp, count, Some(read_log(&project, count)))
             },
-            |this, (stamp, result)| {
+            |this, (stamp, count, result)| {
                 let ivars = this.ivars();
                 ivars.reading.set(false);
                 match result {
-                    Some(Ok((commits, more, unpushed))) => {
+                    Some(Ok((commits, head))) => {
                         ivars.stamp.set(Some(stamp));
-                        ivars.more.set(more);
-                        ivars.unpushed.replace(unpushed);
+                        ivars.more.set(commits.len() == count);
+                        ivars.head.replace(head);
                         this.show_commits(commits);
+                        if let Some(hash) = ivars.wanted.take() {
+                            this.go_to(hash);
+                        }
                     }
-                    Some(Err(e)) => this.show_note(Some(&e)),
+                    Some(Err(e)) => {
+                        ivars.wanted.take();
+                        this.show_note(Some(&e));
+                    }
                     None => {}
                 }
                 if let Some(force) = ivars.again.take() {
@@ -932,41 +947,13 @@ impl HistoryView {
         );
     }
 
+    // The whole log is read again with a page more, so commits made since the last read can't shift a page.
     fn load_more(&self) {
         let ivars = self.ivars();
-        if ivars.reading.get() {
-            return;
+        if ivars.commits.borrow().len() >= ivars.count.get() {
+            ivars.count.set(ivars.count.get() + PAGE);
         }
-        ivars.reading.set(true);
-        let skip = ivars.commits.borrow().len();
-        let project = ivars.project.clone();
-        in_background(
-            self,
-            self.mtm(),
-            move || history::log(&project, skip),
-            |this, result| {
-                let ivars = this.ivars();
-                ivars.reading.set(false);
-                match result {
-                    Ok(page) => {
-                        ivars.more.set(page.len() == PAGE);
-                        let mut commits = ivars.commits.borrow().clone();
-                        commits.extend(page);
-                        this.show_commits(commits);
-                        if let Some(hash) = ivars.wanted.take() {
-                            this.go_to(hash);
-                        }
-                    }
-                    Err(e) => {
-                        ivars.wanted.take();
-                        this.show_note(Some(&e));
-                    }
-                }
-                if let Some(force) = ivars.again.take() {
-                    this.reread(force);
-                }
-            },
-        );
+        self.reread(true);
     }
 
     fn show_commits(&self, commits: Vec<Commit>) {
@@ -993,20 +980,37 @@ impl HistoryView {
     }
 }
 
-type Pages = (Vec<Commit>, bool, HashSet<String>);
+fn read_log(project: &Path, count: usize) -> Result<(Vec<Commit>, Option<String>), String> {
+    Ok((history::log(project, count)?, history::head(project)?))
+}
 
-fn read_pages(project: &Path, pages: usize) -> Result<Pages, String> {
-    let mut commits = Vec::new();
-    let mut more = false;
-    for page in 0..pages {
-        let list = history::log(project, page * PAGE)?;
-        more = list.len() == PAGE;
-        commits.extend(list);
-        if !more {
-            break;
+/// `git_stamp` plus the loose refs, which sit below the git folder's own entries.
+fn history_stamp(git_dir: &Path) -> u64 {
+    let common = std::fs::read_to_string(git_dir.join("commondir"))
+        .map_or_else(|_| git_dir.to_path_buf(), |c| git_dir.join(c.trim()));
+    let mut refs = Vec::new();
+    let mut dirs = vec![common.join("refs")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => dirs.push(path),
+                _ => {
+                    let modified = entry.metadata().ok().and_then(|m| m.modified().ok());
+                    refs.push((path, modified));
+                }
+            }
         }
     }
-    Ok((commits, more, history::unpushed(project)?))
+    refs.sort();
+    let mut hasher = DefaultHasher::new();
+    (
+        git_stamp(git_dir),
+        (common != git_dir).then(|| git_stamp(&common)),
+        refs,
+    )
+        .hash(&mut hasher);
+    hasher.finish()
 }
 
 fn table(mtm: MainThreadMarker, scroll: &NSScrollView) -> Retained<NSTableView> {
@@ -1068,7 +1072,6 @@ pub fn build(
             .constraintGreaterThanOrEqualToConstant(min)
             .setActive(true);
     }
-    // The details keep their height when the window grows; the list takes the rest.
     split.setHoldingPriority_forSubviewAtIndex(250.0, 0);
     split.setHoldingPriority_forSubviewAtIndex(260.0, 1);
     split.setAutosaveName(Some(ns_string!("LookoutHistoryDetails")));
@@ -1096,7 +1099,9 @@ pub fn build(
         commits: RefCell::new(Vec::new()),
         graph: RefCell::new(Vec::new()),
         lanes: Cell::new(1),
-        unpushed: RefCell::new(HashSet::new()),
+        head: RefCell::new(None),
+        count: Cell::new(PAGE),
+        unpushed: Cell::new(false),
         more: Cell::new(false),
         changes: RefCell::new(changes),
         selected: RefCell::new(None),

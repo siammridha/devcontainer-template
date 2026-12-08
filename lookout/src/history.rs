@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::Path;
 
 use crate::git::{self, Change, EMPTY_TREE, git};
@@ -36,22 +35,25 @@ pub fn short(hash: &str) -> &str {
     hash.get(..7).unwrap_or(hash)
 }
 
-/// Reads `%D`: `HEAD -> main, origin/main, tag: v1`. HEAD comes first, as in the demo.
+/// Reads `%D` with `--decorate=full`: `HEAD -> refs/heads/main, refs/remotes/origin/main, tag: refs/tags/v1`.
+/// HEAD comes first, as in the demo.
 pub fn parse_refs(decorations: &str) -> Vec<Ref> {
     let mut refs: Vec<Ref> = Vec::new();
     for name in decorations.split(", ").filter(|n| !n.is_empty()) {
-        let found = if let Some(branch) = name.strip_prefix("HEAD -> ") {
-            Ref::Head(Some(branch.to_string()))
+        let found = if let Some(head) = name.strip_prefix("HEAD -> ") {
+            Ref::Head(Some(
+                head.strip_prefix("refs/heads/").unwrap_or(head).to_string(),
+            ))
         } else if name == "HEAD" {
             Ref::Head(None)
         } else if let Some(tag) = name.strip_prefix("tag: ") {
-            Ref::Tag(tag.to_string())
+            Ref::Tag(tag.strip_prefix("refs/tags/").unwrap_or(tag).to_string())
         } else if name.ends_with("/HEAD") {
             continue;
-        } else if name.contains('/') && !name.starts_with("refs/") {
-            Ref::Remote(name.to_string())
+        } else if let Some(remote) = name.strip_prefix("refs/remotes/") {
+            Ref::Remote(remote.to_string())
         } else {
-            Ref::Local(name.to_string())
+            Ref::Local(name.strip_prefix("refs/heads/").unwrap_or(name).to_string())
         };
         refs.push(found);
     }
@@ -80,9 +82,9 @@ pub fn parse_log(out: &str) -> Vec<Commit> {
         .collect()
 }
 
-/// Local only: reads branches, remote branches and HEAD, not stashes (as VS Code's graph).
-pub fn log(project: &Path, skip: usize) -> Result<Vec<Commit>, String> {
-    let (count, skip) = (format!("-n{PAGE}"), format!("--skip={skip}"));
+/// The first `count` commits. Local only: reads branches, remote branches and HEAD, not stashes (as VS Code's graph).
+pub fn log(project: &Path, count: usize) -> Result<Vec<Commit>, String> {
+    let count = format!("-n{count}");
     let out = git(
         project,
         &[
@@ -91,10 +93,10 @@ pub fn log(project: &Path, skip: usize) -> Result<Vec<Commit>, String> {
             "--remotes",
             "HEAD",
             "--topo-order",
+            "--decorate=full",
             "-z",
             "--format=%H%x00%P%x00%an%x00%at%x00%D%x00%s",
             &count,
-            &skip,
             "--",
         ],
     )
@@ -113,24 +115,17 @@ pub fn log(project: &Path, skip: usize) -> Result<Vec<Commit>, String> {
     Ok(parse_log(&out.stdout))
 }
 
-/// Commits on a local branch that no remote branch has.
-pub fn unpushed(project: &Path) -> Result<HashSet<String>, String> {
+/// True when no remote branch has the commit.
+pub fn unpushed(project: &Path, hash: &str) -> Result<bool, String> {
     let out = git(
         project,
-        &[
-            "log",
-            "--branches",
-            "--not",
-            "--remotes",
-            "--format=%H",
-            "--",
-        ],
+        &["rev-list", "-n1", hash, "--not", "--remotes", "--"],
     )
     .run();
     if !out.ok {
         return Err(git::failed(&out));
     }
-    Ok(out.stdout.lines().map(String::from).collect())
+    Ok(!out.stdout.trim().is_empty())
 }
 
 /// The commit's files compared with its first parent (the empty tree for the root commit).
@@ -174,6 +169,16 @@ pub fn details(project: &Path, commit: &Commit) -> Result<Vec<Change>, String> {
         .collect();
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
+}
+
+/// `None` before the first commit.
+pub fn head(project: &Path) -> Result<Option<String>, String> {
+    let out = git(project, &["rev-parse", "--verify", "-q", "HEAD"]).run();
+    match (out.ok, out.stdout.trim()) {
+        (true, hash) => Ok(Some(hash.to_string())),
+        (false, "") if out.stderr.trim().is_empty() => Ok(None),
+        _ => Err(git::failed(&out)),
+    }
 }
 
 /// `None` for the root commit.
@@ -301,13 +306,10 @@ fn free_lane(lanes: &mut Vec<Lane>) -> usize {
     })
 }
 
-/// The demo's `lanesFor`. With `wip`, the first row is the uncommitted row, waiting for HEAD.
-pub fn graph(commits: &[Commit], wip: bool) -> Vec<GraphRow> {
-    let head = commits
-        .iter()
-        .find(|c| c.refs.iter().any(|r| matches!(r, Ref::Head(_))))
-        .map(|c| vec![c.hash.clone()]);
-    let wip_row = head.filter(|_| wip).map(|parents| ("", parents));
+/// The demo's `lanesFor`. With `wip` (HEAD's hash), the first row is the uncommitted row, waiting for HEAD,
+/// which may be further down than the commits read so far.
+pub fn graph(commits: &[Commit], wip: Option<&str>) -> Vec<GraphRow> {
+    let wip_row = wip.map(|head| ("", vec![head.to_string()]));
     let rows = wip_row
         .iter()
         .map(|(hash, parents)| (*hash, parents.as_slice()))
@@ -369,12 +371,14 @@ mod tests {
     #[test]
     fn refs_put_head_first_and_tell_kinds_apart() {
         assert_eq!(
-            parse_refs("origin/main, HEAD -> main, tag: v1, dev, origin/HEAD"),
+            parse_refs(
+                "refs/remotes/origin/main, HEAD -> refs/heads/main, tag: refs/tags/v1, refs/heads/feature/x, refs/remotes/origin/HEAD"
+            ),
             vec![
                 Ref::Head(Some("main".to_string())),
                 Ref::Remote("origin/main".to_string()),
                 Ref::Tag("v1".to_string()),
-                Ref::Local("dev".to_string()),
+                Ref::Local("feature/x".to_string()),
             ]
         );
         assert_eq!(parse_refs("HEAD"), vec![Ref::Head(None)]);
@@ -383,7 +387,7 @@ mod tests {
 
     #[test]
     fn log_output_becomes_commits() {
-        let out = "aaaa\0bbbb cccc\0Ann\x001700000000\0HEAD -> main\0Merge dev\0\ndddd\0\0Bo\x001690000000\0\0first\0";
+        let out = "aaaa\0bbbb cccc\0Ann\x001700000000\0HEAD -> refs/heads/main\0Merge dev\0\ndddd\0\0Bo\x001690000000\0\0first\0";
         let commits = parse_log(out);
         assert_eq!(commits.len(), 2);
         assert_eq!(commits[0].parents, ["bbbb", "cccc"]);
@@ -405,7 +409,7 @@ mod tests {
 
     fn segments(commits: &[Commit], wip: bool) -> Vec<Vec<Segment>> {
         let head = ("".to_string(), vec![commits[0].hash.clone()]);
-        let rows = graph(commits, wip);
+        let rows = graph(commits, wip.then_some(commits[0].hash.as_str()));
         let pairs = wip
             .then_some(&head)
             .into_iter()
@@ -428,7 +432,7 @@ mod tests {
     #[test]
     fn a_straight_line_stays_in_lane_zero() {
         let commits = [commit("c", &["b"]), commit("b", &["a"]), commit("a", &[])];
-        let rows = graph(&commits, false);
+        let rows = graph(&commits, None);
         assert!(rows.iter().all(|r| r.col == 0 && r.width() == 1));
         assert_eq!(
             (rows[1].before.clone(), rows[1].after.clone()),
@@ -455,7 +459,7 @@ mod tests {
             commit("b", &["a"]),
             commit("a", &[]),
         ];
-        let rows = graph(&commits, false);
+        let rows = graph(&commits, None);
         assert_eq!(rows[0].after, [lane("b"), lane("d")]);
         assert_eq!((rows[1].col, rows[1].width()), (1, 2));
         assert_eq!(rows[2].col, 0);
@@ -480,7 +484,7 @@ mod tests {
     #[test]
     fn two_branch_tips_take_two_lanes() {
         let commits = [commit("x", &["a"]), commit("y", &["a"]), commit("a", &[])];
-        let rows = graph(&commits, false);
+        let rows = graph(&commits, None);
         assert_eq!((rows[0].col, rows[1].col, rows[2].col), (0, 1, 0));
         assert_eq!(
             segments(&commits, false)[1],
@@ -493,16 +497,27 @@ mod tests {
 
     #[test]
     fn the_uncommitted_row_waits_for_head_in_lane_zero() {
-        let mut head = commit("h", &["a"]);
-        head.refs = vec![Ref::Head(Some("main".to_string()))];
-        let commits = [head, commit("a", &[])];
-        let rows = graph(&commits, true);
+        let commits = [commit("h", &["a"]), commit("a", &[])];
+        let rows = graph(&commits, Some("h"));
         assert_eq!(rows.len(), 3);
         assert_eq!((rows[0].col, rows[0].after.clone()), (0, vec![lane("h")]));
         let segs = segments(&commits, true);
         assert_eq!(segs[0], [seg((0, End::Dot), (0, End::Bottom), 0)]);
         assert_eq!(segs[1][0], seg((0, End::Top), (0, End::Dot), 0));
-        assert_eq!(graph(&commits, false).len(), 2);
+        assert_eq!(graph(&commits, None).len(), 2);
+    }
+
+    #[test]
+    fn the_uncommitted_row_shows_when_head_is_not_read_yet() {
+        // Another branch's newer commits came first; HEAD (h) is past the loaded page.
+        let commits = [commit("x", &["w"]), commit("w", &["v"])];
+        let rows = graph(&commits, Some("h"));
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].after, [lane("h")]);
+        assert_eq!(
+            (rows[1].col, rows[2].after.clone()),
+            (1, vec![lane("h"), lane("v")])
+        );
     }
 
     #[test]
@@ -515,7 +530,7 @@ mod tests {
                 commit("t", &["a"]),
                 commit("a", &[]),
             ],
-            false,
+            None,
         );
         // After d, lane 1 waits for a; t is a new tip and takes lane 2.
         assert_eq!(rows[3].col, 2);
@@ -527,7 +542,7 @@ mod tests {
                 commit("b", &["g"]),
                 commit("t", &["g"]),
             ],
-            false,
+            None,
         );
         // b frees lane 1 (it waited for b too) while e's lane 2 stays, so t takes lane 1.
         assert_eq!(rows[3].after, [lane("g"), None, lane("f")]);
@@ -558,22 +573,33 @@ mod tests {
         let dir = root.path().join("mine");
         fs::create_dir(&dir).unwrap();
         run(&dir, &["init", "-q", "-b", "trunk"]);
-        assert_eq!(log(&dir, 0).unwrap(), vec![]);
+        assert_eq!(log(&dir, PAGE).unwrap(), vec![]);
+        assert_eq!(head(&dir), Ok(None));
         commit_file(&dir, "a", "1\n2\n", "first");
         run(&dir, &["switch", "-q", "-c", "dev"]);
         commit_file(&dir, "b", "x\n", "on dev");
         run(&dir, &["switch", "-q", "trunk"]);
         commit_file(&dir, "a", "1\n3\n4\n", "change a");
         run(&dir, &["merge", "-q", "--no-ff", "-m", "merge dev", "dev"]);
+        run(&dir, &["branch", "feature/x", "dev"]);
 
-        let commits = log(&dir, 0).unwrap();
+        let commits = log(&dir, PAGE).unwrap();
         let subjects: Vec<&str> = commits.iter().map(|c| c.subject.as_str()).collect();
         assert_eq!(subjects[0], "merge dev");
         assert_eq!(subjects.len(), 4);
         assert_eq!(commits[0].refs, [Ref::Head(Some("trunk".to_string()))]);
         assert_eq!(commits[0].parents.len(), 2);
-        assert_eq!(log(&dir, 3).unwrap().len(), 1);
-        assert_eq!(unpushed(&dir).unwrap().len(), 4);
+        assert_eq!(head(&dir), Ok(Some(commits[0].hash.clone())));
+        let on_dev = commits.iter().find(|c| c.subject == "on dev").unwrap();
+        assert_eq!(
+            on_dev.refs,
+            [
+                Ref::Local("feature/x".to_string()),
+                Ref::Local("dev".to_string())
+            ]
+        );
+        assert_eq!(log(&dir, 3).unwrap().len(), 3);
+        assert_eq!(unpushed(&dir, &commits[0].hash), Ok(true));
 
         let merge = details(&dir, &commits[0]).unwrap();
         assert_eq!(
@@ -631,10 +657,11 @@ mod tests {
         assert_eq!(branch(&mine).behind, 1);
         sync(&mine, Sync::Pull).unwrap();
         assert_eq!(branch(&mine).behind, 0);
-        assert!(unpushed(&mine).unwrap().is_empty());
+        let tip = || head(&mine).unwrap().unwrap();
+        assert_eq!(unpushed(&mine, &tip()), Ok(false));
 
         commit_file(&mine, "c", "1\n", "three");
-        assert_eq!(unpushed(&mine).unwrap().len(), 1);
+        assert_eq!(unpushed(&mine, &tip()), Ok(true));
         sync(&mine, Sync::Push).unwrap();
         assert_eq!(branch(&mine).ahead, 0);
 

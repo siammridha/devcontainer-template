@@ -357,10 +357,16 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m5 ]; then
 	BARE="$TMP/origin.git"
 	FIX_URL=$(git -C "$FIX" remote get-url origin)
 	FIX_BRANCH=$(git -C "$FIX" branch --show-current)
+	FIX_HEAD=$(git -C "$FIX" rev-parse HEAD)
 	tgit() { git -c user.name="Lookout Test" -c user.email=test@example.invalid "$@"; }
 	m5_cleanup() {
 		touch "$TMP/stop"
-		git -C "$FIX" switch -q -f "$FIX_BRANCH"
+		# After `git submodule update` the fixture is on a detached HEAD, with no branch to go back to.
+		if [ -n "$FIX_BRANCH" ]; then
+			git -C "$FIX" switch -q -f "$FIX_BRANCH"
+		else
+			git -C "$FIX" switch -q -f --detach "$FIX_HEAD"
+		fi
 		rm -f "$FIX"/m5-*.txt
 		git -C "$FIX" branch -q -D m5-test m5-side 2>/dev/null
 		git -C "$FIX" branch -q -dr origin/m5-test origin/m5-side 2>/dev/null
@@ -408,7 +414,7 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m5 ]; then
 	ask "History view" \
 		"Only the commit list shows; it fills the view down to the footer" \
 		"No row is selected" \
-		"The top row says «Uncommitted changes» / «1 files · working tree»" \
+		"The top row says «Uncommitted changes» / «1 file · working tree»" \
 		"That row has a dashed amber line and a hollow dashed amber dot"
 	do_this "Click the «Uncommitted changes» row."
 	ask "Details under the list" \

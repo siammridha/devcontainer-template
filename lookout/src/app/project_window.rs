@@ -64,7 +64,7 @@ const HISTORY: usize = 2;
 const SESSIONS: usize = 3;
 const TASKS: usize = 4;
 const SIDEBAR_WIDTH: f64 = 196.0;
-// Pull, Push and Fetch; the tag is the index, read by `syncAction:`.
+// Keep the order: `syncAction:` reads a button's index as Pull, Push, Fetch.
 const SYNC_BUTTONS: [(&str, &str); 3] = [
     ("arrow.down", "0"),
     ("arrow.up", "0"),
