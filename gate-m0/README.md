@@ -7,7 +7,10 @@ Run them on your Mac, not in a dev container.
 - `fixture/` is a small test project built on `ghcr.io/siammridha/devbase`,
   with abduco and python3 added. It gets your shared settings from the devbase
   label, and adds one Feature, the lifecycle hooks, env vars, a bind mount
-  (`fixture/mount/`) and a port. The script runs it in place.
+  (`fixture/mount/`) and a port. The script runs it in place. It is its own
+  private repo, `siammridha/lookout-fixture`, held here as a git submodule, so
+  Lookout's History tests can commit and push there without touching this repo.
+  After a fresh clone, run `git submodule update --init`.
 - `fixture-b/` is a second, smaller test project. It uses the same Dockerfile
   and asks for the same host port (18080), so opening both tests Lookout's
   port remap. The gate script doesn't use it.

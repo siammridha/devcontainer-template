@@ -1,5 +1,6 @@
 mod file_list;
 mod file_window;
+mod history_view;
 mod list_view;
 mod project_window;
 mod projects_window;
@@ -294,9 +295,10 @@ pub fn open_file(
     git_dir: Option<PathBuf>,
     status: Option<Status>,
 ) {
+    let diff = view != View::File;
     let key = (project.to_path_buf(), path.to_string(), view);
     if let Some(w) = STATE.with(|s| s.file_windows.borrow().get(&key).cloned()) {
-        if view == View::Diff {
+        if diff {
             w.set_status(status);
         }
         w.show();
@@ -307,7 +309,7 @@ pub fn open_file(
     }
     .name();
     let w = FileWindow::new(mtm, key.clone(), &name, git_dir);
-    if view == View::Diff {
+    if diff {
         w.set_status(status);
     }
     STATE.with(|s| {
@@ -434,6 +436,7 @@ fn main_menu(mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
             "View",
             &[
                 ("Changes", "1", Some(sel!(showChanges:))),
+                ("History", "2", Some(sel!(showHistory:))),
                 ("Refresh", "r", Some(sel!(refresh:))),
             ][..],
         ),

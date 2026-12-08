@@ -109,7 +109,7 @@ define_class!(
     #[thread_kind = MainThreadOnly]
     #[name = "LookoutFileCell"]
     #[ivars = CellIvars]
-    struct FileCell;
+    pub struct FileCell;
 
     impl FileCell {
         #[unsafe(method(isFlipped))]
@@ -184,7 +184,12 @@ fn mono(point: f64, weight: f64) -> Retained<NSFont> {
     NSFont::monospacedSystemFontOfSize_weight(point, weight)
 }
 
-fn cell(mtm: MainThreadMarker, row: &FileRow, flat: bool, selected: bool) -> Retained<FileCell> {
+pub fn cell(
+    mtm: MainThreadMarker,
+    row: &FileRow,
+    flat: bool,
+    selected: bool,
+) -> Retained<FileCell> {
     let this = FileCell::alloc(mtm).set_ivars(CellIvars {
         hover: Cell::new(false),
         selected,

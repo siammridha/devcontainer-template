@@ -30,9 +30,8 @@ fn split(path: &str) -> (&str, &str) {
     }
 }
 
-pub fn change_rows(repo: &Repo, theme: &Theme) -> Vec<FileRow> {
-    let mut rows = repo
-        .changes
+pub fn change_rows(changes: &[Change], theme: &Theme) -> Vec<FileRow> {
+    let mut rows = changes
         .iter()
         .map(|c| {
             let nested_repo = c.path.ends_with('/');
@@ -384,7 +383,7 @@ mod tests {
 
     #[test]
     fn change_rows_split_name_and_folder() {
-        let rows = change_rows(&repo(), &bundled());
+        let rows = change_rows(&repo().changes, &bundled());
         assert_eq!(rows[1].name, "users.ts");
         assert_eq!(rows[1].folder, "src/routes");
         assert_eq!(rows[0].folder, "");
@@ -395,7 +394,7 @@ mod tests {
         let mut repo = repo();
         repo.changes.push(change("a/zeta.ts", Status::Modified));
         repo.changes.push(change("z/alpha.ts", Status::Added));
-        let names: Vec<_> = change_rows(&repo, &bundled())
+        let names: Vec<_> = change_rows(&repo.changes, &bundled())
             .into_iter()
             .map(|r| r.name)
             .collect();
@@ -488,7 +487,7 @@ mod tests {
         let mut repo = repo();
         repo.changes = vec![change("lib/nested/", Status::Untracked)];
         let theme = bundled();
-        let rows = change_rows(&repo, &theme);
+        let rows = change_rows(&repo.changes, &theme);
         assert_eq!(
             (rows[0].name.as_str(), rows[0].folder.as_str()),
             ("nested", "lib")

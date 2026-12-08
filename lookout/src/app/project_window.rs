@@ -7,9 +7,10 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBackingStoreType, NSControl, NSFont, NSFontWeightBold, NSFontWeightSemibold, NSImageView,
-    NSLayoutConstraint, NSScreen, NSTableView, NSTextField, NSView, NSVisualEffectMaterial,
-    NSVisualEffectView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSBackingStoreType, NSControl, NSControlSize, NSFont, NSFontWeightBold, NSFontWeightSemibold,
+    NSImageView, NSLayoutConstraint, NSProgressIndicator, NSProgressIndicatorStyle, NSScreen,
+    NSTableView, NSTextField, NSView, NSVisualEffectMaterial, NSVisualEffectView, NSWindow,
+    NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize, NSString, ns_string};
 
@@ -18,7 +19,11 @@ use lookout::container::{
     rebuild_cmd, start_cmd, start_kiri_cmd, state_cmd, stop_cmd,
 };
 use lookout::git::{self, Repo};
-use lookout::lists::{Body, Row, Tag, open_command, sessions_body, shown_command, tasks_body};
+use lookout::history;
+use lookout::lists::{
+    Body, Row, Tag, claude_running, is_claude, open_command, sessions_body, shown_command,
+    tasks_body,
+};
 use lookout::projects::Project;
 use lookout::refresh::Throttle;
 use lookout::sessions::{self, Sessions, next_shell_name};
@@ -27,6 +32,7 @@ use lookout::tree::{self, Kind as TreeKind, change_rows, tree_rows};
 
 use super::file_list::{self, FileList};
 use super::file_window::View;
+use super::history_view::{self, HistoryView};
 use super::list_view::Button;
 use super::style::{
     ACC, AMBER, BADGE_GRAY, BADGE_INK, BUTTON_FILL, Badge, DIM, FlatButton, GLASS, GREEN, INK,
@@ -54,15 +60,30 @@ const VIEWS: [(&str, &str, u8); 6] = [
 ];
 const FILES: usize = 0;
 const CHANGES: usize = 1;
+const HISTORY: usize = 2;
 const SESSIONS: usize = 3;
 const TASKS: usize = 4;
 const SIDEBAR_WIDTH: f64 = 196.0;
+// Keep the order: `syncAction:` reads a button's index as Pull, Push, Fetch.
+const SYNC_BUTTONS: [(&str, &str); 3] = [
+    ("arrow.down", "0"),
+    ("arrow.up", "0"),
+    ("arrow.triangle.2.circlepath", ""),
+];
 const RAIL_WIDTH: f64 = 46.0;
 
 struct NavItem {
     row: Retained<RowControl>,
     icon: Retained<NSImageView>,
     badge: Option<Badge>,
+}
+
+struct Footer {
+    branch: Retained<NSTextField>,
+    sync: [Retained<FlatButton>; 3],
+    spinner: Retained<NSProgressIndicator>,
+    claude_dot: Retained<Panel>,
+    claude: Retained<NSTextField>,
 }
 
 struct RailItem {
@@ -95,6 +116,8 @@ pub struct Ivars {
     rail_new_hidden: Retained<NSLayoutConstraint>,
     selected: Cell<usize>,
     detail_box: Retained<Panel>,
+    footer: Footer,
+    syncing: Cell<bool>,
     list: RefCell<Option<Retained<NSView>>>,
     rows: RefCell<Vec<Row>>,
     shown: RefCell<Option<(&'static str, Option<Button>, Body)>>,
@@ -106,6 +129,7 @@ pub struct Ivars {
     reread: Cell<bool>,
     throttle: RefCell<Throttle>,
     file_list: RefCell<Option<Retained<FileList>>>,
+    history: RefCell<Option<Retained<HistoryView>>>,
     repo: RefCell<Option<Option<Repo>>>,
     expanded: RefCell<HashSet<String>>,
     selected_path: RefCell<Option<String>>,
@@ -216,6 +240,21 @@ define_class!(
             self.select(CHANGES);
         }
 
+        #[unsafe(method(showHistory:))]
+        fn show_history_action(&self, _sender: Option<&AnyObject>) {
+            self.select(HISTORY);
+        }
+
+        #[unsafe(method(clickCommitFile:))]
+        fn click_commit_file(&self, sender: Option<&NSTableView>) {
+            let file = sender.and_then(|table| {
+                self.ivars().history.borrow().as_ref()?.file_at(table.clickedRow())
+            });
+            if let Some((path, view, status)) = file {
+                self.open_file(&path, view, status);
+            }
+        }
+
         #[unsafe(method(clickFile:))]
         fn click_file(&self, sender: Option<&NSTableView>) {
             let ivars = self.ivars();
@@ -240,6 +279,16 @@ define_class!(
                 }
             }
             self.show_selected_view();
+        }
+
+        #[unsafe(method(syncAction:))]
+        fn sync_action(&self, sender: Option<&NSControl>) {
+            let what = match sender.map(|s| s.tag()) {
+                Some(0) => history::Sync::Pull,
+                Some(1) => history::Sync::Push,
+                _ => history::Sync::Fetch,
+            };
+            self.sync(what);
         }
 
         #[unsafe(method(editTasks:))]
@@ -447,6 +496,13 @@ impl ProjectWindow {
                         eq(&badge.pill.centerYAnchor(), &row.centerYAnchor(), 0.0);
                         at_most(&name.trailingAnchor(), &badge.pill.leadingAnchor(), -7.0);
                     }
+                    None if i == HISTORY => {
+                        let hint = text(mtm, "⌘2", NSFont::systemFontOfSize(11.0), DIM);
+                        add(&row, &hint);
+                        eq(&row.trailingAnchor(), &hint.trailingAnchor(), 6.0);
+                        eq(&hint.centerYAnchor(), &row.centerYAnchor(), 0.0);
+                        at_most(&name.trailingAnchor(), &hint.leadingAnchor(), -7.0);
+                    }
                     None => at_most(&name.trailingAnchor(), &row.trailingAnchor(), -6.0),
                 }
                 top = row.bottomAnchor();
@@ -559,10 +615,65 @@ impl ProjectWindow {
         height_of(&error_line, 1.0);
         error_strip.setHidden(true);
 
+        let foot = panel(mtm, None, 0.0);
+        add(&pane, &foot);
+        fill_width(&foot, &pane);
+        eq(&foot.bottomAnchor(), &pane.bottomAnchor(), 0.0);
+        let foot_line = line(mtm);
+        foot.addSubview(&foot_line);
+        fill_width(&foot_line, &foot);
+        eq(&foot_line.topAnchor(), &foot.topAnchor(), 0.0);
+        height_of(&foot_line, 1.0);
+        let branch = text(
+            mtm,
+            "",
+            NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightSemibold }),
+            INK,
+        );
+        add(&foot, &branch);
+        eq(&branch.leadingAnchor(), &foot.leadingAnchor(), 10.0);
+        let sync = std::array::from_fn(|i| {
+            let (symbol, count) = SYNC_BUTTONS[i];
+            let button =
+                FlatButton::new(mtm, Kind::Sync(symbol), count, sel!(syncAction:), i, None);
+            add(&foot, &button);
+            button
+        });
+        let [pull, push, fetch]: &[Retained<FlatButton>; 3] = &sync;
+        eq(&pull.topAnchor(), &foot_line.bottomAnchor(), 5.0);
+        eq(&foot.bottomAnchor(), &pull.bottomAnchor(), 5.0);
+        eq(&pull.leadingAnchor(), &branch.trailingAnchor(), 8.0);
+        eq(&push.leadingAnchor(), &pull.trailingAnchor(), 2.0);
+        eq(&fetch.leadingAnchor(), &push.trailingAnchor(), 2.0);
+        let spinner = NSProgressIndicator::new(mtm);
+        spinner.setStyle(NSProgressIndicatorStyle::Spinning);
+        spinner.setControlSize(NSControlSize::Small);
+        spinner.setDisplayedWhenStopped(false);
+        add(&foot, &spinner);
+        eq(&spinner.leadingAnchor(), &fetch.trailingAnchor(), 8.0);
+        let claude = text(mtm, "", NSFont::systemFontOfSize(12.0), DIM);
+        add(&foot, &claude);
+        eq(&foot.trailingAnchor(), &claude.trailingAnchor(), 10.0);
+        let claude_dot = dot(mtm, DIM, 8.0);
+        add(&foot, &claude_dot);
+        eq(&claude.leadingAnchor(), &claude_dot.trailingAnchor(), 5.0);
+        let middle = pull.centerYAnchor();
+        let views: [&NSView; 6] = [&branch, push, fetch, &spinner, &claude, &claude_dot];
+        for view in views {
+            eq(&view.centerYAnchor(), &middle, 0.0);
+        }
+        let footer = Footer {
+            branch,
+            sync,
+            spinner,
+            claude_dot,
+            claude,
+        };
+
         let detail_box = panel(mtm, None, 0.0);
         add(&pane, &detail_box);
         fill_width(&detail_box, &pane);
-        eq(&detail_box.bottomAnchor(), &pane.bottomAnchor(), 0.0);
+        eq(&detail_box.bottomAnchor(), &foot.topAnchor(), 0.0);
         let error_shown = detail_box
             .topAnchor()
             .constraintEqualToAnchor(&error_strip.bottomAnchor());
@@ -595,6 +706,8 @@ impl ProjectWindow {
             rail_new_hidden,
             selected: Cell::new(SESSIONS),
             detail_box,
+            footer,
+            syncing: Cell::new(false),
             list: RefCell::new(None),
             rows: RefCell::new(Vec::new()),
             shown: RefCell::new(None),
@@ -606,6 +719,7 @@ impl ProjectWindow {
             reread: Cell::new(false),
             throttle: RefCell::new(Throttle::default()),
             file_list: RefCell::new(None),
+            history: RefCell::new(None),
             repo: RefCell::new(None),
             expanded: RefCell::new(HashSet::new()),
             selected_path: RefCell::new(None),
@@ -624,7 +738,8 @@ impl ProjectWindow {
             .into_iter()
             .chain(ivars.nav.iter().map(|item| -> &NSControl { &item.row }))
             .chain(ivars.rail_views.iter().map(|r| -> &NSControl { &r.button }))
-            .chain([&**ivars.rail_container, &**ivars.rail_new]);
+            .chain([&**ivars.rail_container, &**ivars.rail_new])
+            .chain(ivars.footer.sync.iter().map(|b| -> &NSControl { b }));
         for control in controls {
             unsafe { control.setTarget(Some(&this)) };
         }
@@ -635,6 +750,7 @@ impl ProjectWindow {
         this.select(SESSIONS);
         this.apply_state();
         this.apply_badges();
+        this.apply_footer();
         ivars.window.setContentMinSize(NSSize::new(660.0, 360.0));
         ivars.window.setContentMaxSize(NSSize::new(660.0, f64::MAX));
         ivars.window.center();
@@ -657,7 +773,7 @@ impl ProjectWindow {
         }
         self.show_selected_view();
         let repo_read = matches!(*ivars.repo.borrow(), Some(Some(_)));
-        if index == CHANGES && repo_read && !ivars.counted.get() {
+        if matches!(index, CHANGES | HISTORY) && repo_read && !ivars.counted.get() {
             self.read_git();
         }
     }
@@ -718,6 +834,7 @@ impl ProjectWindow {
                 *ivars.tasks.borrow_mut() = tasks;
                 this.apply_state();
                 this.apply_badges();
+                this.apply_footer();
                 this.show_selected_view();
             },
         );
@@ -732,7 +849,7 @@ impl ProjectWindow {
         ivars.git_reading.set(true);
         ivars.stale.set(false);
         let path = ivars.project.path.clone();
-        let with_counts = ivars.selected.get() == CHANGES;
+        let with_counts = matches!(ivars.selected.get(), CHANGES | HISTORY);
         in_background(
             self,
             self.mtm(),
@@ -763,7 +880,11 @@ impl ProjectWindow {
                     }
                 }
                 this.apply_badges();
+                this.apply_footer();
                 this.show_selected_view();
+                if let Some(history) = &*ivars.history.borrow() {
+                    history.reread(false);
+                }
                 if ivars.git_again.replace(false) {
                     this.read_git();
                 }
@@ -848,6 +969,79 @@ impl ProjectWindow {
             .setToolTip(Some(&NSString::from_str(&tip)));
     }
 
+    fn apply_footer(&self) {
+        let ivars = self.ivars();
+        let footer = &ivars.footer;
+        let repo = ivars.repo.borrow();
+        let branch = match &*repo {
+            Some(Some(repo)) => Some(&repo.branch),
+            _ => None,
+        };
+        let label = branch.and_then(|b| b.name.as_ref().or(b.head.as_ref()));
+        let label = label.map_or(String::new(), |name| format!("⎇ {name}"));
+        footer.branch.setStringValue(&NSString::from_str(&label));
+        footer.branch.setHidden(branch.is_none());
+        let syncing = ivars.syncing.get();
+        let tracking = branch.is_some_and(|b| b.name.is_some() && b.upstream.is_some());
+        if let Some(branch) = branch {
+            let [pull, push, fetch] = branch.tips();
+            footer.sync[0].set_count(branch.behind, &pull);
+            footer.sync[1].set_count(branch.ahead, &push);
+            footer.sync[2].set_count(0, &fetch);
+        }
+        for (i, button) in footer.sync.iter().enumerate() {
+            button.setHidden(branch.is_none());
+            button.set_enabled(!syncing && (i == 2 || tracking));
+        }
+        if syncing {
+            unsafe { footer.spinner.startAnimation(None) };
+        } else {
+            unsafe { footer.spinner.stopAnimation(None) };
+        }
+        let tasks = ivars.tasks.borrow();
+        let running = claude_running(
+            ivars.sessions.borrow().as_ref(),
+            tasks.as_deref().unwrap_or_default(),
+        );
+        footer
+            .claude_dot
+            .set_fill(if running { GREEN } else { DIM });
+        let word = if running {
+            "claude running"
+        } else {
+            "claude not running"
+        };
+        footer.claude.setStringValue(&NSString::from_str(word));
+    }
+
+    // The only place Lookout talks to a remote, and only after a click.
+    fn sync(&self, what: history::Sync) {
+        let ivars = self.ivars();
+        if ivars.syncing.replace(true) {
+            return;
+        }
+        self.show_error(None);
+        self.apply_footer();
+        let path = ivars.project.path.clone();
+        in_background(
+            self,
+            self.mtm(),
+            move || history::sync(&path, what),
+            |this, result: Result<(), String>| {
+                let ivars = this.ivars();
+                ivars.syncing.set(false);
+                if let Err(e) = result {
+                    this.show_error(Some(&e));
+                }
+                this.apply_footer();
+                this.read_git();
+                if let Some(history) = &*ivars.history.borrow() {
+                    history.reread(true);
+                }
+            },
+        );
+    }
+
     fn run_action(&self, doing: &'static str, cmd: Cmd) {
         let ivars = self.ivars();
         if ivars.doing.get().is_some() {
@@ -930,15 +1124,15 @@ impl ProjectWindow {
     fn open_session(&self, name: &str) {
         let ivars = self.ivars();
         // Opening can show a modal alert, during which a refresh replaces the tasks.
-        let (attach, shown) = {
+        let (attach, shown, claude) = {
             let tasks = ivars.tasks.borrow();
             let tasks = tasks.as_deref().unwrap_or_default();
             (
                 sessions::attach_cmd(&ivars.project.path, name, open_command(name, tasks)),
                 shown_command(name, tasks).to_string(),
+                is_claude(name, tasks),
             )
         };
-        let claude = name == "claude" || shown.split_whitespace().next() == Some("claude");
         match attach {
             Ok(attach) => open_terminal(self.mtm(), &ivars.project, name, &shown, claude, attach),
             Err(e) => self.show_error(Some(&e)),
@@ -985,6 +1179,9 @@ impl ProjectWindow {
         if index == FILES || index == CHANGES {
             return self.show_files(index == CHANGES);
         }
+        if index == HISTORY {
+            return self.show_history();
+        }
         let button = match name {
             "Sessions" if new_terminal => Some(("+ New terminal", sel!(newTerminal:))),
             "Tasks" if path.join(TASKS_FILE).is_file() => {
@@ -1018,6 +1215,7 @@ impl ProjectWindow {
         let (name, button, body) = shown.clone();
         ivars.shown.replace(Some(shown));
         ivars.file_list.take();
+        ivars.history.take();
         let note = (name == "Tasks" && matches!(body, Body::Rows(_))).then_some(TASKS_NOTE);
         let list = list_view::build(self.mtm(), name, button, &body, note, self);
         self.replace_list(list);
@@ -1040,7 +1238,7 @@ impl ProjectWindow {
             )),
             Some(Some(repo)) => {
                 let rows = if flat {
-                    change_rows(repo, file_list::theme())
+                    change_rows(&repo.changes, file_list::theme())
                 } else {
                     let read_dir = |path: &str| list_dir(&ivars.project.path.join(path));
                     tree_rows(
@@ -1059,13 +1257,7 @@ impl ProjectWindow {
         };
         let rows = match rows {
             Ok(rows) => rows,
-            Err((title, detail)) => {
-                return self.show_list(
-                    name,
-                    None,
-                    Body::Empty(title.to_string(), detail.to_string()),
-                );
-            }
+            Err((title, detail)) => return self.show_empty(name, title, detail),
         };
         let selected = ivars.selected_path.borrow().clone();
         if let Some(list) = &*ivars.file_list.borrow()
@@ -1075,6 +1267,7 @@ impl ProjectWindow {
         }
         ivars.shown.replace(None);
         ivars.rows.borrow_mut().clear();
+        ivars.history.take();
         let (view, list) = file_list::build(
             self.mtm(),
             name,
@@ -1086,6 +1279,52 @@ impl ProjectWindow {
         );
         self.replace_list(view);
         ivars.file_list.replace(Some(list));
+    }
+
+    fn show_history(&self) {
+        let ivars = self.ivars();
+        let repo = ivars.repo.borrow();
+        let repo = match &*repo {
+            Some(Some(repo)) => repo,
+            None if ivars.git_error.borrow().is_some() => {
+                return self.show_empty(
+                    "History",
+                    "Could not read git",
+                    "The error is shown above.",
+                );
+            }
+            None => return self.show_empty("History", "Loading…", ""),
+            Some(None) => {
+                return self.show_empty(
+                    "History",
+                    "Not a git repository",
+                    "Lookout shows history for folders under git.",
+                );
+            }
+        };
+        if let Some(history) = &*ivars.history.borrow() {
+            return history.set_changes(repo.changes.clone());
+        }
+        ivars.shown.replace(None);
+        ivars.rows.borrow_mut().clear();
+        ivars.file_list.take();
+        let (view, history) = history_view::build(
+            self.mtm(),
+            &ivars.project.path,
+            repo.git_dir.clone(),
+            repo.changes.clone(),
+            self,
+        );
+        self.replace_list(view);
+        ivars.history.replace(Some(history));
+    }
+
+    fn show_empty(&self, name: &'static str, title: &str, detail: &str) {
+        self.show_list(
+            name,
+            None,
+            Body::Empty(title.to_string(), detail.to_string()),
+        );
     }
 
     fn replace_list(&self, list: Retained<NSView>) {
