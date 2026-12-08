@@ -7,6 +7,7 @@
 set -eu
 
 host="${VM_HOST:-192.168.64.8}"
+port="${VM_PORT:-22}"
 
 askpass=$(mktemp)
 trap 'rm -f "$askpass"' EXIT
@@ -16,7 +17,7 @@ chmod +x "$askpass"
 # The first login after the VM starts can take minutes.
 SSH_ASKPASS_REQUIRE=force SSH_ASKPASS="$askpass" ssh \
   -o ConnectTimeout=300 -o PubkeyAuthentication=no -o StrictHostKeyChecking=accept-new \
-  "admin@$host" 'zsh -s' <<'EOF'
+  -p "$port" "admin@$host" 'zsh -s' <<'EOF'
 set -eu
 . ~/.cargo/env
 cd "/Volumes/My Shared Files/dev_container_image/lookout"
