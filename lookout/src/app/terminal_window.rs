@@ -104,6 +104,10 @@ impl TerminalWindow {
         NSPoint::new(frame.origin.x, frame.origin.y + frame.size.height)
     }
 
+    pub fn window(&self) -> &NSWindow {
+        &self.ivars().window
+    }
+
     pub fn show(&self) {
         let window = &self.ivars().window;
         window.deminiaturize(None);

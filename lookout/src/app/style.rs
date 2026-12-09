@@ -4,17 +4,17 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, Sel};
 use objc2::{
     AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
-    msg_send,
+    msg_send, sel,
 };
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSControl, NSEvent, NSFont,
     NSFontWeightSemibold, NSGradient, NSImage, NSImageScaling, NSImageSymbolConfiguration,
     NSImageView, NSLayoutAnchor, NSLayoutConstraintOrientation, NSLineBreakMode, NSLineCapStyle,
-    NSLineJoinStyle, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindow,
+    NSLineJoinStyle, NSMenuItem, NSTextAlignment, NSTextField, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindow,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString};
 
 pub const WIN: u32 = 0x0c0c0d;
 pub const TB: u32 = 0x18181a;
@@ -163,7 +163,11 @@ pub fn panel(
 
 impl Panel {
     pub fn set_fill(&self, color: u32) {
-        self.ivars().fill.replace(Some(hex(color)));
+        self.set_fill_color(hex(color));
+    }
+
+    pub fn set_fill_color(&self, color: Retained<NSColor>) {
+        self.ivars().fill.replace(Some(color));
         self.setNeedsDisplay(true);
     }
 }
@@ -198,11 +202,19 @@ impl Badge {
     }
 
     pub fn set(&self, count: Option<usize>) {
-        if let Some(n) = count {
-            self.label
-                .setStringValue(&NSString::from_str(&n.to_string()));
+        self.set_text(count.map(|n| n.to_string()).as_deref());
+    }
+
+    pub fn set_text(&self, text: Option<&str>) {
+        if let Some(text) = text {
+            self.label.setStringValue(&NSString::from_str(text));
         }
-        self.pill.setHidden(count.is_none());
+        self.pill.setHidden(text.is_none());
+    }
+
+    pub fn set_colors(&self, color: u32, fill: Retained<NSColor>) {
+        self.label.setTextColor(Some(&hex(color)));
+        self.pill.set_fill_color(fill);
     }
 }
 
@@ -281,12 +293,38 @@ define_class!(
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
-            if inside(self, event) && self.isEnabled() {
-                // The action can rebuild the view and free this button before it returns.
-                let _keep = self.retain();
-                let target = self.target();
-                unsafe { self.sendAction_to(self.action(), target.as_deref()) };
+            if inside(self, event) {
+                self.press();
             }
+        }
+
+        #[unsafe(method(lookoutPress))]
+        fn lookout_press(&self) {
+            self.press();
+        }
+
+        #[unsafe(method(isAccessibilityElement))]
+        fn is_accessibility_element(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method_id(accessibilityRole))]
+        fn accessibility_role(&self) -> Option<Retained<NSString>> {
+            Some(NSString::from_str("AXButton"))
+        }
+
+        #[unsafe(method_id(accessibilityLabel))]
+        fn accessibility_label(&self) -> Option<Retained<NSString>> {
+            ax_label(self)
+        }
+
+        // A press that opens a menu would block the caller until the menu closes.
+        #[unsafe(method(accessibilityPerformPress))]
+        fn accessibility_perform_press(&self) -> bool {
+            let _: () = unsafe {
+                msg_send![self, performSelector: sel!(lookoutPress), withObject: None::<&AnyObject>, afterDelay: 0.0f64]
+            };
+            true
         }
 
         #[unsafe(method(mouseEntered:))]
@@ -400,6 +438,15 @@ impl FlatButton {
             None => eq(&label.leadingAnchor(), &this.leadingAnchor(), 9.0),
         }
         this
+    }
+
+    fn press(&self) {
+        if self.isEnabled() {
+            // The action can rebuild the view and free this button before it returns.
+            let _keep = self.retain();
+            let target = self.target();
+            unsafe { self.sendAction_to(self.action(), target.as_deref()) };
+        }
     }
 
     fn set_hover(&self, hover: bool) {
@@ -526,11 +573,51 @@ define_class!(
                 2 => self.ivars().double,
                 _ => None,
             };
-            if action.is_some() {
-                let _keep = self.retain();
-                let target = self.target();
-                unsafe { self.sendAction_to(action, target.as_deref()) };
-            }
+            self.send(action);
+        }
+
+        #[unsafe(method(lookoutPress))]
+        fn lookout_press(&self) {
+            self.send(self.ivars().double.or(self.action()));
+        }
+
+        #[unsafe(method_id(accessibilityChildren))]
+        fn accessibility_children(&self) -> Option<Retained<NSArray<NSView>>> {
+            let buttons: Vec<_> = self
+                .subviews()
+                .iter()
+                .filter(|v| v.isKindOfClass(FlatButton::class()) && !v.isHidden())
+                .collect();
+            Some(NSArray::from_retained_slice(&buttons))
+        }
+
+        #[unsafe(method(isAccessibilityElement))]
+        fn is_accessibility_element(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method_id(accessibilityRole))]
+        fn accessibility_role(&self) -> Option<Retained<NSString>> {
+            Some(NSString::from_str("AXButton"))
+        }
+
+        #[unsafe(method_id(accessibilityLabel))]
+        fn accessibility_label(&self) -> Option<Retained<NSString>> {
+            ax_label(self)
+        }
+
+        #[unsafe(method_id(accessibilityValue))]
+        fn accessibility_value(&self) -> Option<Retained<NSString>> {
+            ax_badge(self)
+        }
+
+        // A press that opens a menu would block the caller until the menu closes.
+        #[unsafe(method(accessibilityPerformPress))]
+        fn accessibility_perform_press(&self) -> bool {
+            let _: () = unsafe {
+                msg_send![self, performSelector: sel!(lookoutPress), withObject: None::<&AnyObject>, afterDelay: 0.0f64]
+            };
+            true
         }
 
         #[unsafe(method(mouseEntered:))]
@@ -572,6 +659,14 @@ impl RowControl {
         this.setTag(tag as isize);
         track_hover(&this);
         this
+    }
+
+    fn send(&self, action: Option<Sel>) {
+        if action.is_some() {
+            let _keep = self.retain();
+            let target = self.target();
+            unsafe { self.sendAction_to(action, target.as_deref()) };
+        }
     }
 
     pub fn set_selected(&self, selected: bool) {
@@ -648,6 +743,46 @@ pub fn dock_image(mtm: MainThreadMarker) -> Option<Retained<NSImage>> {
     let image = NSImage::initWithSize(NSImage::alloc(), rect.size);
     image.addRepresentation(&bitmap);
     Some(image)
+}
+
+pub fn dot_image(mtm: MainThreadMarker, color: u32, diameter: f64) -> Option<Retained<NSImage>> {
+    let view = dot(mtm, color, diameter);
+    view.setFrame(NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(diameter, diameter),
+    ));
+    let rect = view.bounds();
+    let bitmap = view.bitmapImageRepForCachingDisplayInRect(rect)?;
+    view.cacheDisplayInRect_toBitmapImageRep(rect, &bitmap);
+    let image = NSImage::initWithSize(NSImage::alloc(), rect.size);
+    image.addRepresentation(&bitmap);
+    Some(image)
+}
+
+pub fn show_menu_image(item: &NSMenuItem) {
+    // macOS 27 hides menu item images unless asked; NSMenuItemImageVisibilityVisible is 1.
+    if item.respondsToSelector(sel!(setPreferredImageVisibility:)) {
+        let _: () = unsafe { msg_send![item, setPreferredImageVisibility: 1isize] };
+    }
+}
+
+pub fn place_window(window: &NSWindow, top_left: Option<NSPoint>) -> NSPoint {
+    match top_left {
+        Some(p) => window.setFrameTopLeftPoint(p),
+        None => window.center(),
+    }
+    let on_screen = window.screen().is_some_and(|screen| {
+        let (w, s) = (window.frame(), screen.visibleFrame());
+        w.origin.x >= s.origin.x
+            && w.origin.x + w.size.width <= s.origin.x + s.size.width
+            && w.origin.y >= s.origin.y
+            && w.origin.y + w.size.height <= s.origin.y + s.size.height
+    });
+    if !on_screen {
+        window.center();
+    }
+    let frame = window.frame();
+    NSPoint::new(frame.origin.x, frame.origin.y + frame.size.height)
 }
 
 pub fn dress(mtm: MainThreadMarker, window: &NSWindow, fill: u32) -> Retained<Panel> {
@@ -731,6 +866,27 @@ pub fn shrinks(label: &NSTextField) {
         250.0,
         NSLayoutConstraintOrientation::Horizontal,
     );
+}
+
+/// A view's tooltip, else the text of its first label, so tests and VoiceOver can name it.
+fn ax_label(view: &NSView) -> Option<Retained<NSString>> {
+    view.toolTip().or_else(|| {
+        view.subviews()
+            .iter()
+            .find_map(|v| v.downcast_ref::<NSTextField>().map(|t| t.stringValue()))
+    })
+}
+
+/// The text of a shown badge in the view, such as the Ports item's "1/1".
+fn ax_badge(view: &NSView) -> Option<Retained<NSString>> {
+    view.subviews()
+        .iter()
+        .filter(|v| v.isKindOfClass(Panel::class()) && !v.isHidden())
+        .find_map(|v| {
+            v.subviews()
+                .iter()
+                .find_map(|t| t.downcast_ref::<NSTextField>().map(|t| t.stringValue()))
+        })
 }
 
 // Scaling a symbol into a box draws it smaller than its point size, so it is drawn at size and centered.

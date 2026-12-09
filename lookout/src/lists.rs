@@ -1,3 +1,7 @@
+use std::path::Path;
+
+use crate::config::AppPort;
+use crate::container::{Container, own_container, owner};
 use crate::sessions::{SHELL, Session, Sessions};
 use crate::tasks::{Task, symbol};
 
@@ -45,9 +49,27 @@ pub struct Row {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortRow {
+    pub host: u16,
+    pub container: u16,
+    pub remapped: bool,
+    pub listening: bool,
+    pub line: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Body {
     Rows(Vec<Row>),
+    Ports(Vec<PortRow>),
     Empty(String, String),
+}
+
+pub struct Ports {
+    pub app: Result<Vec<AppPort>, String>,
+    pub containers: Vec<Container>,
+    pub listening: Vec<u16>,
+    /// Host ports another app holds; `None` when they weren't tested this time.
+    pub busy: Option<Vec<u16>>,
 }
 
 fn empty(title: &str, detail: &str) -> Body {
@@ -174,6 +196,66 @@ pub fn tasks_body(
     Body::Rows(rows)
 }
 
+pub fn ports_body(ports: Option<&Ports>, workspace: &Path) -> Body {
+    let Some(ports) = ports else {
+        return empty("Reading ports…", "");
+    };
+    let app = match &ports.app {
+        Err(e) => return empty("Could not read devcontainer.json", e),
+        Ok(app) if app.is_empty() => return empty("No ports", "Add appPort to devcontainer.json."),
+        Ok(app) => app,
+    };
+    let ours = own_container(&ports.containers, workspace);
+    let running = ours.is_some_and(Container::live);
+    let bound = ours.map(|c| c.ports.as_slice()).unwrap_or_default();
+    let mut spare: Vec<(u16, u16)> = bound
+        .iter()
+        .filter(|&&(h, c)| !app.iter().any(|p| p.host == h && p.container == c))
+        .copied()
+        .collect();
+    let rows = app
+        .iter()
+        .map(|port| {
+            let host = if bound.contains(&(port.host, port.container)) {
+                port.host
+            } else {
+                spare
+                    .iter()
+                    .position(|&(_, inside)| inside == port.container)
+                    .map_or(port.host, |i| spare.remove(i).0)
+            };
+            let remapped = host != port.host;
+            let by = owner(&ports.containers, workspace, port.host).or_else(|| {
+                ports
+                    .busy
+                    .as_ref()
+                    .is_some_and(|b| b.contains(&port.host))
+                    .then(|| "another app".to_string())
+            });
+            let line = match by {
+                Some(by) if remapped => format!("{} is taken by {by}", port.host),
+                None if remapped => format!("{} is free now · Rebuild to use it", port.host),
+                _ => format!("appPort {}", port.text),
+            };
+            PortRow {
+                host,
+                container: port.container,
+                remapped,
+                listening: running && ports.listening.contains(&port.container),
+                line,
+            }
+        })
+        .collect();
+    Body::Ports(rows)
+}
+
+pub fn port_counts(body: &Body) -> Option<(usize, usize)> {
+    match body {
+        Body::Ports(rows) => Some((rows.iter().filter(|r| r.listening).count(), rows.len())),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,13 +291,14 @@ mod tests {
         match body {
             Body::Rows(rows) => rows,
             Body::Empty(title, _) => panic!("expected rows, got empty state {title:?}"),
+            Body::Ports(_) => panic!("expected rows, got ports"),
         }
     }
 
     fn title(body: Body) -> String {
         match body {
             Body::Empty(title, _) => title,
-            Body::Rows(_) => panic!("expected an empty state"),
+            Body::Rows(_) | Body::Ports(_) => panic!("expected an empty state"),
         }
     }
 
@@ -347,5 +430,193 @@ mod tests {
             "python3 -m http.server 8080"
         );
         assert_eq!(open_command("shell-1", &tasks()), SHELL);
+    }
+
+    fn ports(app: Result<Vec<AppPort>, String>, docker: &str, listening: &[u16]) -> Body {
+        ports_busy(app, docker, listening, &[])
+    }
+
+    fn ports_busy(
+        app: Result<Vec<AppPort>, String>,
+        docker: &str,
+        listening: &[u16],
+        busy: &[u16],
+    ) -> Body {
+        let data = Ports {
+            app,
+            containers: crate::container::parse_containers(docker),
+            listening: listening.to_vec(),
+            busy: Some(busy.to_vec()),
+        };
+        ports_body(Some(&data), Path::new("/p/app"))
+    }
+
+    fn app_port(host: u16, container: u16) -> AppPort {
+        AppPort {
+            host,
+            container,
+            text: format!("{host}:{container}"),
+        }
+    }
+
+    fn port_row(host: u16, container: u16, remapped: bool, listening: bool, line: &str) -> PortRow {
+        PortRow {
+            host,
+            container,
+            remapped,
+            listening,
+            line: line.into(),
+        }
+    }
+
+    #[test]
+    fn ports_empty_states() {
+        assert_eq!(
+            ports_body(None, Path::new("/p/app")),
+            empty("Reading ports…", "")
+        );
+        assert_eq!(
+            ports(Ok(vec![]), "", &[]),
+            empty("No ports", "Add appPort to devcontainer.json.")
+        );
+        assert_eq!(
+            ports(Err("bad".into()), "", &[]),
+            empty("Could not read devcontainer.json", "bad")
+        );
+    }
+
+    #[test]
+    fn a_stopped_container_shows_its_app_ports_not_listening() {
+        let body = ports(
+            Ok(vec![app_port(18080, 8080)]),
+            "a\texited\t/p/app\t\n",
+            &[8080],
+        );
+        assert_eq!(
+            body,
+            Body::Ports(vec![port_row(
+                18080,
+                8080,
+                false,
+                false,
+                "appPort 18080:8080"
+            )])
+        );
+        assert_eq!(port_counts(&body), Some((0, 1)));
+    }
+
+    #[test]
+    fn a_running_container_shows_listening_ports() {
+        let body = ports(
+            Ok(vec![app_port(18080, 8080), app_port(3000, 3000)]),
+            "a\trunning\t/p/app\t0.0.0.0:18080->8080/tcp, 0.0.0.0:3000->3000/tcp\n",
+            &[8080, 22],
+        );
+        assert_eq!(
+            body,
+            Body::Ports(vec![
+                port_row(18080, 8080, false, true, "appPort 18080:8080"),
+                port_row(3000, 3000, false, false, "appPort 3000:3000"),
+            ])
+        );
+        assert_eq!(port_counts(&body), Some((1, 2)));
+    }
+
+    #[test]
+    fn a_remapped_port_names_who_has_the_wanted_one() {
+        let docker = "a\trunning\t/p/app\t0.0.0.0:18081->8080/tcp\n\
+                      b\trunning\t/p/fixture\t0.0.0.0:18080->8080/tcp\n";
+        assert_eq!(
+            ports(Ok(vec![app_port(18080, 8080)]), docker, &[]),
+            Body::Ports(vec![port_row(
+                18081,
+                8080,
+                true,
+                false,
+                "18080 is taken by fixture"
+            )])
+        );
+        let alone = "a\trunning\t/p/app\t0.0.0.0:18081->8080/tcp\n";
+        assert_eq!(
+            ports_busy(Ok(vec![app_port(18080, 8080)]), alone, &[], &[18080]),
+            Body::Ports(vec![port_row(
+                18081,
+                8080,
+                true,
+                false,
+                "18080 is taken by another app"
+            )])
+        );
+    }
+
+    #[test]
+    fn a_free_wanted_port_asks_for_a_rebuild() {
+        let docker = "a\trunning\t/p/app\t0.0.0.0:18081->8080/tcp\n";
+        assert_eq!(
+            ports(Ok(vec![app_port(18080, 8080)]), docker, &[]),
+            Body::Ports(vec![port_row(
+                18081,
+                8080,
+                true,
+                false,
+                "18080 is free now · Rebuild to use it"
+            )])
+        );
+    }
+
+    #[test]
+    fn ports_not_probed_this_time_count_as_free() {
+        let data = Ports {
+            app: Ok(vec![app_port(18080, 8080)]),
+            containers: Vec::new(),
+            listening: Vec::new(),
+            busy: None,
+        };
+        assert_eq!(
+            ports_body(Some(&data), Path::new("/p/app")),
+            Body::Ports(vec![port_row(
+                18080,
+                8080,
+                false,
+                false,
+                "appPort 18080:8080"
+            )])
+        );
+    }
+
+    #[test]
+    fn a_stopped_remapped_container_shows_its_real_port() {
+        let docker = "a\texited\t/p/app\t18081->8080/tcp,\n";
+        assert_eq!(
+            ports_busy(Ok(vec![app_port(18080, 8080)]), docker, &[8080], &[18080]),
+            Body::Ports(vec![port_row(
+                18081,
+                8080,
+                true,
+                false,
+                "18080 is taken by another app"
+            )])
+        );
+    }
+
+    #[test]
+    fn two_app_ports_to_one_container_port_keep_their_own_hosts() {
+        let docker = "a\trunning\t/p/app\t0.0.0.0:3001->80/tcp, 0.0.0.0:3000->80/tcp\n";
+        assert_eq!(
+            ports(
+                Ok(vec![app_port(3000, 80), app_port(3001, 80)]),
+                docker,
+                &[]
+            ),
+            Body::Ports(vec![
+                port_row(3000, 80, false, false, "appPort 3000:80"),
+                port_row(3001, 80, false, false, "appPort 3001:80"),
+            ])
+        );
+    }
+
+    #[test]
+    fn only_port_bodies_have_counts() {
+        assert_eq!(port_counts(&empty("No ports", "")), None);
     }
 }

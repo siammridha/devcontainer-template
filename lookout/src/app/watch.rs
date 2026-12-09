@@ -21,7 +21,8 @@ struct Context {
 
 const SINCE_NOW: u64 = u64::MAX;
 const FILE_EVENTS: u32 = 0x10;
-const LATENCY: f64 = 1.0;
+// Batches come at most this often, so a burst longer than this arrives in several.
+const LATENCY: f64 = 0.25;
 
 #[link(name = "CoreServices", kind = "framework")]
 unsafe extern "C" {

@@ -2,16 +2,16 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
-    NSFont, NSFontWeightSemibold, NSLayoutYAxisAnchor, NSScrollView, NSTextAlignment, NSTextField,
-    NSView,
+    NSColor, NSFont, NSFontWeightSemibold, NSLayoutYAxisAnchor, NSScrollView, NSTextAlignment,
+    NSTextField, NSView,
 };
 use objc2_foundation::{NSRect, NSString};
 
-use lookout::lists::{Body, Primary, Row, Tag};
+use lookout::lists::{Body, PortRow, Primary, Row, Tag};
 
 use super::style::{
-    DIM, FlatButton, GREEN, INK, Kind, LINE, Panel, RED, TAG_GRAY, TILE, WIN, add, at_most, eq,
-    fill_width, hex, hex_alpha, panel, shrinks, size, symbol_view, text,
+    AMBER, DIM, FlatButton, GREEN, INK, Kind, LINE, Panel, RED, TAG_GRAY, TILE, WIN, add, at_most,
+    eq, fill_width, hex, hex_alpha, panel, shrinks, size, symbol_view, text,
 };
 
 const BAR_HEIGHT: f64 = 40.0;
@@ -99,67 +99,52 @@ pub fn build(
     eq(&doc.topAnchor(), &clip.topAnchor(), 0.0);
     fill_width(&doc, &clip);
 
-    match body {
-        Body::Rows(rows) => {
-            let mut bottom: Retained<NSLayoutYAxisAnchor> = doc.topAnchor();
-            for (i, row) in rows.iter().enumerate() {
-                let view = row_view(mtm, row, i, target);
-                add(&doc, &view);
-                eq(&view.topAnchor(), &bottom, 0.0);
-                fill_width(&view, &doc);
-                view.heightAnchor()
-                    .constraintEqualToConstant(ROW_HEIGHT)
-                    .setActive(true);
-                bottom = view.bottomAnchor();
-            }
-            let mut gap = 0.0;
-            if let Some(note) = note {
-                let label = text(mtm, note, NSFont::systemFontOfSize(12.0), DIM);
-                shrinks(&label);
-                add(&doc, &label);
-                eq(&label.topAnchor(), &bottom, 12.0);
-                eq(&label.leadingAnchor(), &doc.leadingAnchor(), 14.0);
-                at_most(&label.trailingAnchor(), &doc.trailingAnchor(), -14.0);
-                bottom = label.bottomAnchor();
-                gap = 12.0;
-            }
-            eq(&doc.bottomAnchor(), &bottom, gap);
+    let views: Vec<Retained<Panel>> = match body {
+        Body::Rows(rows) => rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| row_view(mtm, row, i, target))
+            .collect(),
+        Body::Ports(rows) => rows.iter().map(|row| port_view(mtm, row, target)).collect(),
+        Body::Empty(title, detail) => {
+            empty_view(mtm, &doc, title, detail);
+            return Retained::into_super(root);
         }
-        Body::Empty(title, detail) => empty_view(mtm, &doc, title, detail),
+    };
+    let mut bottom: Retained<NSLayoutYAxisAnchor> = doc.topAnchor();
+    for view in views {
+        add(&doc, &view);
+        eq(&view.topAnchor(), &bottom, 0.0);
+        fill_width(&view, &doc);
+        view.heightAnchor()
+            .constraintEqualToConstant(ROW_HEIGHT)
+            .setActive(true);
+        bottom = view.bottomAnchor();
     }
+    let mut gap = 0.0;
+    if let Some(note) = note {
+        let label = text(mtm, note, NSFont::systemFontOfSize(12.0), DIM);
+        shrinks(&label);
+        add(&doc, &label);
+        eq(&label.topAnchor(), &bottom, 12.0);
+        eq(&label.leadingAnchor(), &doc.leadingAnchor(), 14.0);
+        at_most(&label.trailingAnchor(), &doc.trailingAnchor(), -14.0);
+        bottom = label.bottomAnchor();
+        gap = 12.0;
+    }
+    eq(&doc.bottomAnchor(), &bottom, gap);
     Retained::into_super(root)
 }
 
 fn row_view(mtm: MainThreadMarker, row: &Row, index: usize, target: &AnyObject) -> Retained<Panel> {
     let view = panel(mtm, None, 0.0);
 
-    let tile = panel(mtm, Some(hex(TILE)), 8.0);
-    add(&view, &tile);
-    size(&tile, 30.0, 30.0);
-    eq(&tile.leadingAnchor(), &view.leadingAnchor(), 14.0);
-    eq(&tile.centerYAnchor(), &view.topAnchor(), ROW_MIDDLE);
-    let image = symbol_view(mtm, row.symbol, DIM, 18.0, 30.0);
-    add(&tile, &image);
-    eq(&image.centerXAnchor(), &tile.centerXAnchor(), 0.0);
-    eq(&image.centerYAnchor(), &tile.centerYAnchor(), 0.0);
-
     let dot = match row.tag {
         Tag::Open | Tag::Detached | Tag::Running => Some(GREEN),
         Tag::Exited => Some(RED),
         Tag::Stopped => None,
     };
-    if let Some(color) = dot {
-        let ring = panel(mtm, Some(hex(WIN)), 6.5);
-        add(&view, &ring);
-        size(&ring, 13.0, 13.0);
-        eq(&ring.trailingAnchor(), &tile.trailingAnchor(), 5.0);
-        eq(&ring.bottomAnchor(), &tile.bottomAnchor(), 5.0);
-        let inner = panel(mtm, Some(hex(color)), 4.5);
-        add(&ring, &inner);
-        size(&inner, 9.0, 9.0);
-        eq(&inner.centerXAnchor(), &ring.centerXAnchor(), 0.0);
-        eq(&inner.centerYAnchor(), &ring.centerYAnchor(), 0.0);
-    }
+    let tile = tile(mtm, &view, row.symbol, dot);
 
     let mut buttons = vec![match row.primary {
         Primary::Open => FlatButton::new(
@@ -203,58 +188,149 @@ fn row_view(mtm: MainThreadMarker, row: &Row, index: usize, target: &AnyObject) 
             Some(target),
         ));
     }
+    let (fill, color) = match row.tag {
+        Tag::Open | Tag::Running => (hex_alpha(GREEN, 0.18), GREEN),
+        Tag::Exited => (hex_alpha(RED, 0.18), RED),
+        Tag::Detached | Tag::Stopped => (hex(TAG_GRAY), DIM),
+    };
+    let tag = pill(mtm, row.tag.text(), fill, color);
+    let after: [(&NSView, f64); 1] = [(&tag, 8.0)];
+    lines(mtm, &view, &tile, &buttons, &row.name, &after, &row.cmd);
+    view
+}
+
+fn port_view(mtm: MainThreadMarker, row: &PortRow, target: &AnyObject) -> Retained<Panel> {
+    let view = panel(mtm, None, 0.0);
+    let tile = tile(mtm, &view, "globe", row.listening.then_some(GREEN));
+    let host = usize::from(row.host);
+    let buttons = [
+        FlatButton::new(
+            mtm,
+            Kind::Icon("doc.on.doc"),
+            "Copy URL",
+            sel!(copyURL:),
+            host,
+            Some(target),
+        ),
+        FlatButton::new(
+            mtm,
+            Kind::Icon("arrow.up.right.square"),
+            "Open in browser",
+            sel!(openURL:),
+            host,
+            Some(target),
+        ),
+    ];
+    let tag = if row.listening {
+        pill(mtm, "listening", hex_alpha(GREEN, 0.18), GREEN)
+    } else {
+        pill(mtm, "not listening", hex(TAG_GRAY), DIM)
+    };
+    let name = format!("localhost:{}", row.host);
+    if row.remapped {
+        let remap = text(
+            mtm,
+            &format!("→ :{} in container", row.container),
+            NSFont::monospacedSystemFontOfSize_weight(11.0, 0.0),
+            AMBER,
+        );
+        let after: [(&NSView, f64); 2] = [(&remap, 10.0), (&tag, 8.0)];
+        lines(mtm, &view, &tile, &buttons, &name, &after, &row.line);
+    } else {
+        let after: [(&NSView, f64); 1] = [(&tag, 8.0)];
+        lines(mtm, &view, &tile, &buttons, &name, &after, &row.line);
+    }
+    view
+}
+
+fn tile(mtm: MainThreadMarker, view: &Panel, symbol: &str, dot: Option<u32>) -> Retained<Panel> {
+    let tile = panel(mtm, Some(hex(TILE)), 8.0);
+    add(view, &tile);
+    size(&tile, 30.0, 30.0);
+    eq(&tile.leadingAnchor(), &view.leadingAnchor(), 14.0);
+    eq(&tile.centerYAnchor(), &view.topAnchor(), ROW_MIDDLE);
+    let image = symbol_view(mtm, symbol, DIM, 18.0, 30.0);
+    add(&tile, &image);
+    eq(&image.centerXAnchor(), &tile.centerXAnchor(), 0.0);
+    eq(&image.centerYAnchor(), &tile.centerYAnchor(), 0.0);
+    if let Some(color) = dot {
+        let ring = panel(mtm, Some(hex(WIN)), 6.5);
+        add(view, &ring);
+        size(&ring, 13.0, 13.0);
+        eq(&ring.trailingAnchor(), &tile.trailingAnchor(), 5.0);
+        eq(&ring.bottomAnchor(), &tile.bottomAnchor(), 5.0);
+        let inner = panel(mtm, Some(hex(color)), 4.5);
+        add(&ring, &inner);
+        size(&inner, 9.0, 9.0);
+        eq(&inner.centerXAnchor(), &ring.centerXAnchor(), 0.0);
+        eq(&inner.centerYAnchor(), &ring.centerYAnchor(), 0.0);
+    }
+    tile
+}
+
+fn lines(
+    mtm: MainThreadMarker,
+    view: &Panel,
+    tile: &Panel,
+    buttons: &[Retained<FlatButton>],
+    name: &str,
+    after_name: &[(&NSView, f64)],
+    cmd: &str,
+) {
     let mut trailing = view.trailingAnchor();
     let mut gap = 14.0;
     for button in buttons.iter().rev() {
-        add(&view, button);
+        add(view, button);
         eq(&trailing, &button.trailingAnchor(), gap);
         eq(&button.centerYAnchor(), &view.topAnchor(), ROW_MIDDLE);
         trailing = button.leadingAnchor();
         gap = 4.0;
     }
 
-    let name = text(mtm, &row.name, NSFont::boldSystemFontOfSize(14.0), INK);
+    let name = text(mtm, name, NSFont::boldSystemFontOfSize(14.0), INK);
     shrinks(&name);
-    add(&view, &name);
+    add(view, &name);
     eq(&name.leadingAnchor(), &tile.trailingAnchor(), 12.0);
     eq(&name.centerYAnchor(), &view.topAnchor(), 22.0);
 
-    let tag = tag_view(mtm, row.tag);
-    add(&view, &tag);
-    eq(&tag.leadingAnchor(), &name.trailingAnchor(), 8.0);
-    eq(&tag.centerYAnchor(), &name.centerYAnchor(), 0.0);
-    at_most(&tag.trailingAnchor(), &trailing, -12.0);
+    let mut after = name.trailingAnchor();
+    for &(part, gap) in after_name {
+        add(view, part);
+        eq(&part.leadingAnchor(), &after, gap);
+        eq(&part.centerYAnchor(), &name.centerYAnchor(), 0.0);
+        after = part.trailingAnchor();
+    }
+    at_most(&after, &trailing, -12.0);
 
     let cmd = text(
         mtm,
-        &row.cmd,
+        cmd,
         NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0),
         DIM,
     );
     shrinks(&cmd);
-    add(&view, &cmd);
+    add(view, &cmd);
     eq(&cmd.leadingAnchor(), &name.leadingAnchor(), 0.0);
     eq(&cmd.centerYAnchor(), &view.topAnchor(), 40.5);
     at_most(&cmd.trailingAnchor(), &trailing, -12.0);
 
     let line = panel(mtm, Some(hex(LINE)), 0.0);
-    add(&view, &line);
-    fill_width(&line, &view);
+    add(view, &line);
+    fill_width(&line, view);
     eq(&line.bottomAnchor(), &view.bottomAnchor(), 0.0);
     line.heightAnchor()
         .constraintEqualToConstant(1.0)
         .setActive(true);
-    view
 }
 
-fn tag_view(mtm: MainThreadMarker, tag: Tag) -> Retained<Panel> {
-    let (fill, color) = match tag {
-        Tag::Open | Tag::Running => (hex_alpha(GREEN, 0.18), GREEN),
-        Tag::Exited => (hex_alpha(RED, 0.18), RED),
-        Tag::Detached | Tag::Stopped => (hex(TAG_GRAY), DIM),
-    };
+fn pill(
+    mtm: MainThreadMarker,
+    label: &str,
+    fill: Retained<NSColor>,
+    color: u32,
+) -> Retained<Panel> {
     let pill = panel(mtm, Some(fill), 9.0);
-    let label = text(mtm, tag.text(), NSFont::systemFontOfSize(11.0), color);
+    let label = text(mtm, label, NSFont::systemFontOfSize(11.0), color);
     add(&pill, &label);
     pill.heightAnchor()
         .constraintEqualToConstant(18.0)

@@ -8,21 +8,25 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel}
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSBackingStoreType, NSControl, NSControlSize, NSFont, NSFontWeightBold, NSFontWeightSemibold,
-    NSImageView, NSLayoutConstraint, NSProgressIndicator, NSProgressIndicatorStyle, NSScreen,
-    NSTableView, NSTextField, NSView, NSVisualEffectMaterial, NSVisualEffectView, NSWindow,
-    NSWindowDelegate, NSWindowStyleMask,
+    NSImageView, NSLayoutConstraint, NSPasteboard, NSPasteboardTypeString, NSProgressIndicator,
+    NSProgressIndicatorStyle, NSScreen, NSTableView, NSTextField, NSView, NSVisualEffectMaterial,
+    NSVisualEffectView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
 };
-use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize, NSString, ns_string};
+use objc2_foundation::{
+    NSNotification, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL, ns_string,
+};
 
+use lookout::config;
 use lookout::container::{
-    Cmd, Output, State, Toggle, kiri_status_cmd, kiri_stopped, last_lines, parse_state,
-    rebuild_cmd, start_cmd, start_kiri_cmd, state_cmd, stop_cmd,
+    Cmd, Output, State, Toggle, add_stopped_ports, kiri_status_cmd, kiri_stopped, last_lines,
+    listening_cmd, parse_containers, parse_listening, parse_state, port_free, start_kiri_cmd,
+    start_stopped, state_cmd, stop_cmd, up,
 };
 use lookout::git::{self, Repo};
 use lookout::history;
 use lookout::lists::{
-    Body, Row, Tag, claude_running, is_claude, open_command, sessions_body, shown_command,
-    tasks_body,
+    Body, Ports, Row, Tag, claude_running, is_claude, open_command, port_counts, ports_body,
+    sessions_body, shown_command, tasks_body,
 };
 use lookout::projects::Project;
 use lookout::refresh::Throttle;
@@ -46,23 +50,29 @@ use super::{
 
 // Sidebar items and rail buttons are this far apart, so the icons line up either way.
 const NAV_PITCH: f64 = 40.0;
+// Must stay longer than the watcher's latency, or one burst still runs git twice.
+const QUIET: f64 = 0.5;
+// Files that never stop changing, such as a log, would otherwise hold git status back forever.
+const BURST_MAX: f64 = 2.0;
 const TASKS_FILE: &str = ".devcontainer/tasks.toml";
 const TASKS_NOTE: &str =
     "Started tasks run detached in abduco. Open one to attach a terminal window.";
+const PORTS_NOTE: &str = "Ports come from appPort in devcontainer.json. When another open project already publishes the same port, Lookout maps this one to the next free port on your Mac. The dev container CLI publishes them; it doesn't auto-forward like VS Code.";
 
-const VIEWS: [(&str, &str, u8); 6] = [
-    ("Files", "folder", 3),
-    ("Changes", "arrow.triangle.branch", 3),
-    ("History", "clock", 5),
-    ("Sessions", "terminal", 2),
-    ("Tasks", "play", 2),
-    ("Ports", "globe", 6),
+const VIEWS: [(&str, &str); 6] = [
+    ("Files", "folder"),
+    ("Changes", "arrow.triangle.branch"),
+    ("History", "clock"),
+    ("Sessions", "terminal"),
+    ("Tasks", "play"),
+    ("Ports", "globe"),
 ];
 const FILES: usize = 0;
 const CHANGES: usize = 1;
 const HISTORY: usize = 2;
 const SESSIONS: usize = 3;
 const TASKS: usize = 4;
+const PORTS: usize = 5;
 const SIDEBAR_WIDTH: f64 = 196.0;
 // Keep the order: `syncAction:` reads a button's index as Pull, Push, Fetch.
 const SYNC_BUTTONS: [(&str, &str); 3] = [
@@ -123,6 +133,7 @@ pub struct Ivars {
     shown: RefCell<Option<(&'static str, Option<Button>, Body)>>,
     sessions: RefCell<Option<Sessions>>,
     tasks: RefCell<Result<Vec<Task>, String>>,
+    ports: RefCell<Option<Ports>>,
     state: RefCell<Option<State>>,
     doing: Cell<Option<&'static str>>,
     reading: Cell<bool>,
@@ -141,6 +152,10 @@ pub struct Ivars {
     counted: Cell<bool>,
     closed: Cell<bool>,
     watcher: RefCell<Option<Watcher>>,
+    /// Restarted by each file event, so a burst of edits runs one `git status` after it ends.
+    quiet: RefCell<Option<Retained<NSTimer>>>,
+    /// When the first file event of the current burst came.
+    burst_start: Cell<Option<Instant>>,
     /// `None` while nothing is watched, so a failed start is tried again on the next read.
     watched_git_dir: RefCell<Option<Option<PathBuf>>>,
 }
@@ -170,11 +185,22 @@ define_class!(
             ivars.window.setDelegate(None);
             ivars.closed.set(true);
             ivars.watcher.take();
+            // A scheduled timer keeps its target alive until it fires.
+            if let Some(timer) = ivars.quiet.take() {
+                timer.invalidate();
+            }
             super::project_window_closed(&ivars.project.path);
         }
     }
 
     impl ProjectWindow {
+        #[unsafe(method(filesQuiet:))]
+        fn files_quiet(&self, _timer: &NSTimer) {
+            self.ivars().quiet.take();
+            self.ivars().burst_start.take();
+            self.files_settled();
+        }
+
         #[unsafe(method(refresh:))]
         fn refresh_action(&self, _sender: Option<&AnyObject>) {
             self.refresh(false);
@@ -186,18 +212,46 @@ define_class!(
                 return;
             };
             match (state.toggle(), state) {
-                (Toggle::Stop, State::Running { id }) => self.run_action("stopping…", stop_cmd(&id)),
-                (Toggle::Start, _) => {
-                    self.run_action("starting…", start_cmd(&self.ivars().project.path))
+                (Toggle::Stop, State::Running { id }) => {
+                    self.run_action("stopping…", move || stop_cmd(&id).run())
                 }
-                (Toggle::StartKiri, _) => self.run_action("starting Kiri…", start_kiri_cmd()),
+                (Toggle::Start, State::Stopped { .. }) => {
+                    let path = self.ivars().project.path.clone();
+                    self.run_action("starting…", move || start_stopped(&path))
+                }
+                (Toggle::Start, _) => {
+                    let path = self.ivars().project.path.clone();
+                    self.run_action("starting…", move || up(&path, false))
+                }
+                (Toggle::StartKiri, _) => {
+                    self.run_action("starting Kiri…", || start_kiri_cmd().run())
+                }
                 _ => {}
             }
         }
 
         #[unsafe(method(rebuildContainer:))]
         fn rebuild_container(&self, _sender: Option<&AnyObject>) {
-            self.run_action("rebuilding…", rebuild_cmd(&self.ivars().project.path));
+            let path = self.ivars().project.path.clone();
+            self.run_action("rebuilding…", move || up(&path, true));
+        }
+
+        #[unsafe(method(copyURL:))]
+        fn copy_url(&self, sender: Option<&NSControl>) {
+            let Some(url) = sender.map(|s| port_url(s.tag())) else {
+                return;
+            };
+            let board = NSPasteboard::generalPasteboard();
+            board.clearContents();
+            board.setString_forType(&NSString::from_str(&url), unsafe { NSPasteboardTypeString });
+        }
+
+        #[unsafe(method(openURL:))]
+        fn open_url(&self, sender: Option<&NSControl>) {
+            let url = sender.and_then(|s| NSURL::URLWithString(&NSString::from_str(&port_url(s.tag()))));
+            if let Some(url) = url {
+                NSWorkspace::sharedWorkspace().openURL(&url);
+            }
         }
 
         #[unsafe(method(newTerminal:))]
@@ -466,7 +520,7 @@ impl ProjectWindow {
         let nav: Vec<NavItem> = VIEWS
             .iter()
             .enumerate()
-            .map(|(i, (title, symbol, _))| {
+            .map(|(i, (title, symbol))| {
                 let row = RowControl::new(mtm, 0.07, 6.0, Some(sel!(selectView:)), None, i, None);
                 add(&sidebar, &row);
                 eq(&row.topAnchor(), &top, gap);
@@ -483,11 +537,12 @@ impl ProjectWindow {
                 add(&row, &name);
                 eq(&name.leadingAnchor(), &icon.trailingAnchor(), 7.0);
                 eq(&name.centerYAnchor(), &row.centerYAnchor(), 0.0);
-                let badge = matches!(i, CHANGES | SESSIONS | TASKS).then(|| {
+                let badge = matches!(i, CHANGES | SESSIONS | TASKS | PORTS).then(|| {
                     let font = NSFont::monospacedSystemFontOfSize_weight(11.0, unsafe {
                         NSFontWeightSemibold
                     });
-                    Badge::new(mtm, font, INK, BUTTON_FILL, 6.0)
+                    let color = if i == PORTS { DIM } else { INK };
+                    Badge::new(mtm, font, color, BUTTON_FILL, 6.0)
                 });
                 match &badge {
                     Some(badge) => {
@@ -550,21 +605,21 @@ impl ProjectWindow {
         let rail_views: Vec<_> = VIEWS
             .iter()
             .enumerate()
-            .map(|(i, (title, symbol, _))| {
+            .map(|(i, (title, symbol))| {
                 let (button, icon) = rail_button(sel!(selectView:), i, symbol, title);
                 if i != TASKS {
                     eq(&button.topAnchor(), &top, gap);
                 }
                 top = button.bottomAnchor();
                 gap = NAV_PITCH - 34.0;
-                let badge = matches!(i, CHANGES | SESSIONS | TASKS).then(|| {
+                let badge = matches!(i, CHANGES | SESSIONS | TASKS | PORTS).then(|| {
                     let font = NSFont::monospacedSystemFontOfSize_weight(10.0, unsafe {
                         NSFontWeightBold
                     });
-                    let badge = if i == CHANGES {
-                        Badge::new(mtm, font, BADGE_INK, AMBER, 3.0)
-                    } else {
-                        Badge::new(mtm, font, INK, BADGE_GRAY, 3.0)
+                    let badge = match i {
+                        CHANGES => Badge::new(mtm, font, BADGE_INK, AMBER, 3.0),
+                        PORTS => Badge::new(mtm, font, WHITE, GREEN, 3.0),
+                        _ => Badge::new(mtm, font, INK, BADGE_GRAY, 3.0),
                     };
                     add(&button, &badge.pill);
                     eq(&badge.pill.topAnchor(), &button.topAnchor(), 1.0);
@@ -713,6 +768,7 @@ impl ProjectWindow {
             shown: RefCell::new(None),
             sessions: RefCell::new(None),
             tasks: RefCell::new(Ok(Vec::new())),
+            ports: RefCell::new(None),
             state: RefCell::new(None),
             doing: Cell::new(None),
             reading: Cell::new(false),
@@ -730,6 +786,8 @@ impl ProjectWindow {
             counted: Cell::new(false),
             closed: Cell::new(false),
             watcher: RefCell::new(None),
+            quiet: RefCell::new(None),
+            burst_start: Cell::new(None),
             watched_git_dir: RefCell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -753,7 +811,6 @@ impl ProjectWindow {
         this.apply_footer();
         ivars.window.setContentMinSize(NSSize::new(660.0, 360.0));
         ivars.window.setContentMaxSize(NSSize::new(660.0, f64::MAX));
-        ivars.window.center();
         this
     }
 
@@ -776,6 +833,10 @@ impl ProjectWindow {
         if matches!(index, CHANGES | HISTORY) && repo_read && !ivars.counted.get() {
             self.read_git();
         }
+    }
+
+    pub fn window(&self) -> &NSWindow {
+        &self.ivars().window
     }
 
     pub fn show(&self) {
@@ -801,24 +862,59 @@ impl ProjectWindow {
         self.read_git();
         ivars.reading.set(true);
         let path = ivars.project.path.clone();
+        // Binding a port to test it can make a container starting on that port fail.
+        let probe_ports = !super::actions_running();
         in_background(
             self,
             self.mtm(),
             move || {
                 let tasks = tasks::load(&path);
+                let app = config::read(&path).map(|c| config::app_ports(&c));
                 let kiri = kiri_status_cmd().run();
                 if kiri_stopped(kiri.ok, &kiri.stdout) {
-                    return (State::KiriDown, kiri.stderr, None, tasks);
+                    let ports = Ports {
+                        app,
+                        containers: Vec::new(),
+                        listening: Vec::new(),
+                        busy: Some(Vec::new()),
+                    };
+                    return (State::KiriDown, kiri.stderr, None, tasks, ports);
                 }
-                let out = state_cmd(&path).run();
-                let state = parse_state(out.ok, &out.stdout);
-                let sessions = matches!(state, State::Running { .. }).then(|| {
+                let out = state_cmd().run();
+                let mut containers = parse_containers(&out.stdout);
+                let state = parse_state(out.ok, &containers, &path);
+                let running = match &state {
+                    State::Running { id } => Some(id.as_str()),
+                    _ => None,
+                };
+                let sessions = running.map(|_| {
                     let list = sessions::list_cmd(&path).run();
                     sessions::parse_list(list.ok, &list.stdout, &list.stderr)
                 });
-                (state, out.stderr, sessions, tasks)
+                let app_hosts: Vec<u16> = app
+                    .as_ref()
+                    .map(|a| a.iter().map(|p| p.host).collect())
+                    .unwrap_or_default();
+                let listening = match running {
+                    Some(id) if !app_hosts.is_empty() => {
+                        parse_listening(&listening_cmd(id).run().stdout)
+                    }
+                    _ => Vec::new(),
+                };
+                if !app_hosts.is_empty() {
+                    add_stopped_ports(&mut containers, &path);
+                }
+                let busy =
+                    probe_ports.then(|| app_hosts.into_iter().filter(|&h| !port_free(h)).collect());
+                let ports = Ports {
+                    app,
+                    containers,
+                    listening,
+                    busy,
+                };
+                (state, out.stderr, sessions, tasks, ports)
             },
-            |this, (state, stderr, sessions, tasks)| {
+            |this, (state, stderr, sessions, tasks, ports)| {
                 let ivars = this.ivars();
                 ivars.reading.set(false);
                 // A read that started before an action finished shows the old state.
@@ -832,6 +928,11 @@ impl ProjectWindow {
                 *ivars.state.borrow_mut() = Some(state);
                 *ivars.sessions.borrow_mut() = sessions;
                 *ivars.tasks.borrow_mut() = tasks;
+                let mut ports = ports;
+                if ports.busy.is_none() {
+                    ports.busy = ivars.ports.borrow().as_ref().and_then(|p| p.busy.clone());
+                }
+                *ivars.ports.borrow_mut() = Some(ports);
                 this.apply_state();
                 this.apply_badges();
                 this.apply_footer();
@@ -917,6 +1018,30 @@ impl ProjectWindow {
 
     fn files_changed(&self) {
         let ivars = self.ivars();
+        if let Some(timer) = ivars.quiet.take() {
+            timer.invalidate();
+        }
+        let start = ivars.burst_start.get().unwrap_or_else(Instant::now);
+        ivars.burst_start.set(Some(start));
+        if start.elapsed().as_secs_f64() >= BURST_MAX {
+            ivars.burst_start.take();
+            self.files_settled();
+            return;
+        }
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                QUIET,
+                self,
+                sel!(filesQuiet:),
+                None,
+                false,
+            )
+        };
+        ivars.quiet.replace(Some(timer));
+    }
+
+    fn files_settled(&self) {
+        let ivars = self.ivars();
         let git_dir = ivars.watched_git_dir.borrow().clone().flatten();
         file_windows_changed(&ivars.project.path, git_dir);
         let not_repo = matches!(*ivars.repo.borrow(), Some(None));
@@ -965,6 +1090,39 @@ impl ProjectWindow {
         }
         let tip = format!("Sessions ({})", counts.sessions);
         ivars.rail_views[SESSIONS]
+            .button
+            .setToolTip(Some(&NSString::from_str(&tip)));
+        self.apply_port_badges();
+    }
+
+    fn apply_port_badges(&self) {
+        let ivars = self.ivars();
+        let body = ports_body(ivars.ports.borrow().as_ref(), &ivars.project.path);
+        let counts = port_counts(&body).filter(|&(_, total)| total > 0);
+        let any = counts.is_some_and(|(listening, _)| listening > 0);
+        if let Some(badge) = &ivars.nav[PORTS].badge {
+            let (color, fill) = if any {
+                (GREEN, hex_alpha(GREEN, 0.22))
+            } else {
+                (DIM, hex(BUTTON_FILL))
+            };
+            badge.set_colors(color, fill);
+            badge.set_text(counts.map(|(l, t)| format!("{l}/{t}")).as_deref());
+        }
+        if let Some(badge) = &ivars.rail_views[PORTS].badge {
+            let (color, fill) = if any {
+                (WHITE, hex(GREEN))
+            } else {
+                (INK, hex(BADGE_GRAY))
+            };
+            badge.set_colors(color, fill);
+            badge.set(counts.map(|(listening, _)| listening));
+        }
+        let tip = match counts {
+            Some((listening, total)) => format!("Ports: {listening} of {total} listening"),
+            None => "Ports".to_string(),
+        };
+        ivars.rail_views[PORTS]
             .button
             .setToolTip(Some(&NSString::from_str(&tip)));
     }
@@ -1042,31 +1200,28 @@ impl ProjectWindow {
         );
     }
 
-    fn run_action(&self, doing: &'static str, cmd: Cmd) {
+    fn run_action(&self, doing: &'static str, work: impl FnOnce() -> Output + Send + 'static) {
         let ivars = self.ivars();
         if ivars.doing.get().is_some() {
             return;
         }
         ivars.doing.set(Some(doing));
+        super::action_started();
         self.show_error(None);
         self.apply_state();
-        in_background(
-            self,
-            self.mtm(),
-            move || cmd.run(),
-            |this, out: Output| {
-                this.ivars().doing.set(None);
-                if !out.ok {
-                    let text = if out.stderr.trim().is_empty() {
-                        &out.stdout
-                    } else {
-                        &out.stderr
-                    };
-                    this.show_error(Some(&last_lines(text, 5)));
-                }
-                this.refresh(true);
-            },
-        );
+        in_background(self, self.mtm(), work, |this, out: Output| {
+            super::action_finished();
+            this.ivars().doing.set(None);
+            if !out.ok {
+                let text = if out.stderr.trim().is_empty() {
+                    &out.stdout
+                } else {
+                    &out.stderr
+                };
+                this.show_error(Some(&last_lines(text, 5)));
+            }
+            this.refresh(true);
+        });
     }
 
     fn apply_state(&self) {
@@ -1165,7 +1320,7 @@ impl ProjectWindow {
     fn show_selected_view(&self) {
         let ivars = self.ivars();
         let index = ivars.selected.get();
-        let (name, _, milestone) = VIEWS[index];
+        let (name, _) = VIEWS[index];
         let running = matches!(*ivars.state.borrow(), Some(State::Running { .. }));
         let sessions = ivars.sessions.borrow();
         let tasks = ivars.tasks.borrow();
@@ -1197,10 +1352,7 @@ impl ProjectWindow {
                 |name| terminal_open(path, name),
             ),
             "Tasks" => tasks_body(running, sessions.as_ref(), &tasks),
-            _ => Body::Empty(
-                "Not built yet".to_string(),
-                format!("{name} comes in milestone {milestone}."),
-            ),
+            _ => ports_body(ivars.ports.borrow().as_ref(), path),
         };
         self.show_list(name, button, body);
     }
@@ -1216,12 +1368,16 @@ impl ProjectWindow {
         ivars.shown.replace(Some(shown));
         ivars.file_list.take();
         ivars.history.take();
-        let note = (name == "Tasks" && matches!(body, Body::Rows(_))).then_some(TASKS_NOTE);
+        let note = match (name, &body) {
+            ("Tasks", Body::Rows(_)) => Some(TASKS_NOTE),
+            ("Ports", Body::Ports(_)) => Some(PORTS_NOTE),
+            _ => None,
+        };
         let list = list_view::build(self.mtm(), name, button, &body, note, self);
         self.replace_list(list);
         *ivars.rows.borrow_mut() = match body {
             Body::Rows(rows) => rows,
-            Body::Empty(..) => Vec::new(),
+            Body::Ports(_) | Body::Empty(..) => Vec::new(),
         };
     }
 
@@ -1336,6 +1492,10 @@ impl ProjectWindow {
         fill(&list, &ivars.detail_box);
         *ivars.list.borrow_mut() = Some(list);
     }
+}
+
+fn port_url(port: isize) -> String {
+    format!("http://localhost:{port}")
 }
 
 fn swap(on: &NSLayoutConstraint, off: &NSLayoutConstraint, first: bool) {

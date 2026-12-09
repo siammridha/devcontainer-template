@@ -1,5 +1,8 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::config;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cmd {
@@ -96,19 +99,171 @@ impl State {
     }
 }
 
-pub fn state_cmd(workspace: &Path) -> Cmd {
-    let filter = format!("label=devcontainer.local_folder={}", workspace.display());
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Container {
+    pub id: String,
+    pub state: String,
+    pub folder: String,
+    pub ports: Vec<(u16, u16)>,
+}
+
+impl Container {
+    pub fn live(&self) -> bool {
+        matches!(self.state.as_str(), "running" | "paused" | "restarting")
+    }
+
+    fn is_for(&self, workspace: &Path) -> bool {
+        Path::new(&self.folder) == workspace
+    }
+
+    fn name(&self) -> Option<String> {
+        let name = Path::new(&self.folder).file_name()?;
+        Some(name.to_string_lossy().into_owned())
+    }
+}
+
+pub fn state_cmd() -> Cmd {
     Cmd::new(
         "docker",
         &[
             "ps",
             "-a",
-            "--filter",
-            &filter,
             "--format",
-            "{{.ID}} {{.State}}",
+            "{{.ID}}\t{{.State}}\t{{.Label \"devcontainer.local_folder\"}}\t{{.Ports}}",
         ],
     )
+}
+
+pub fn parse_containers(stdout: &str) -> Vec<Container> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let id = fields.next()?.trim();
+            let state = fields.next()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            Some(Container {
+                id: id.to_string(),
+                state: state.to_string(),
+                folder: fields.next().unwrap_or("").to_string(),
+                ports: parse_ports(fields.next().unwrap_or("")),
+            })
+        })
+        .collect()
+}
+
+pub fn parse_ports(text: &str) -> Vec<(u16, u16)> {
+    let mut pairs = Vec::new();
+    for entry in text.split(',') {
+        let Some((host, container)) = entry.trim().split_once("->") else {
+            continue;
+        };
+        let host = host.rsplit(':').next().unwrap_or("");
+        let (container, protocol) = container.split_once('/').unwrap_or((container, "tcp"));
+        if protocol != "tcp" {
+            continue;
+        }
+        let range = |text: &str| -> Option<(u16, u16)> {
+            match text.split_once('-') {
+                Some((a, b)) => Some((a.parse().ok()?, b.parse().ok()?)),
+                None => text.parse().ok().map(|p| (p, p)),
+            }
+        };
+        let (Some((h0, h1)), Some((c0, _))) = (range(host), range(container)) else {
+            continue;
+        };
+        for (i, h) in (h0..=h1).enumerate() {
+            let pair = (h, c0.saturating_add(i as u16));
+            if !pairs.contains(&pair) {
+                pairs.push(pair);
+            }
+        }
+    }
+    pairs
+}
+
+pub fn own_container<'a>(containers: &'a [Container], workspace: &Path) -> Option<&'a Container> {
+    let mine = || containers.iter().filter(|c| c.is_for(workspace));
+    mine().find(|c| c.live()).or_else(|| mine().next())
+}
+
+pub fn published_by_others(containers: &[Container], workspace: &Path) -> Vec<u16> {
+    containers
+        .iter()
+        .filter(|c| c.live() && !c.is_for(workspace))
+        .flat_map(|c| c.ports.iter().map(|&(host, _)| host))
+        .collect()
+}
+
+pub fn owner(containers: &[Container], workspace: &Path, host: u16) -> Option<String> {
+    containers
+        .iter()
+        .filter(|c| c.live() && !c.is_for(workspace))
+        .find(|c| c.ports.iter().any(|&(h, _)| h == host))?
+        .name()
+}
+
+pub fn bindings_cmd(id: &str) -> Cmd {
+    Cmd::new(
+        "docker",
+        &[
+            "inspect",
+            "--format",
+            "{{range $p, $b := .HostConfig.PortBindings}}{{range $b}}{{.HostPort}}->{{$p}},{{end}}{{end}}",
+            id,
+        ],
+    )
+}
+
+// docker ps shows no ports for a stopped container, so its bindings come from inspect.
+pub fn add_stopped_ports(containers: &mut [Container], workspace: &Path) {
+    if containers.iter().any(|c| c.is_for(workspace) && c.live()) {
+        return;
+    }
+    if let Some(c) = containers.iter_mut().find(|c| c.is_for(workspace)) {
+        c.ports = parse_ports(&bindings_cmd(&c.id).run().stdout);
+    }
+}
+
+pub fn listening_cmd(id: &str) -> Cmd {
+    Cmd::new(
+        "docker",
+        &[
+            "exec",
+            id,
+            "sh",
+            "-c",
+            "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null",
+        ],
+    )
+}
+
+pub fn parse_listening(stdout: &str) -> Vec<u16> {
+    let mut ports: Vec<u16> = stdout
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (local, state) = (fields.get(1)?, fields.get(3)?);
+            let (ip, port) = local.split_once(':')?;
+            if *state != "0A" || loopback(ip) {
+                return None;
+            }
+            u16::from_str_radix(port, 16).ok()
+        })
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+// Published ports can't reach a server bound to loopback inside the container.
+fn loopback(ip: &str) -> bool {
+    let v4 = |hex: &str| hex.len() == 8 && hex.ends_with("7F");
+    v4(ip)
+        || ip == "00000000000000000000000001000000"
+        || (ip.starts_with("0000000000000000FFFF0000") && v4(&ip[24..]))
 }
 
 pub fn kiri_status_cmd() -> Cmd {
@@ -123,20 +278,13 @@ pub fn kiri_stopped(status_ok: bool, stdout: &str) -> bool {
             .unwrap_or(true)
 }
 
-pub fn parse_state(docker_ok: bool, stdout: &str) -> State {
+pub fn parse_state(docker_ok: bool, containers: &[Container], workspace: &Path) -> State {
     if !docker_ok {
         return State::KiriDown;
     }
-    let containers: Vec<(&str, &str)> = stdout
-        .lines()
-        .filter_map(|line| line.trim().split_once(' '))
-        .collect();
-    let live = |state: &str| matches!(state, "running" | "paused" | "restarting");
-    if let Some((id, _)) = containers.iter().find(|(_, state)| live(state)) {
-        return State::Running { id: id.to_string() };
-    }
-    match containers.first() {
-        Some((id, _)) => State::Stopped { id: id.to_string() },
+    match own_container(containers, workspace) {
+        Some(c) if c.live() => State::Running { id: c.id.clone() },
+        Some(c) => State::Stopped { id: c.id.clone() },
         None => State::NotCreated,
     }
 }
@@ -160,6 +308,116 @@ pub fn rebuild_cmd(workspace: &Path) -> Cmd {
     )
 }
 
+pub fn up(workspace: &Path, rebuild: bool) -> Output {
+    let mut cmd = if rebuild {
+        rebuild_cmd(workspace)
+    } else {
+        start_cmd(workspace)
+    };
+    let Some(json) = remapped_config(workspace) else {
+        return cmd.run();
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let file = std::env::temp_dir().join(format!(
+        "lookout-override-{}-{nanos}.json",
+        std::process::id()
+    ));
+    if let Err(e) = std::fs::write(&file, json) {
+        return Output {
+            ok: false,
+            stdout: String::new(),
+            stderr: format!("{}: {e}", file.display()),
+        };
+    }
+    cmd.args.extend([
+        "--override-config".to_string(),
+        file.to_string_lossy().into_owned(),
+    ]);
+    let out = cmd.run();
+    let _ = std::fs::remove_file(&file);
+    out
+}
+
+fn remapped_config(workspace: &Path) -> Option<String> {
+    let config = config::read(workspace).ok()?;
+    let ports = config::app_ports(&config);
+    if ports.is_empty() {
+        return None;
+    }
+    let out = state_cmd().run();
+    if !out.ok {
+        return None;
+    }
+    let containers = parse_containers(&out.stdout);
+    let hosts = config::remap(&ports, taken(&containers, workspace, port_free));
+    let moved = hosts.iter().zip(&ports).any(|(&h, p)| h != p.host);
+    moved.then(|| config::with_hosts(&config, &hosts))
+}
+
+pub fn start_stopped(workspace: &Path) -> Output {
+    let mut out = start_cmd(workspace).run();
+    if out.ok {
+        return out;
+    }
+    let listed = state_cmd().run();
+    let mut containers = parse_containers(&listed.stdout);
+    add_stopped_ports(&mut containers, workspace);
+    let mut hosts: Vec<u16> = own_container(&containers, workspace)
+        .map(|c| c.ports.iter().map(|&(host, _)| host).collect())
+        .unwrap_or_default();
+    if hosts.is_empty() {
+        hosts = config::read(workspace)
+            .map(|c| config::app_ports(&c).iter().map(|p| p.host).collect())
+            .unwrap_or_default();
+    }
+    let taken = taken(&containers, workspace, port_free);
+    if let Some(clash) = clash_message(&hosts, &containers, workspace, taken) {
+        let text = if out.stderr.trim().is_empty() {
+            &out.stdout
+        } else {
+            &out.stderr
+        };
+        out.stderr = format!("{}\n{clash}", last_lines(text, 4));
+    }
+    out
+}
+
+// std sets SO_REUSEADDR, so on macOS a wildcard bind succeeds over a loopback-only listener.
+pub fn port_free(port: u16) -> bool {
+    ["0.0.0.0", "127.0.0.1", "::", "::1"].iter().all(|ip| {
+        std::net::TcpListener::bind((*ip, port))
+            .map_or_else(|e| e.kind() != std::io::ErrorKind::AddrInUse, |_| true)
+    })
+}
+
+fn taken(
+    containers: &[Container],
+    workspace: &Path,
+    bindable: impl Fn(u16) -> bool,
+) -> impl Fn(u16) -> bool {
+    let others = published_by_others(containers, workspace);
+    let ours: Vec<u16> = own_container(containers, workspace)
+        .filter(|c| c.live())
+        .map(|c| c.ports.iter().map(|&(host, _)| host).collect())
+        .unwrap_or_default();
+    move |port| others.contains(&port) || (!ours.contains(&port) && !bindable(port))
+}
+
+fn clash_message(
+    hosts: &[u16],
+    containers: &[Container],
+    workspace: &Path,
+    taken: impl Fn(u16) -> bool,
+) -> Option<String> {
+    let port = *hosts.iter().find(|&&h| taken(h))?;
+    let by = owner(containers, workspace, port).unwrap_or_else(|| "another app".to_string());
+    Some(format!(
+        "Port {port} is taken by {by}. Rebuild to move this project to a free port."
+    ))
+}
+
 pub fn stop_cmd(id: &str) -> Cmd {
     Cmd::new("docker", &["stop", id])
 }
@@ -177,37 +435,73 @@ pub fn last_lines(text: &str, n: usize) -> String {
 mod tests {
     use super::*;
 
+    fn list(text: &str) -> Vec<Container> {
+        parse_containers(text)
+    }
+
+    fn state(text: &str) -> State {
+        parse_state(true, &list(text), Path::new("/p/app"))
+    }
+
     #[test]
-    fn state_is_read_by_the_devcontainer_label() {
-        let cmd = state_cmd(Path::new("/p/my app"));
+    fn state_lists_every_container_with_its_folder_and_ports() {
+        let cmd = state_cmd();
         assert_eq!(cmd.program, "docker");
         assert_eq!(
             cmd.args,
             [
                 "ps",
                 "-a",
-                "--filter",
-                "label=devcontainer.local_folder=/p/my app",
                 "--format",
-                "{{.ID}} {{.State}}"
+                "{{.ID}}\t{{.State}}\t{{.Label \"devcontainer.local_folder\"}}\t{{.Ports}}"
             ]
         );
     }
 
     #[test]
+    fn containers_are_read_from_tab_separated_lines() {
+        let out = "aaa\trunning\t/p/my app\t0.0.0.0:18080->8080/tcp\nbbb\texited\t\t\n\n";
+        assert_eq!(
+            list(out),
+            [
+                Container {
+                    id: "aaa".into(),
+                    state: "running".into(),
+                    folder: "/p/my app".into(),
+                    ports: vec![(18080, 8080)],
+                },
+                Container {
+                    id: "bbb".into(),
+                    state: "exited".into(),
+                    folder: String::new(),
+                    ports: vec![],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn only_this_projects_containers_count_for_its_state() {
+        let out = "zzz\trunning\t/p/other\t\naaa\texited\t/p/app\t\n";
+        assert_eq!(state(out), State::Stopped { id: "aaa".into() });
+        assert_eq!(state("zzz\trunning\t/p/other\t\n"), State::NotCreated);
+        assert_eq!(state("zzz\trunning\t/p/app2\t\n"), State::NotCreated);
+    }
+
+    #[test]
     fn a_running_container_wins_over_stopped_ones() {
-        let out = "aaa exited\nbbb running\n";
-        assert_eq!(parse_state(true, out), State::Running { id: "bbb".into() });
+        let out = "aaa\texited\t/p/app\t\nbbb\trunning\t/p/app\t\n";
+        assert_eq!(state(out), State::Running { id: "bbb".into() });
     }
 
     #[test]
     fn paused_and_restarting_count_as_running_so_stop_works() {
         assert_eq!(
-            parse_state(true, "aaa paused\n"),
+            state("aaa\tpaused\t/p/app\t"),
             State::Running { id: "aaa".into() }
         );
         assert_eq!(
-            parse_state(true, "bbb restarting\n"),
+            state("bbb\trestarting\t/p/app\t"),
             State::Running { id: "bbb".into() }
         );
     }
@@ -215,19 +509,151 @@ mod tests {
     #[test]
     fn a_container_that_is_not_running_is_stopped() {
         assert_eq!(
-            parse_state(true, "aaa exited\n"),
+            state("aaa\texited\t/p/app\t"),
             State::Stopped { id: "aaa".into() }
         );
         assert_eq!(
-            parse_state(true, "ccc created\n"),
+            state("ccc\tcreated\t/p/app\t"),
             State::Stopped { id: "ccc".into() }
         );
     }
 
     #[test]
     fn no_container_is_not_created() {
-        assert_eq!(parse_state(true, ""), State::NotCreated);
-        assert_eq!(parse_state(true, "\n"), State::NotCreated);
+        assert_eq!(state(""), State::NotCreated);
+        assert_eq!(state("\n"), State::NotCreated);
+    }
+
+    #[test]
+    fn ports_text_is_read_once_per_mapping() {
+        assert_eq!(
+            parse_ports("0.0.0.0:18081->8080/tcp, :::18081->8080/tcp"),
+            [(18081, 8080)]
+        );
+        assert_eq!(
+            parse_ports("0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp, 0.0.0.0:4000->5000/tcp"),
+            [(3000, 3000), (4000, 5000)]
+        );
+        assert_eq!(
+            parse_ports("0.0.0.0:3000-3001->4000-4001/tcp"),
+            [(3000, 4000), (3001, 4001)]
+        );
+        assert_eq!(parse_ports("8080/tcp"), []);
+        assert_eq!(parse_ports(""), []);
+    }
+
+    #[test]
+    fn udp_ports_are_left_out() {
+        assert_eq!(
+            parse_ports("0.0.0.0:5353->5353/udp, 0.0.0.0:3000->3000/tcp"),
+            [(3000, 3000)]
+        );
+    }
+
+    #[test]
+    fn other_running_projects_own_their_published_ports() {
+        let out = "a\trunning\t/p/app\t0.0.0.0:18080->8080/tcp\n\
+                   b\trunning\t/p/fixture-b\t0.0.0.0:18081->8080/tcp\n\
+                   c\texited\t/p/old\t\n\
+                   d\trunning\t\t0.0.0.0:5432->5432/tcp\n";
+        let all = list(out);
+        let ws = Path::new("/p/app");
+        assert_eq!(published_by_others(&all, ws), [18081, 5432]);
+        assert_eq!(owner(&all, ws, 18081).as_deref(), Some("fixture-b"));
+        assert_eq!(owner(&all, ws, 18080), None);
+        assert_eq!(owner(&all, ws, 5432), None);
+        assert_eq!(own_container(&all, ws).map(|c| c.id.as_str()), Some("a"));
+    }
+
+    #[test]
+    fn taken_ports_skip_this_projects_own_container() {
+        let out = "a\trunning\t/p/app\t0.0.0.0:18080->8080/tcp\n\
+                   b\trunning\t/p/b\t0.0.0.0:18081->8080/tcp\n";
+        let all = list(out);
+        let taken = taken(&all, Path::new("/p/app"), |p| p != 18080 && p != 9000);
+        assert!(!taken(18080));
+        assert!(taken(18081));
+        assert!(taken(9000));
+        assert!(!taken(3000));
+    }
+
+    #[test]
+    fn a_stopped_containers_ports_still_count_as_taken() {
+        let mut all = list("a\texited\t/p/app\t\n");
+        all[0].ports = parse_ports("18081->8080/tcp,");
+        let taken = taken(&all, Path::new("/p/app"), |p| p != 18081);
+        assert!(taken(18081));
+    }
+
+    #[test]
+    fn stopped_bindings_come_from_inspect() {
+        assert_eq!(bindings_cmd("abc").args[0], "inspect");
+        assert_eq!(bindings_cmd("abc").args[3], "abc");
+        assert_eq!(
+            parse_ports("18081->8080/tcp,3000->3000/tcp,"),
+            [(18081, 8080), (3000, 3000)]
+        );
+        assert!(parse_ports("->8080/tcp,").is_empty());
+    }
+
+    #[test]
+    fn a_loopback_listener_makes_a_port_busy() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        assert!(!port_free(held.local_addr().unwrap().port()));
+    }
+
+    #[test]
+    fn a_clash_names_the_project_or_another_app() {
+        let all = list("b\trunning\t/p/fixture-b\t0.0.0.0:18080->8080/tcp\n");
+        let ws = Path::new("/p/app");
+        let ports = [18080];
+        assert_eq!(
+            clash_message(&ports, &all, ws, |p| p == 18080).as_deref(),
+            Some("Port 18080 is taken by fixture-b. Rebuild to move this project to a free port.")
+        );
+        assert_eq!(
+            clash_message(&ports, &[], ws, |p| p == 18080).as_deref(),
+            Some(
+                "Port 18080 is taken by another app. Rebuild to move this project to a free port."
+            )
+        );
+        assert_eq!(clash_message(&ports, &all, ws, |_| false), None);
+    }
+
+    #[test]
+    fn listening_ports_come_from_proc_net_tcp() {
+        assert_eq!(
+            listening_cmd("abc"),
+            Cmd::new(
+                "docker",
+                &[
+                    "exec",
+                    "abc",
+                    "sh",
+                    "-c",
+                    "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null"
+                ]
+            )
+        );
+        let out = "  sl  local_address rem_address   st tx_queue rx_queue\n\
+   0: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000\n\
+   1: 0100007F:0BB8 0100007F:D2F0 01 00000000:00000000 00:00000000\n\
+   2: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A\n\
+   3: 0100007F:0FA0 00000000:0000 0A 00000000:00000000 00:00000000\n\
+   4: 00000000000000000000000001000000:0BB8 00000000000000000000000000000000:0000 0A\n\
+   5: 0000000000000000FFFF00000100007F:0BB9 00000000000000000000000000000000:0000 0A\n\
+   6: 020011AC:1388 00000000:0000 0A 00000000:00000000 00:00000000\n";
+        assert_eq!(parse_listening(out), [5000, 8080]);
+        assert!(parse_listening("").is_empty());
+    }
+
+    #[test]
+    fn docker_failing_means_kiri_is_down() {
+        let all = list("aaa\trunning\t/p/app\t");
+        assert_eq!(
+            parse_state(false, &all, Path::new("/p/app")),
+            State::KiriDown
+        );
     }
 
     #[test]
@@ -246,11 +672,6 @@ mod tests {
         assert!(kiri_stopped(false, ""));
         assert!(kiri_stopped(true, "not json"));
         assert!(kiri_stopped(true, "{}"));
-    }
-
-    #[test]
-    fn docker_failing_means_kiri_is_down() {
-        assert_eq!(parse_state(false, "aaa running"), State::KiriDown);
     }
 
     #[test]
