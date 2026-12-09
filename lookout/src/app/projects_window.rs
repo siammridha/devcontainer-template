@@ -14,9 +14,9 @@ use lookout::projects::{self, PROJECT_COLORS, Project};
 
 use super::style::{
     DIM, FlatButton, INK, Kind, Panel, RowControl, add, app_icon, at_most, dot, dress, eq,
-    fill_width, height_of, icon, line, panel, shrinks, size, text,
+    fill_width, height_of, icon, line, panel, show_menu_image, shrinks, size, text,
 };
-use super::{alert, choose_folder, open_project, project_list, update_project_list};
+use super::{add_project, open_project, project_list, update_project_list};
 
 const ROW_HEIGHT: f64 = 56.0;
 
@@ -54,19 +54,7 @@ define_class!(
 
         #[unsafe(method(addProject:))]
         fn add_project(&self, _sender: Option<&AnyObject>) {
-            let mtm = self.mtm();
-            let Some(folder) = choose_folder(mtm, "Add") else {
-                return;
-            };
-            let mut error = None;
-            update_project_list(mtm, |list| {
-                if let Err(e) = projects::add(list, &folder) {
-                    error = Some(e);
-                }
-            });
-            if let Some(e) = error {
-                alert(mtm, "Could not add the project", &e);
-            }
+            add_project(self.mtm());
         }
 
         #[unsafe(method(showMore:))]
@@ -83,10 +71,7 @@ define_class!(
                 )
             };
             item.setImage(Some(&icon("trash", "Remove")));
-            // macOS 27 hides menu item images unless asked; NSMenuItemImageVisibilityVisible is 1.
-            if item.respondsToSelector(sel!(setPreferredImageVisibility:)) {
-                let _: () = unsafe { msg_send![&item, setPreferredImageVisibility: 1isize] };
-            }
+            show_menu_image(&item);
             item.setTag(button.tag());
             unsafe { item.setTarget(Some(self)) };
             menu.addItem(&item);

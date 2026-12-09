@@ -18,14 +18,15 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAppearance, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationDelegate, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel,
+    NSApplicationDelegate, NSEventModifierFlags, NSMenu, NSMenuDelegate, NSMenuItem,
+    NSModalResponseOK, NSOpenPanel, NSWindow,
 };
 use objc2_foundation::{NSNotification, NSPoint, NSSize, NSString, NSUserDefaults};
 
 use lookout::container::Cmd;
 use lookout::env::{child_path, login_shell_path};
 use lookout::git::Status;
-use lookout::projects::{self, Project};
+use lookout::projects::{self, PROJECT_COLORS, Project};
 
 use file_window::{FileWindow, View};
 use project_window::ProjectWindow;
@@ -41,10 +42,13 @@ struct State {
     projects: RefCell<Vec<Project>>,
     projects_window: RefCell<Option<Retained<ProjectsWindow>>>,
     project_windows: RefCell<HashMap<PathBuf, Retained<ProjectWindow>>>,
+    last_project_top_left: Cell<Option<NSPoint>>,
     terminal_windows: RefCell<HashMap<Key, Retained<TerminalWindow>>>,
     last_terminal_top_left: Cell<Option<NSPoint>>,
     file_windows: RefCell<HashMap<file_window::Key, Retained<FileWindow>>>,
     file_cascade: Cell<Option<(NSPoint, usize)>>,
+    /// Starts, stops and rebuilds running in any project window.
+    actions: Cell<usize>,
 }
 
 const CASCADE_STEP: f64 = 30.0;
@@ -80,10 +84,25 @@ define_class!(
         }
     }
 
+    unsafe impl NSMenuDelegate for Delegate {
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, menu: &NSMenu) {
+            list_windows(self.mtm(), menu);
+        }
+    }
+
     impl Delegate {
         #[unsafe(method(showProjects:))]
         fn show_projects_action(&self, _sender: Option<&AnyObject>) {
             show_projects(self.mtm());
+        }
+
+        #[unsafe(method(openProjectFolder:))]
+        fn open_project_folder(&self, _sender: Option<&AnyObject>) {
+            let mtm = self.mtm();
+            if let Some(project) = add_project(mtm) {
+                open_project(mtm, &project);
+            }
         }
 
         #[unsafe(method(changeListLocation:))]
@@ -142,8 +161,8 @@ pub fn run() {
     let delegate = Delegate::new(mtm);
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     let (bar, window_menu) = main_menu(mtm);
+    window_menu.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     app.setMainMenu(Some(&bar));
-    app.setWindowsMenu(Some(&window_menu));
 
     app.activate();
     app.run();
@@ -200,6 +219,19 @@ fn reload_projects_window() {
     }
 }
 
+pub fn add_project(mtm: MainThreadMarker) -> Option<Project> {
+    let folder = choose_folder(mtm, "Add")?;
+    let mut added = None;
+    update_project_list(mtm, |list| added = Some(projects::add(list, &folder)));
+    match added? {
+        Ok(project) => Some(project),
+        Err(e) => {
+            alert(mtm, "Could not add the project", &e);
+            None
+        }
+    }
+}
+
 pub fn show_projects(mtm: MainThreadMarker) {
     let existing = STATE.with(|s| s.projects_window.borrow().clone());
     let window = existing.unwrap_or_else(|| {
@@ -221,13 +253,31 @@ pub fn open_project(mtm: MainThreadMarker, project: &Project) {
     let window = existing.unwrap_or_else(|| {
         let w = ProjectWindow::new(mtm, project.clone());
         STATE.with(|s| {
-            s.project_windows
-                .borrow_mut()
-                .insert(project.path.clone(), w.clone())
+            let mut windows = s.project_windows.borrow_mut();
+            let after = s
+                .last_project_top_left
+                .get()
+                .filter(|_| !windows.is_empty())
+                .map(|p| NSPoint::new(p.x - 48.0, p.y - 36.0));
+            s.last_project_top_left
+                .set(Some(style::place_window(w.window(), after)));
+            windows.insert(project.path.clone(), w.clone());
         });
         w
     });
     window.show();
+}
+
+pub fn action_started() {
+    STATE.with(|s| s.actions.set(s.actions.get() + 1));
+}
+
+pub fn action_finished() {
+    STATE.with(|s| s.actions.set(s.actions.get().saturating_sub(1)));
+}
+
+pub fn actions_running() -> bool {
+    STATE.with(|s| s.actions.get() > 0)
 }
 
 pub fn project_window_closed(path: &Path) {
@@ -407,13 +457,74 @@ pub fn choose_folder(mtm: MainThreadMarker, prompt: &str) -> Option<PathBuf> {
     url.path().map(|p| PathBuf::from(p.to_string()))
 }
 
+fn list_windows(mtm: MainThreadMarker, menu: &NSMenu) {
+    // AppKit adds a hidden "Close All" item, so the list's start can't be a fixed count.
+    let projects = unsafe { menu.indexOfItemWithTarget_andAction(None, Some(sel!(showProjects:))) };
+    if projects < 0 {
+        return;
+    }
+    let list_start = projects + 1;
+    while menu.numberOfItems() > list_start {
+        menu.removeItemAtIndex(list_start);
+    }
+    let mut windows: Vec<(PathBuf, Retained<NSWindow>)> = STATE.with(|s| {
+        let projects = s.project_windows.borrow();
+        let terminals = s.terminal_windows.borrow();
+        let files = s.file_windows.borrow();
+        projects
+            .iter()
+            .map(|(path, w)| (path.clone(), w.window().retain()))
+            .chain(
+                terminals
+                    .iter()
+                    .map(|(key, w)| (key.0.clone(), w.window().retain())),
+            )
+            .chain(
+                files
+                    .iter()
+                    .map(|(key, w)| (key.0.clone(), w.window().retain())),
+            )
+            .collect()
+    });
+    if windows.is_empty() {
+        return;
+    }
+    windows.sort_by_key(|(_, w)| w.title().to_string());
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    for (path, window) in windows {
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &window.title(),
+                Some(sel!(makeKeyAndOrderFront:)),
+                &NSString::new(),
+            )
+        };
+        unsafe { item.setTarget(Some(&window)) };
+        let color = PROJECT_COLORS[Project { path }.color_index()];
+        if let Some(image) = style::dot_image(mtm, color, 8.0) {
+            item.setImage(Some(&image));
+            style::show_menu_image(&item);
+        }
+        menu.addItem(&item);
+    }
+}
+
 fn main_menu(mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
     let bar = NSMenu::new(mtm);
     let mut window_menu = None;
+    let projects = ("Projects…", "⇧0", Some(sel!(showProjects:)));
     for (title, items) in [
         (
             "Lookout",
             &[
+                (
+                    "About Lookout",
+                    "",
+                    Some(sel!(orderFrontStandardAboutPanel:)),
+                ),
+                ("", "", None),
+                projects,
                 (
                     "Change Project List Location…",
                     "",
@@ -421,6 +532,13 @@ fn main_menu(mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
                 ),
                 ("", "", None),
                 ("Quit Lookout", "q", Some(sel!(terminate:))),
+            ][..],
+        ),
+        (
+            "File",
+            &[
+                ("Open Project…", "o", Some(sel!(openProjectFolder:))),
+                projects,
             ][..],
         ),
         (
@@ -446,7 +564,7 @@ fn main_menu(mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
                 ("Minimize", "m", Some(sel!(performMiniaturize:))),
                 ("Close", "w", Some(sel!(performClose:))),
                 ("", "", None),
-                ("Projects", "0", Some(sel!(showProjects:))),
+                projects,
             ][..],
         ),
     ] {
@@ -454,14 +572,23 @@ fn main_menu(mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
         for &(name, key, action) in items {
             let item = match action {
                 None => NSMenuItem::separatorItem(mtm),
-                Some(action) => unsafe {
-                    NSMenuItem::initWithTitle_action_keyEquivalent(
-                        NSMenuItem::alloc(mtm),
-                        &NSString::from_str(name),
-                        Some(action),
-                        &NSString::from_str(key),
-                    )
-                },
+                Some(action) => {
+                    let shift = key.strip_prefix('⇧');
+                    let item = unsafe {
+                        NSMenuItem::initWithTitle_action_keyEquivalent(
+                            NSMenuItem::alloc(mtm),
+                            &NSString::from_str(name),
+                            Some(action),
+                            &NSString::from_str(shift.unwrap_or(key)),
+                        )
+                    };
+                    if shift.is_some() {
+                        item.setKeyEquivalentModifierMask(
+                            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+                        );
+                    }
+                    item
+                }
             };
             menu.addItem(&item);
         }
