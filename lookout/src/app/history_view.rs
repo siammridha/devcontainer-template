@@ -967,6 +967,10 @@ impl HistoryView {
         if valid == pick {
             ivars.list.reloadData();
             ivars.details.reloadData();
+            // A push or fetch moves the remote branch, so the selected commit's "not pushed" is read again.
+            if matches!(pick, Some(Pick::Commit(_))) {
+                self.read_details();
+            }
         } else {
             self.select(valid);
         }

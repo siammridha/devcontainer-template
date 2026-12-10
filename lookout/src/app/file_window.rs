@@ -495,8 +495,60 @@ define_class!(
                 }
             }
         }
+
+        #[unsafe(method(isAccessibilityElement))]
+        fn is_accessibility_element(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method_id(accessibilityRole))]
+        fn accessibility_role(&self) -> Option<Retained<NSString>> {
+            Some(NSString::from_str("AXStaticText"))
+        }
+
+        #[unsafe(method_id(accessibilityLabel))]
+        fn accessibility_label(&self) -> Option<Retained<NSString>> {
+            Some(NSString::from_str("code line"))
+        }
+
+        #[unsafe(method_id(accessibilityValue))]
+        fn accessibility_value(&self) -> Option<Retained<NSString>> {
+            Some(NSString::from_str(&ax_line(&self.ivars().data)))
+        }
     }
 );
+
+fn ax_mark(kind: LineKind) -> &'static str {
+    match kind {
+        LineKind::Same => "  ",
+        LineKind::Add => "+ ",
+        LineKind::Del => "− ",
+    }
+}
+
+fn ax_half(half: Option<&Half>) -> String {
+    half.map_or_else(
+        || "▨".to_string(),
+        |h| format!("{}{}", ax_mark(h.kind), h.code.string()),
+    )
+}
+
+fn ax_line(data: &RowData) -> String {
+    match data {
+        RowData::Inline { kind, code, .. } => format!("{}{}", ax_mark(*kind), code.string()),
+        RowData::Split(left, right) => {
+            format!("{} │ {}", ax_half(left.as_ref()), ax_half(right.as_ref()))
+        }
+        RowData::File { mark, code, .. } => {
+            let bar = match mark {
+                Mark::Added => "+ ",
+                Mark::Changed => "~ ",
+                Mark::None => "  ",
+            };
+            format!("{bar}{}", code.string())
+        }
+    }
+}
 
 fn half_width(width: f64) -> f64 {
     ((width - 1.0) / 2.0).floor()
@@ -660,6 +712,41 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, _event: &NSEvent) {}
+
+        #[unsafe(method(isAccessibilityElement))]
+        fn is_accessibility_element(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method_id(accessibilityRole))]
+        fn accessibility_role(&self) -> Option<Retained<NSString>> {
+            Some(NSString::from_str("AXRadioButton"))
+        }
+
+        #[unsafe(method_id(accessibilityLabel))]
+        fn accessibility_label(&self) -> Option<Retained<NSString>> {
+            Some(self.ivars().label.stringValue())
+        }
+
+        #[unsafe(method_id(accessibilityValue))]
+        fn accessibility_value(&self) -> Option<Retained<NSString>> {
+            Some(NSString::from_str(if self.ivars().selected.get() { "1" } else { "0" }))
+        }
+
+        // The action rebuilds the rows, so it runs after System Events gets its answer.
+        #[unsafe(method(accessibilityPerformPress))]
+        fn accessibility_perform_press(&self) -> bool {
+            let _: () = unsafe {
+                msg_send![self, performSelector: sel!(lookoutPress), withObject: None::<&AnyObject>, afterDelay: 0.0f64]
+            };
+            true
+        }
+
+        #[unsafe(method(lookoutPress))]
+        fn lookout_press(&self) {
+            let target = self.target();
+            unsafe { self.sendAction_to(self.action(), target.as_deref()) };
+        }
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {

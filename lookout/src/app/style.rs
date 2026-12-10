@@ -318,6 +318,16 @@ define_class!(
             ax_label(self)
         }
 
+        #[unsafe(method_id(accessibilityValue))]
+        fn accessibility_value(&self) -> Option<Retained<NSString>> {
+            self.ivars().label.as_ref().map(|l| l.stringValue())
+        }
+
+        #[unsafe(method(isAccessibilityEnabled))]
+        fn is_accessibility_enabled(&self) -> bool {
+            self.isEnabled()
+        }
+
         // A press that opens a menu would block the caller until the menu closes.
         #[unsafe(method(accessibilityPerformPress))]
         fn accessibility_perform_press(&self) -> bool {
@@ -586,7 +596,10 @@ define_class!(
             let buttons: Vec<_> = self
                 .subviews()
                 .iter()
-                .filter(|v| v.isKindOfClass(FlatButton::class()) && !v.isHidden())
+                .filter(|v| {
+                    (v.isKindOfClass(FlatButton::class()) || v.isKindOfClass(NSTextField::class()))
+                        && !v.isHidden()
+                })
                 .collect();
             Some(NSArray::from_retained_slice(&buttons))
         }
