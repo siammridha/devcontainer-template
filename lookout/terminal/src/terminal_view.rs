@@ -82,6 +82,21 @@ define_class!(
             true
         }
 
+        #[unsafe(method(isAccessibilityElement))]
+        fn is_accessibility_element(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method_id(accessibilityRole))]
+        fn accessibility_role(&self) -> Option<Retained<NSString>> {
+            Some(NSString::from_str("AXTextArea"))
+        }
+
+        #[unsafe(method_id(accessibilityValue))]
+        fn accessibility_value(&self) -> Option<Retained<NSString>> {
+            Some(NSString::from_str(&self.screen_text()))
+        }
+
         #[unsafe(method(viewDidMoveToWindow))]
         fn view_did_move_to_window(&self) {
             if let Some(window) = self.window() {
@@ -819,6 +834,22 @@ define_class!(
 );
 
 impl TerminalView {
+    fn screen_text(&self) -> String {
+        let terminal = self.ivars().terminal.lock();
+        let screen = terminal.screen();
+        let width = screen.width();
+        (0..screen.height())
+            .map(|row| {
+                let line = screen.visible_row_to_absolute_line(row);
+                let text: String = (0..width)
+                    .filter_map(|col| screen.get_cell_with_scrollback(line, col).map(|c| c.c))
+                    .collect();
+                text.trim_end().to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     pub fn spawn(
         mtm: MainThreadMarker,
         program: String,

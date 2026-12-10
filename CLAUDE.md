@@ -4,6 +4,12 @@
 
 - **RULE NUMBER 2: When I ask a question, answer in 2 sentences at most. Only explain more when I ask for it.**
 
+- **RULE NUMBER 3: Always answer my question first. Never jump in and make changes when I ask a question or tell you what I saw. Answer, then wait for me to ask for the change.**
+
+- **RULE NUMBER 4: I have full authority. Do only what I ask, exactly as I ask it. Never make a change I did not ask for. If you are not sure what I mean, ask me before changing anything.**
+
+- Do not save anything in memory (`~/.claude/projects/.../memory/`). Do not create or edit memory files.
+
 - Do not add Co-Authored-By trailers on this repo.
 - Never commit directly to `main`. `main` only changes by merging another branch. Do all new work on a new branch, open a PR, merge it, then delete the branch (on GitHub and locally).
 - Use cargo nextest run insted of cargo test.
@@ -24,3 +30,5 @@
 - Mac UI tests in `lookout/test-on-mac.sh` are automated with AppleScript (`osascript` and System Events): they click, press keys, read window titles and screen text, and write every result to `lookout/build/results.txt`. Ask me only for what a script can't judge, such as the look against the demo.
 - Every Lookout control must be visible to macOS accessibility, so tests can find and press it by name. A custom view or `NSControl` subclass must report a role, a label and a press action; otherwise System Events sees nothing inside it.
 - In test scripts, when a step fails, record the checks that depend on it as SKIP with what they needed. Do not run them.
+- When a Mac test run pauses on a FAIL, fix the cause, then write `lookout/build/retry`: the paused run, with Lookout and its windows still open, runs that step again with the fixed code. Never start a new run (`rerun` or `rerun from`) to test a fix; a whole run takes too long. If no paused run is left, ask me before starting a new one. The only full rerun is the last one, after a run reaches the end.
+- Never wait blindly, and never repeat an action a set number of times hoping it works. Every wait checks real state: state text, something on screen, an accessibility label or value, a file or a process. If the state can be read directly, read it and act once, and fail at once when it shows the thing is missing. A loop may only wait for a state it checks on every pass, with a short time limit.

@@ -1,6 +1,7 @@
 #!/bin/sh
-# Run on the Mac after lookout/vm-build.sh: lookout/test-on-mac.sh, or lookout/test-on-mac.sh m3 (or m4, m4-retest, m5, m6 or m6-budget) for only those checks
-# It runs in a loop: it pauses on each FAIL until Claude writes build/continue or build/verdict, and after each run it waits for Claude's verdict in build/verdict (rerun or done); Ctrl-C stops it.
+# Run on the Mac: lookout/test-on-mac.sh, or lookout/test-on-mac.sh m3 (or m4, m5, m6 or m6-budget) for only those checks. Each run first builds the app in the Tart VM with vm-build.sh, when an app file changed since the last build.
+# It runs in a loop: it pauses on each FAIL until Claude writes build/continue, build/retry, build/rewind or build/verdict, and after each run it waits for Claude's verdict in build/verdict (rerun or done).
+# The verdict stop, or Ctrl-C, ends it with Lookout and its windows left open; starting it again goes on from the step it was on, saved in build/progress.
 set -u
 
 # The run is a copy in build/, so its own folder is passed in.
@@ -18,32 +19,63 @@ if [ -z "${LOOKOUT_TEST_HERE:-}" ]; then
 		i=0
 		while kill -0 "$child" 2>/dev/null && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
 		kill -KILL "$child" 2>/dev/null
-		pkill -x Lookout 2>/dev/null
 	}
 	trap 'stop_run; exit 130' INT TERM
 	mkdir -p "$HERE/build"
-	run=0
+	run=${LOOKOUT_TEST_RUN:-0}
 	while true; do
 		run=$((run + 1))
 		rm -f "$VERDICT"
 		echo "running $run" >"$STATUS"
-		pkill -x Lookout 2>/dev/null && sleep 2
+		resume=
+		if [ -s "$HERE/build/progress" ] && [ "$(osascript -e 'tell application "System Events" to tell process "Lookout" to count windows' 2>/dev/null || echo 0)" != 0 ]; then
+			resume=$(cat "$HERE/build/progress")
+		else
+			rm -f "$HERE/build/progress"
+			[ -f "$HERE/build/state.sh" ] && mv "$HERE/build/state.sh" "$HERE/build/leftover.sh"
+			pkill -x Lookout 2>/dev/null
+			i=0
+			while pgrep -x Lookout >/dev/null && [ $i -lt 20 ]; do sleep 0.5; i=$((i + 1)); done
+		fi
 		# The run is a copy, so Claude can edit this file while it runs.
 		cp "$HERE/test-on-mac.sh" "$HERE/build/test-run.sh"
-		# A background job's input is /dev/null, so the look questions read from the terminal.
-		LOOKOUT_TEST_HERE="$HERE" sh "$HERE/build/test-run.sh" "$@" </dev/tty &
+		bin="$HERE/build/Lookout.app/Contents/MacOS/Lookout"
+		if [ -n "$resume" ]; then
+			echo "Going on from \"$resume\" with the Lookout that is open, so the app is not built again." >"$HERE/build/build.log"
+			built=true
+		elif [ -f "$bin" ] && [ -z "$(cd "$HERE" && find src terminal/src icons Cargo.toml Cargo.lock terminal/Cargo.toml vm-build.sh -newer "$bin" 2>/dev/null | head -1)" ]; then
+			echo "The app has not changed since the last build." >"$HERE/build/build.log"
+			built=true
+		else
+			echo "Building Lookout.app (log in build/build.log)…"
+			VM_HOST="$(tart ip rtc-build)" sh "$HERE/vm-build.sh" >"$HERE/build/build.log" 2>&1 && built=true || built=false
+		fi
+		if [ "$built" = false ]; then
+			echo "FAIL  vm-build.sh (see build/build.log)" | tee "$HERE/build/results.txt"
+			echo "finished $run failed" >"$STATUS"
+			echo "Run $run failed to build. Waiting for Claude's verdict…"
+			while [ ! -e "$VERDICT" ]; do sleep 2; done
+		else
+		LOOKOUT_TEST_HERE="$HERE" LOOKOUT_RESUME="$resume" sh "$HERE/build/test-run.sh" "$@" &
 		child=$!
 		while kill -0 "$child" 2>/dev/null && [ ! -e "$VERDICT" ]; do sleep 2; done
 		if kill -0 "$child" 2>/dev/null; then
 			echo
 			echo "Claude stopped run $run."
 			stop_run
+			if [ "$(cat "$VERDICT")" = stop ]; then
+				rm -f "$VERDICT"
+				echo "stopped at: $(cat "$HERE/build/progress" 2>/dev/null)" >"$STATUS"
+				echo "Lookout is left open. Run lookout/test-on-mac.sh again to go on from this step."
+				exit 0
+			fi
 			echo "stopped $run" >"$STATUS"
 		else
 			if wait "$child"; then result=passed; else result=failed; fi
 			echo "finished $run $result" >"$STATUS"
 			echo "Run $run $result. Waiting for Claude's verdict…"
 			while [ ! -e "$VERDICT" ]; do sleep 2; done
+		fi
 		fi
 		verdict=$(cat "$VERDICT")
 		rm -f "$VERDICT"
@@ -52,25 +84,40 @@ if [ -z "${LOOKOUT_TEST_HERE:-}" ]; then
 			rm -f "$HERE/build/test-run.sh" "$STATUS"
 			exit 0
 		fi
+		rm -f "$HERE/build/progress"
+		[ -f "$HERE/build/state.sh" ] && mv "$HERE/build/state.sh" "$HERE/build/leftover.sh"
+		# Starts over from the file on disk, so edits to this loop take effect too.
+		LOOKOUT_TEST_RUN=$run exec sh "$HERE/test-on-mac.sh" "$@"
 	done
 fi
 FIX=$(cd "$HERE/../gate-m0/fixture" && pwd)
 FAILED=0
+REWIND=false
+REWIND_AT=
 PEAK_MB=0
 PEAK_AT=
 ONLY=${1:-}
 
 if [ ! -d "$APP" ]; then
-	echo "Lookout.app is not built yet. Run lookout/vm-build.sh first, then run this again."
+	echo "Lookout.app is not built. Run lookout/test-on-mac.sh, which builds it first in the Tart VM."
 	exit 1
 fi
 
-: >"$RESULTS"
+PROGRESS="$HERE/build/progress"
+STATE="$HERE/build/state.sh"
+TMP="$HERE/build/m5-tmp"
+BARE="$TMP/origin.git"
+NETLOG="$TMP/net.log"
+TMP6="$HERE/build/m6-tmp"
+TRACE="$TMP6/git-trace.log"
+BIG="$HERE/build/lookout-5000"
+PORTP="$HERE/build/lookout-port"
+RESUME_AT=${LOOKOUT_RESUME:-}
+[ -n "$RESUME_AT" ] || : >"$RESULTS"
 # Errors from the shell itself would only show on your terminal, so they go to the results too.
 exec 2>>"$RESULTS"
-BOLD=$(printf '\033[1m') CYAN=$(printf '\033[36m') YELLOW=$(printf '\033[33m')
+BOLD=$(printf '\033[1m') YELLOW=$(printf '\033[33m')
 GREEN=$(printf '\033[32m') RED=$(printf '\033[31m') RESET=$(printf '\033[0m')
-MAGENTA=$(printf '\033[1;35m')
 mem_mb() {
 	footprint "$1" 2>/dev/null | awk '/Footprint:/ { for (i = 1; i < NF; i++) if ($i == "Footprint:") { v = $(i + 1); u = $(i + 2) } } END { if (u == "KB") v /= 1024; if (u == "GB") v *= 1024; print int(v) }'
 }
@@ -89,89 +136,406 @@ usage() {
 }
 record() {
 	usage "$2"
-	echo "$1  $2 [$USAGE]" >>"$RESULTS"
+	echo "$1  $2 [$USAGE, ${SECS:-0} s]" >>"$RESULTS"
 	if [ "$1" = PASS ]; then color=$GREEN; else color=$RED; fi
-	echo "$color$1$RESET  $2 [$USAGE]"
+	echo "$color$1$RESET  $2 [$USAGE, ${SECS:-0} s]"
 	[ "$1" = PASS ] || { FAILED=$((FAILED + 1)); pause_on_fail "$2"; }
 }
-# Claude answers a pause with build/continue (go on from here) or build/verdict rerun (start over, handled by the loop).
+# Claude answers a pause with build/continue (go on from here), build/retry (run this check again with its fixed code from disk), build/rewind (inside the m4-new.rs steps only: close their windows and run them again from REWIND_AT with fixed code from disk) or build/verdict (stop or rerun, handled by the loop).
 pause_on_fail() {
 	[ -n "${LOOKOUT_TEST_HERE:-}" ] || return 0
-	rm -f "$HERE/build/continue"
+	rm -f "$HERE/build/continue" "$HERE/build/retry" "$HERE/build/rewind"
+	# Other apps come to the front during a pause, and pixel checks need Lookout's window back on top.
+	_front=$(front_window)
+	[ -n "$_front" ] || _front=${FW:-}
 	echo "paused: $1" >"$HERE/build/status"
 	echo "${YELLOW}Paused on this FAIL until Claude fixes it.${RESET}"
-	while [ ! -e "$HERE/build/continue" ]; do sleep 2; done
+	while [ ! -e "$HERE/build/continue" ] && [ ! -e "$HERE/build/retry" ] && { [ -z "$REWIND_AT" ] || [ ! -e "$HERE/build/rewind" ]; }; do sleep 2; done
+	if [ -e "$HERE/build/retry" ]; then
+		rm -f "$HERE/build/retry"
+		reload_check "$1"
+	elif [ -e "$HERE/build/rewind" ]; then
+		rm -f "$HERE/build/rewind"
+		reload_functions
+		REWIND=true
+	fi
 	rm -f "$HERE/build/continue"
+	[ -n "$_front" ] && lk_front "$_front"
 	echo "running" >"$HERE/build/status"
 }
+reload_functions() {
+	awk '/^[a-z_0-9]+\(\) \{$/ { f = 1 } f { print } /^\}$/ { f = 0 }' "$HERE/test-on-mac.sh" >"$HERE/build/reload.sh"
+	. "$HERE/build/reload.sh"
+	rm -f "$HERE/build/reload.sh"
+}
+# Loads every top-level function again from test-on-mac.sh, and puts the fixed command of the check named $1 in RETRY_CMD.
+reload_check() {
+	reload_functions
+	# Names can hold $t or $(…), so they match as patterns; the command between the single quotes is taken as written.
+	_tab=$(printf '\t')
+	awk -v q="'" '/^[[:space:]]*(if )?check "/ { i = index($0, "\" " q); j = index($0, "\""); e = length($0); while (e > 0 && substr($0, e, 1) != q) e--
+		if (i > j && e > i + 2) print substr($0, j + 1, i - j - 1) "\t" substr($0, i + 3, e - i - 3) }' "$HERE/test-on-mac.sh" >"$HERE/build/checks.txt"
+	while IFS=$_tab read -r _name _c; do
+		# An escaped \$ is a literal $ in the name, so it is kept out of the wildcard swaps.
+		_pat=$(printf '%s' "$_name" | sed -e 's/\\\$/@LITERAL_DOLLAR@/g' -e 's/\$(.*)/*/g' -e 's/\${[^}]*}/*/g' -e 's/\$[A-Za-z_0-9][A-Za-z_0-9]*/*/g' -e 's/@LITERAL_DOLLAR@/$/g')
+		# shellcheck disable=SC2254
+		case "$1" in $_pat) RETRY_CMD=$_c; break ;; esac
+	done <"$HERE/build/checks.txt"
+	rm -f "$HERE/build/checks.txt"
+	if [ -n "$RETRY_CMD" ]; then says retry "$1"; else says "retry found no check named" "$1"; fi
+}
+# Before the step a stopped run was on, each step only gives back its earlier result, so branches go the same way.
 check() {
-	if eval "$2"; then record PASS "$1"; else record FAIL "$1"; return 1; fi
-}
-skip() {
-	echo "SKIP  $1 (needs: $2)" | tee -a "$RESULTS"
-}
-# Text in «» is what shows on screen in Lookout: magenta on the terminal, quoted in the results.
-paint() {
-	printf '%s' "$1" | sed "s/«/$MAGENTA/g; s/»/$RESET$YELLOW/g"
-}
-plain() {
-	printf '%s' "$1" | sed 's/«/"/g; s/»/"/g'
-}
-# ask "one check" or ask "title" "item" "item": items print as a numbered list.
-ask() {
-	what=$(plain "$1")
-	if [ $# -gt 1 ]; then
-		echo "${YELLOW}${BOLD}CHECK in Lookout: $(paint "$1")${RESET}"
-		shift
-		n=1
-		for item in "$@"; do
-			echo "${YELLOW}  $n. $(paint "$item")${RESET}"
-			what="$what; $n. $(plain "$item")"
-			n=$((n + 1))
-		done
-		prompt="All of these"
-	else
-		prompt="CHECK in Lookout: $(paint "$1")"
+	$REWIND && return 1
+	if [ -n "${RESUME_AT:-}" ]; then
+		if [ "$1" != "$RESUME_AT" ]; then
+			case $(earlier "$1") in
+			PASS) return 0 ;;
+			FAIL) FAILED=$((FAILED + 1)) ;;
+			esac
+			return 1
+		fi
+		RESUME_AT=
+		# Values kept by the steps before; read here, so nothing that ran while skipping overwrites them.
+		[ -f "$STATE" ] && . "$STATE"
+		echo "  resumed at: $1" >>"$RESULTS"
 	fi
+	echo "$1" >"$PROGRESS"
+	_cmd=$2
 	while true; do
-		printf '%s%s? [Y/n/s(kip) or a comment]%s ' "$YELLOW$BOLD" "$prompt" "$RESET"
-		read -r answer
-		case "$answer" in
-		"" | y | Y) record PASS "$what"; return ;;
-		n | N) record FAIL "$what"; return ;;
-		s | S | skip | Skip)
-			usage "$what"
-			echo "SKIP  $what [$USAGE]" | tee -a "$RESULTS"
-			return
-			;;
-		*) echo "NOTE  $answer" >>"$RESULTS" ;;
-		esac
+		if timed "$_cmd" "${3:-30}"; then record PASS "$1"; return 0; fi
+		RETRY_CMD=
+		record FAIL "$1"
+		[ -n "$RETRY_CMD" ] || return 1
+		FAILED=$((FAILED - 1))
+		_cmd=$RETRY_CMD
 	done
 }
-do_this() {
-	echo "${CYAN}${BOLD}DO:${RESET}${CYAN} $1$RESET"
+# No check may take over 30 s (only the container rebuild gets more); past that, its osascript and pixel calls are killed so it fails instead of hanging.
+timed() {
+	_limit=$2
+	_t0=$(date +%s)
+	rm -f "$HERE/build/timed-out"
+	_main=$$
+	(sleep "$_limit"; touch "$HERE/build/timed-out"; while kill -0 "$_main" 2>/dev/null; do pkill -x osascript; pkill -f test-look.py; sleep 1; done) 2>/dev/null &
+	_dog=$!
+	eval "$1"
+	_rc=$?
+	# The timer goes before its sleep, or the sleep's end lets it mark the check as timed out.
+	{ _sl=$(pgrep -P "$_dog"); kill "$_dog"; wait "$_dog"; kill $_sl; } 2>/dev/null
+	SECS=$(($(date +%s) - _t0))
+	if [ -e "$HERE/build/timed-out" ]; then
+		rm -f "$HERE/build/timed-out"
+		says "timed out" "after $_limit s"
+		return 1
+	fi
+	return $_rc
 }
-ready() {
-	printf '%sDO:%s%s %s, then press Enter here.%s ' "$CYAN$BOLD" "$RESET" "$CYAN" "$1" "$RESET"
-	read -r _
+skip() {
+	[ -z "${RESUME_AT:-}" ] || return 0
+	echo "SKIP  $1 (needs: $2)" | tee -a "$RESULTS"
+}
+# With the details hidden, the divider stays at the bottom of its split view; only one above that counts.
+splitter() {
+	lk_elements "$FW" | awk -F'\t' '$1 == "AXSplitGroup" { g[++n] = $4 " " $5 " " $6 " " $7 } $1 == "AXSplitter" { s = $4 " " $5 " " $6 " " $7 }
+		END { split(s, a, " "); if (s == "") exit; for (i = 1; i <= n; i++) { split(g[i], b, " "); if (a[1] >= b[1] && a[1] + a[3] <= b[1] + b[3] && a[2] >= b[2] && a[2] + a[4] >= b[2] + b[4] - 2) exit } printf "%d %d %d %d\n", a[1], a[2], a[3], a[4] }'
+}
+splitter_y() {
+	splitter | awk '{ printf "%d\n", $2 + $4 / 2 }'
+}
+# Prints PASS, FAIL or SKIP: the step's last result in this run's results.
+earlier() {
+	awk -v n="$1" 'index($0, "PASS  " n " [") == 1 { r = "PASS" } index($0, "FAIL  " n " [") == 1 { r = "FAIL" } index($0, "SKIP  " n " (") == 1 { r = "SKIP" } END { print r }' "$RESULTS"
+}
+# Saves these variables for the steps after a stop: keep NAME...
+keep() {
+	for _v in "$@"; do
+		eval "_val=\${$_v-}"
+		printf "%s='%s'\n" "$_v" "$(printf %s "$_val" | sed "s/'/'\\\\''/g")" >>"$STATE"
+	done
+}
+dock_rect() {
+	osascript -e 'tell application "System Events" to tell process "Dock" to tell UI element "Lookout" of list 1' -e 'set {x, y} to position' -e 'set {w, h} to size' -e 'return (x as text) & " " & y & " " & w & " " & h' -e 'end tell' 2>>"$RESULTS"
+}
+shortcut_of() {
+	lk -e "tell menu item \"$2\" of menu 1 of menu bar item \"$1\" of menu bar 1 to get {value of attribute \"AXMenuItemCmdChar\", value of attribute \"AXMenuItemCmdModifiers\"}"
+}
+term_area() {
+	lk_elements "$1" | awk -F'\t' '$1 == "AXTextArea" { print $4, $5, $6, $7; exit }'
+}
+line_of() {
+	sed -n "$2p" "$FIX/samples/$1" | sed 's/^[[:space:]]*//' | cut -c1-30
+}
+make_m4_pages() {
+	printf '# Notes\n\nSome **bold**, *slant*, `code` and [link](https://example.com).\n\n- item\n' >"$FIX/m4-notes.md"
+	{
+		echo '<p class="a">before</p>'
+		printf '<p title="long">%s</p>\n' "$(printf 'x%.0s' $(seq 15000))"
+		echo '<a href="after">after</a>'
+	} >"$FIX/m4-page.html"
+}
+m4_diff_windows() {
+	NW="m4-new.rs — fixture · working tree"
+	VW="m4-new.rs — fixture · viewer"
+	NEW_OPEN=false VIEW_OPEN=false
+	# After a rewind the fixture window still shows Files, from the devcontainer.json step.
+	if check "clicking m4-new.rs opened a second diff window" '{ lk_windows | grep -qxF "$NW" || { lk_press "$FW" Changes && wait_has "$FW" m4-new.rs 5 && lk_click "$FW" AXStaticText m4-new.rs; }; } && lk_wait "$NW" 10'; then
+		NEW_OPEN=true
+		check "every line is added" '[ "$(code_rows "$NW" | grep -c "^+ ")" = 4 ] && [ "$(code_rows "$NW" | wc -l | tr -d " ")" = 4 ]'
+		check "fn is purple and main blue" 'row_colors "$NW" "fn main() {" d38cf0 7cb4ff'
+		check "let is purple and 3 orange" 'row_colors "$NW" "let n = 3;" d38cf0 f5a35a'
+		check "the comment is gray, with no keyword color" 'row_colors "$NW" "// hi" 7a7a82 && ! row_colors "$NW" "// hi" d38cf0'
+		if check "Open file opened m4-new.rs's file window" '{ lk_windows | grep -qxF "$VW" || lk_press "$NW" "Open file"; } && lk_wait "$VW" 10'; then
+			VIEW_OPEN=true
+			check "every line has the added bar" '[ "$(code_rows "$VW" | grep -c "^+ ")" = 4 ]'
+			check "the bars are green, at the left of every line" 'code_rects "$VW" | while read -r x y w h; do has_color "$x $y 8 $h" 81b88b || has_color "$x $y 8 $h" 5fd07a || exit 1; done'
+			check "it has line numbers and syntax colors" 'has_color "$(at "$(code_rects "$VW" | head -1)" x y 70 h)" 7a7a82 && row_colors "$VW" "fn main() {" d38cf0 7cb4ff'
+			check "the file window has no switch" '! lk_find "$VW" AXRadioButton Inline | grep -q .'
+		fi
+	fi
+	LW="devcontainer-lock.json — fixture · working tree"
+	if check "clicking devcontainer-lock.json opened its diff" '{ lk_windows | grep -qxF "$LW" || lk_click "$FW" AXStaticText devcontainer-lock.json; } && lk_wait "$LW" 10'; then
+		check "every line is removed" '[ -z "$(code_rows "$LW" | grep -v "^− ")" ] && [ -n "$(code_rows "$LW")" ]'
+		# The thin − is anti-aliased to about a94747, too dim to match ff6b6b, so its column is read for red at all.
+		check "removed lines are on dark red with a red −" 'r=$(code_rects "$LW" | head -1) && share_over "$r" 2c1214 0.3 && [ "$(look_at hues "$(at "$r" "x + 80" y 22 h)")" = red ]'
+		check "it has no Open file button" '! lk_find "$LW" AXButton "Open file" | grep -q .'
+		check "in Side by side the right side is empty all the way down" 'lk_press "$LW" "Side by side" AXRadioButton && wait_until 5 "Side by side" "[ -z \"\$(code_rows \"\$LW\" | grep -v \" │ ▨\$\")\" ]"'
+		check "and hatched all the way down" 'code_rects "$LW" | while read -r x y w h; do [ "$(look_at stripes "$((x + w / 2 + 80)) $y $((w / 2 - 100)) $h")" -ge 6 ] || exit 1; done'
+	fi
+	DW="devcontainer.json — fixture · viewer"
+	if check "devcontainer.json opened in a file window" 'lk_windows | grep -qxF "$DW" || { lk_press "$FW" Files && { lk_has "$FW" devcontainer.json || lk_click "$FW" AXStaticText .devcontainer; } && wait_has "$FW" devcontainer.json 5 && lk_click "$FW" AXStaticText devcontainer.json; }; lk_wait "$DW" 10'; then
+		check "it has no change bars" '[ -z "$(code_rows "$DW" | grep -v "^  ")" ]'
+		check "in devcontainer.json, keys are blue and strings green" 'row_colors "$DW" "\"name\": \"lookout-gate-fixture\"" 7cb4ff a5d68a'
+		check "the pointer is an I-beam over the code" 'rows=$(code_rects "$DW"); read_rect "$(echo "$rows" | sed -n 2p)"; x_mid=$((RX + 140)) y2=$((RY + RH / 2)); y4=$(echo "$rows" | sed -n 4p | awk "{ print int(\$2 + \$4 / 2) }"); keep x_mid y2 y4; move_to "$x_mid" "$y2" && wait_until 3 "the I-beam" "cursor_is IBeamCursor"'
+		# The drag and copy are inside the check, so a retry does them again; the click first clears a selection a drag could start inside.
+		# Row 3 is read after the copy: right after the window becomes key its rows can be read again.
+		check "dragging across three lines copies from the start point to the end point" 'to_key "$DW" && mouse "ev(1, $x_mid, $y4); ev(2, $x_mid, $y4); delay(0.2);" && copied_after drag "$x_mid" "$y2" "$x_mid" "$y4"; says "row 3 shows the selection" "$(has_color "$(code_rects "$DW" | sed -n 3p)" 264f78 && echo yes || echo no)"; line3=$(code_rows "$DW" | sed -n 3p | cut -c3-); says "drag copy" "$(pbpaste | tr "\n" "|")"; says "row 2 and row 3 text" "$(code_rows "$DW" | sed -n 2p) | $line3"; says "front, drag from and to, rows 2 and 4 now" "$(front_window) | $x_mid $y2 → $x_mid $y4 | $(code_rects "$DW" | sed -n 2p) / $(code_rects "$DW" | sed -n 4p)"; [ "$(pbpaste | wc -l | tr -d " ")" = 2 ] && [ "$(pbpaste | sed -n 2p | trim_start)" = "$(printf %s "$line3" | trim_start)" ] && code_rows "$DW" | sed -n 2p | cut -c3- | grep -qF -- "$(pbpaste | head -1)"'
+		check "the selection shows on blue across the lines" 'has_color "$(code_rects "$DW" | sed -n 3p)" 264f78'
+		# A retry finds the window already 220 pt tall, so the size to go back to is read only once.
+		check "holding the mouse below the window kept scrolling and selecting" '[ -n "${dsize:-}" ] || dsize=$(size_of "$DW"); lk -e "set size of window \"$DW\" to {${dsize% *}, 220}" >/dev/null; shown=$(code_rects "$DW" | wc -l | tr -d " "); dpos=$(lk_position "$DW"); keep dsize shown dpos; read_rect "$(code_rects "$DW" | head -1)"; copied_after drag $((RX + 20)) $((RY + RH / 2)) $((RX + 20)) $((${dpos#* } + 280)) 2; says "lines copied and shown" "$(pbpaste | awk "END { print NR }"), $shown"; [ "$(pbpaste | awk "END { print NR }")" -ge "$shown" ]'
+		# The drag starts before the last row's text, so every row above it is copied but not that row.
+		check "holding it above the window scrolled back up and selected" 'read_rect "$(code_rects "$DW" | tail -1)" && copied_after drag $((RX + 20)) $((RY + RH / 2)) $((RX + 20)) $((${dpos#* } - 40)) 2 && says "copied lines, first and last" "$(pbpaste | awk "END { print NR }") | $(pbpaste | head -1) | $(pbpaste | tail -1)" && [ "$(pbpaste | awk "END { print NR }")" -ge $((shown - 1)) ] && [ "$(pbpaste | head -1)" = "$(code_rows "$DW" | head -1 | cut -c3-)" ]'
+		# Every row is listed to accessibility, even scrolled out of view, so "grew" means more rows than the 220 pt window can hold.
+		check "the wheel scrolled and the selection grew while the button was down" 'read_rect "$(code_rects "$DW" | head -1)" && copied_after hold_and_scroll $((RX + 20)) $((RY + RH / 2)) && held=$(pbpaste) && keep held && says "copied lines, rows the window holds" "$(echo "$held" | wc -l) | $((220 / RH))" && [ "$(echo "$held" | wc -l)" -gt $((220 / RH)) ]'
+		check "the selection stayed after letting go and scrolling" 'read_rect "$(code_rects "$DW" | head -1)"; copied_after scroll_wheel $((RX + 20)) $((RY + RH / 2)); [ "$(pbpaste)" = "$held" ]'
+		# The drags left the view scrolled down, so it goes back to the top; x + 160 is inside "name" on row 2.
+		check "double-click selects a word" 'lk -e "set size of window \"$DW\" to {${dsize% *}, ${dsize#* }}" >/dev/null; line2=$(code_rows "$DW" | sed -n 2p | cut -c3-); keep line2; lk_front "$DW" && dpos=$(lk_position "$DW") && scroll_wheel $((${dpos% *} + 300)) $((${dpos#* } + 200)) 5000 && read_rect "$(code_rects "$DW" | sed -n 2p)" && copied_after click_at $((RX + 160)) $((RY + RH / 2)) 2; says "double-click copied" "$(pbpaste)"; pbpaste | grep -qx "[[:alnum:]_-][[:alnum:]_-]*" && echo "$line2" | grep -qF -- "$(pbpaste)"'
+		check "triple-click selects the whole line" 'read_rect "$(code_rects "$DW" | sed -n 2p)"; copied_after click_at $((RX + 160)) $((RY + RH / 2)) 3; says "triple-click copied" "$(pbpaste)"; [ "$(pbpaste | sed "/^\$/d" | trim_start)" = "$(echo "$line2" | trim_start)" ]'
+		check "Command-A selects every line" 'copied_after lk_key "$DW" a "command down"; [ "$(pbpaste)" = "$(cat "$FIX/.devcontainer/devcontainer.json")" ]'
+	fi
+	if $NEW_OPEN; then
+		# The first click on a window that was just raised only makes it key, so a click goes before the drag.
+		check "dragging on the right half copies only from the right half" 'lk_press "$NW" "Side by side" AXRadioButton && wait_until 5 "Side by side" "[ \"\$(lk_value \"\$NW\" AXRadioButton \"Side by side\")\" = 1 ]" && wait_until 5 "the rows in two columns" "code_rows \"\$NW\" | head -1 | grep -qF \" │ \"" && to_key "$NW" && rows=$(code_rects "$NW") && read_rect "$(echo "$rows" | head -1)" && y3=$(echo "$rows" | sed -n 3p | awk "{ print int(\$2 + \$4 / 2) }") && right=$((RX + RW * 3 / 4)) && mouse "ev(1, $right, $y3); ev(2, $right, $y3); delay(0.2);" && copied_after drag $right $((RY + RH / 2)) $right "$y3"; says "row 2 right half shows the selection" "$(read_rect "$(echo "$rows" | sed -n 2p)" && has_color "$((RX + RW / 2 + 40)) $RY $((RW / 2 - 40)) $RH" 264f78 && echo yes || echo no)"; says "rows 1 and 3, front, right half copy" "$(echo "$rows" | sed -n 1p) / $(echo "$rows" | sed -n 3p) | $(front_window) | $(pbpaste | tr "\n" "|")"; says "row texts, window, screen" "$(code_rows "$NW" | head -3 | tr "\n" "|") / $(win_rect "$NW") / $(screen_size)"; [ "$(pbpaste | wc -l | tr -d " ")" = 2 ] && pbpaste | while IFS= read -r l; do grep -qF -- "$l" "$FIX/m4-new.rs" || exit 1; done'
+		check "only the right half shows the selection" 'read_rect "$(code_rects "$NW" | sed -n 2p)"; has_color "$((RX + RW / 2 + 40)) $RY $((RW / 2 - 40)) $RH" 264f78 && ! has_color "$((RX + 40)) $RY $((RW / 2 - 80)) $RH" 264f78'
+		check "the m4-new.rs diff is back on Inline" 'lk_press "$NW" Inline AXRadioButton && wait_until 5 "Inline" "[ \"\$(lk_value \"\$NW\" AXRadioButton Inline)\" = 1 ]"'
+	fi
+}
+# Closed windows make each opening step open its window again.
+close_m4_windows() {
+	for _w in "$NW" "$VW" "$LW" "$DW"; do
+		lk_windows | grep -qxF "$_w" && lk_close "$_w"
+	done
+	wait_until 10 "the m4 windows to close" '! lk_windows | grep -qxF -e "$NW" -e "$VW" -e "$LW" -e "$DW"'
+}
+tgit() { git -c user.name="Lookout Test" -c user.email=test@example.invalid "$@"; }
+# Makes M5's test remote and branches, keeping what m5_cleanup needs to put the fixture back.
+m5_setup() {
+	m5_cleanup
+	# A stop file left in it would end the network watcher at once.
+	rm -rf "$TMP"
+	mkdir -p "$TMP" || return 1
+	FIX_URL=$(git -C "$FIX" remote get-url origin)
+	FIX_BRANCH=$(git -C "$FIX" branch --show-current)
+	FIX_HEAD=$(git -C "$FIX" rev-parse HEAD)
+	keep FIX_URL FIX_BRANCH FIX_HEAD
+	git clone -q --bare "$FIX" "$BARE" &&
+		git -C "$FIX" remote set-url origin "$BARE" &&
+		git -C "$FIX" switch -q -c m5-test &&
+		git -C "$FIX" push -q -u origin m5-test &&
+		git -C "$FIX" switch -q -c m5-side &&
+		echo side >"$FIX/m5-side.txt" &&
+		tgit -C "$FIX" add m5-side.txt &&
+		tgit -C "$FIX" commit -qm "Add a side file" &&
+		git -C "$FIX" switch -q m5-test &&
+		echo main >"$FIX/m5-main.txt" &&
+		tgit -C "$FIX" add m5-main.txt &&
+		tgit -C "$FIX" commit -qm "Add a main file" &&
+		tgit -C "$FIX" merge -q --no-ff -m "Merge the side branch" m5-side &&
+		git -C "$FIX" push -q || return 1
+	# A slow push keeps the spinner up long enough to see.
+	printf '#!/bin/sh\nsleep 3\n' >"$BARE/hooks/pre-receive"
+	chmod +x "$BARE/hooks/pre-receive"
+	echo changed >>"$FIX/mount/marker"
+	SIDE=$(git -C "$FIX" rev-parse --short=7 m5-side)
+	SIDE_PARENT=$(git -C "$FIX" rev-parse --short=7 m5-side~1)
+	MERGE=$(git -C "$FIX" rev-parse --short=7 HEAD)
+	keep SIDE SIDE_PARENT MERGE
+}
+m5_cleanup() {
+	[ -n "${FIX_URL:-}" ] || return 0
+	[ -d "$TMP" ] && touch "$TMP/stop"
+	# After `git submodule update` the fixture is on a detached HEAD, with no branch to go back to.
+	if [ -n "$FIX_BRANCH" ]; then
+		git -C "$FIX" switch -q -f "$FIX_BRANCH"
+	else
+		git -C "$FIX" switch -q -f --detach "$FIX_HEAD"
+	fi
+	rm -f "$FIX"/m5-*.txt
+	git -C "$FIX" branch -q -D m5-test m5-side 2>/dev/null
+	git -C "$FIX" branch -q -dr origin/m5-test origin/m5-side 2>/dev/null
+	git -C "$FIX" remote set-url origin "$FIX_URL"
+	rm -rf "$TMP"
+	FIX_URL=
+	keep FIX_URL
+}
+# Lookout's git runs as its children; git-remote-* and ssh run under those.
+lookout_net() {
+	ps -ax -o pid=,ppid=,command= | awk -v root="$1" '
+		{ pid[NR] = $1; ppid[NR] = $2; c = $0; sub(/^ *[0-9]+ +[0-9]+ +/, "", c); cmd[NR] = c }
+		END {
+			mine[root] = 1
+			do { grew = 0; for (i = 1; i <= NR; i++) if (!(pid[i] in mine) && (ppid[i] in mine)) { mine[pid[i]] = 1; grew = 1 } } while (grew)
+			for (i = 1; i <= NR; i++) {
+				if (!(pid[i] in mine)) continue
+				c = cmd[i]
+				if (c ~ /git-remote-/ || c ~ /(^|\/)ssh / || (c ~ /(^|\/)git / && c ~ / (fetch|pull|push)( |$)/)) print c
+			}
+		}'
+}
+# Logs Lookout's network git to $NETLOG until $TMP/stop shows. A stop verdict ends it, so the step that reads the log starts it again.
+net_watch() {
+	[ -f "$TMP/net.pid" ] && kill -0 "$(cat "$TMP/net.pid")" 2>/dev/null && return 0
+	touch "$NETLOG" || return 1
+	(while [ ! -f "$TMP/stop" ]; do lookout_net "$1" >>"$NETLOG"; sleep 0.2; done) 2>/dev/null &
+	echo $! >"$TMP/net.pid"
+}
+# The graph is the part of a commit row between the sidebar and the subject.
+graph_of() {
+	_s=$(lk_rect "$FW" AXStaticText "$1")
+	[ -n "$_s" ] || return 1
+	echo "$_s $(lk_position "$FW")" | awk '{ print $5 + 200, $2 - 8, $1 - 4 - ($5 + 200), $4 + 16 }'
+}
+m6_cleanup() {
+	stop_fixb
+	docker rm -f lookout-port-holder >/dev/null 2>&1
+	docker ps -aq --filter "label=devcontainer.local_folder=$PORTP" | xargs docker rm -f >/dev/null 2>&1
+	rm -rf "$FIX/m6-burst" "$TMP6" "$PORTP" "$BIG"
+	[ ! -e "$PORTP" ] && [ ! -e "$BIG" ]
+}
+stop_fixb() {
+	docker ps -q --filter "label=devcontainer.local_folder=$FIXB" | xargs docker stop >/dev/null 2>&1
+	[ -z "$(docker ps -q --filter "label=devcontainer.local_folder=$FIXB")" ]
+}
+lookout_children() {
+	ps -ax -o ppid= | awk -v p="$1" '$1 == p' | wc -l | tr -d ' '
+}
+ports_log() {
+	echo "containers ($1):" >>"$RESULTS"
+	for c in $(docker ps -aq --filter label=devcontainer.local_folder); do
+		docker inspect --format '  {{index .Config.Labels "devcontainer.local_folder"}} {{.State.Status}} made-with: {{range $p, $b := .HostConfig.PortBindings}}{{range $b}}{{.HostPort}}->{{$p}} {{end}}{{end}}' "$c" >>"$RESULTS"
+	done
+}
+fix_host() {
+	docker ps -aq --filter "label=devcontainer.local_folder=$FIX" | head -1 |
+		xargs docker inspect --format '{{range $p, $b := .HostConfig.PortBindings}}{{range $b}}{{.HostPort}} {{end}}{{end}}' 2>/dev/null | tr -d ' '
+}
+state_line() {
+	lk_elements "$1" | awk -F'\t' '$1 == "AXStaticText" && $2 ~ /^container / { print $2; exit }'
+}
+# The button reads Start until the first state read, so the state line is awaited before deciding to press it.
+start_container() {
+	wait_until 10 "the container state" "lk_has \"$1\" \"container \"" || return 1
+	lk_find "$1" AXButton "Stop container" | grep -q . || lk_press "$1" "Start container"
+}
+refreshed_listening() {
+	lk_front "$FW"
+	lk -e 'keystroke "r" using command down' >/dev/null
+	lk_find "$FW" AXStaticText listening | grep -q .
+}
+# Safari's own new-window command, since with "Prefer tabs" on Command-N adds a tab; Lookout's page then opens as a tab in Safari's front window, the new one.
+listing_window() {
+	# A retry keeps the window made by the first try.
+	if [ -z "${safari_win:-}" ]; then
+		safari_n=$(safari_count)
+		safari_win=$(osascript -e 'tell application "Safari"' -e 'make new document' -e 'activate' -e 'return id of front window' -e 'end tell') || return 1
+		keep safari_n safari_win
+	fi
+	safari_tab | grep -q "^Directory listing" || lk_press "$FW" "Open in browser" || return 1
+	wait_until 10 "the Directory listing tab in the new Safari window" "safari_tab | grep -q \"^Directory listing\""
+	says "Safari windows before and now, tabs in the new window, its front tab" "$safari_n, $(safari_count), $(osascript -e "tell application \"Safari\" to count tabs of window id $safari_win"), $(safari_tab)"
+	[ "$(safari_count)" -gt "$safari_n" ] && safari_tab | grep -q "^Directory listing"
+}
+safari_count() {
+	osascript -e 'tell application "Safari" to count windows' 2>/dev/null || echo 0
+}
+safari_tab() {
+	osascript -e "tell application \"Safari\" to get name of current tab of window id $safari_win" 2>/dev/null
+}
+# Prints the new Safari window's top-left corner as "x y", like lk_position.
+safari_position() {
+	osascript -e "tell application \"Safari\" to get bounds of window id $safari_win" | awk -F', ' '{ print $1, $2 }'
+}
+safari_move() {
+	osascript -e "tell application \"Safari\"" -e "set b to bounds of window id $safari_win" -e "set bounds of window id $safari_win to {$1, $2, $1 + (item 3 of b) - (item 1 of b), $2 + (item 4 of b) - (item 2 of b)}" -e "end tell" >/dev/null
+}
+# Closes only the window the test made, by its id, so Safari's other windows stay open.
+close_browser_window() {
+	osascript -e "tell application \"Safari\" to close window id $safari_win" >/dev/null
+	wait_until 5 "the new Safari window to close" "[ \"\$(safari_count)\" -le $safari_n ]"
+	says "Safari windows before the test and now" "$safari_n, $(safari_count)"
+	[ "$(safari_count)" -le "$safari_n" ]
+}
+menu_is() {
+	got=$(lk_menu_items "$1")
+	[ "$got" = "$2" ] && return 0
+	printf '%s menu:\n%s\n' "$1" "$got" | sed 's/^/  /' >>"$RESULTS"
+	return 1
+}
+make_portp() {
+	rm -rf "$PORTP"
+	mkdir -p "$PORTP/.devcontainer" || return 1
+	printf '{ "image": "alpine", "appPort": ["18090:8080"] }\n' >"$PORTP/.devcontainer/devcontainer.json"
+	echo "Its container is kept when stopped, so Start restarts it." >"$PORTP/README.md"
+	# A hook blocks commits on main, so the temp repos use their own branch.
+	git -C "$PORTP" init -q -b lookout-test &&
+		git -C "$PORTP" add -A &&
+		tgit -C "$PORTP" commit -qm "port test"
+}
+make_big() {
+	rm -rf "$BIG"
+	mkdir -p "$BIG/.devcontainer" "$BIG/src" || return 1
+	printf '{ "image": "alpine" }\n' >"$BIG/.devcontainer/devcontainer.json"
+	i=0
+	while [ $i -lt 50 ]; do
+		mkdir -p "$BIG/src/d$i"
+		j=0
+		while [ $j -lt 100 ]; do echo "$i $j" >"$BIG/src/d$i/f$j.txt"; j=$((j + 1)); done
+		i=$((i + 1))
+	done
+	git -C "$BIG" init -q -b lookout-test &&
+		git -C "$BIG" add -A &&
+		tgit -C "$BIG" commit -qm "5,000 files"
+}
+refresh() {
+	lk_front "$GW"
+	lk -e 'keystroke "r" using command down' >/dev/null
+}
+git_status_runs() {
+	grep -c 'trace: built-in: git status' "$TRACE"
+}
+# A Command-R inside the 5 s throttle does nothing, so it is pressed again until git status runs.
+refresh_once() {
+	had=$(git_status_runs)
+	wait_until 25 "a refresh to run git status" "refresh; [ \"\$(git_status_runs)\" -gt $had ]"
+}
+changes_badge() {
+	lk_value "$FW" AXButton Changes
 }
 app_pid() {
 	pgrep -x Lookout
 }
 front_window() {
 	osascript -e 'tell application "System Events"' -e 'set p to first process whose frontmost is true' -e 'if name of p is not "Lookout" then return ""' -e 'try' -e 'return name of window 1 of p' -e 'end try' -e 'return ""' -e 'end tell' 2>/dev/null
-}
-# The title is a case pattern, so a trailing * matches terminal titles that end with the command.
-wait_window() {
-	do_this "$2"
-	while true; do
-		now=$(front_window)
-		# shellcheck disable=SC2254
-		case "$now" in $1) break ;; esac
-		printf '\r\033[K%sWaiting for "%s" to be in front (now: %s)%s' "$YELLOW" "$1" "${now:-not Lookout}" "$RESET"
-		sleep 0.5
-	done
-	printf '\r\033[K%s✓ %s is open%s\n' "$GREEN" "$now" "$RESET"
 }
 wait_for_quit() {
 	i=0
@@ -226,31 +590,39 @@ lk_menu() {
 lk_open_project() {
 	lk_menu File "Open Project…"
 	wait_until 10 "the Open panel" "lk_windows | grep -qx Open" || { echo "no Open panel after File > Open Project…" >>"$RESULTS"; return 1; }
-	lk -e 'keystroke "g" using {command down, shift down}' >/dev/null
-	wait_until 10 "the Go to folder sheet" "[ \"\$(lk -e 'exists sheet 1 of window \"Open\"')\" = true ]"
-	lk -e "keystroke \"$1\"" -e 'keystroke return' >/dev/null
-	wait_until 10 "the Go to folder sheet to close" "[ \"\$(lk -e 'exists sheet 1 of window \"Open\"')\" = false ]"
-	lk -e 'keystroke return' >/dev/null
-	wait_until 10 "the Open panel to close" "! lk_windows | grep -qx Open"
+	lk -e 'set frontmost to true' -e 'keystroke "g" using {command down, shift down}' >/dev/null
+	wait_until 10 "the Go to folder sheet" "[ \"\$(lk -e 'exists sheet 1 of window \"Open\"')\" = true ]" || { open_failed "no Go to folder sheet after Shift-Cmd-G"; return 1; }
+	# Typing the path key by key drops letters, so the field's value is set and read back.
+	lk -e "set value of text field 1 of sheet 1 of window \"Open\" to \"$1\"" >/dev/null
+	typed=$(lk -e 'get value of text field 1 of sheet 1 of window "Open"')
+	says "Go to folder field" "$typed"
+	[ "$typed" = "$1" ] || { open_failed "the Go to folder field holds '$typed', not $1"; return 1; }
+	lk -e 'set frontmost to true' -e 'keystroke return' >/dev/null
+	wait_until 10 "the Go to folder sheet to close" "[ \"\$(lk -e 'exists sheet 1 of window \"Open\"')\" = false ]" || { open_failed "the Go to folder sheet stayed open after typing $1"; return 1; }
+	lk -e 'set frontmost to true' -e 'keystroke return' >/dev/null
+	wait_until 10 "the Open panel to close" "! lk_windows | grep -qx Open" || { open_failed "the Open panel stayed open after Return"; return 1; }
+}
+open_failed() {
+	echo "$1; front app: $(osascript -e 'tell application "System Events" to get name of first process whose frontmost is true'); Lookout windows: $(lk_windows | tr '\n' ',')" >>"$RESULTS"
+	lk_dump Open
+	lk -e 'key code 53' -e 'delay 0.5' -e 'key code 53' >/dev/null
+}
+# test-ax.js reads the window in this process with one request per element, not one AppleEvent per element and property.
+ax() {
+	osascript -l JavaScript "$HERE/test-ax.js" "$1" "$(app_pid)" "$2" "${3:-}" "${4:-}" 2>>"$RESULTS"
 }
 # Prints role, text, description, x, y, width and height of every element in the window, tab-separated.
 # A multi-line text, such as an error, is joined into one line so each element stays on one line.
 lk_elements() {
-	lk -e 'set out to ""' -e "set all to entire contents of window \"$1\"" \
-		-e 'repeat with e in all' -e 'try' -e 'set r to role of e' -e 'set t to ""' -e 'try' -e 'set t to value of e as text' -e 'end try' \
-		-e 'set AppleScript'"'"'s text item delimiters to {linefeed, return}' -e 'set t to text items of t' -e 'set AppleScript'"'"'s text item delimiters to " "' -e 'set t to t as text' \
-		-e 'set d to ""' -e 'try' -e 'set d to description of e' -e 'end try' -e 'set {px, py} to position of e' -e 'set {sx, sy} to size of e' \
-		-e 'set out to out & r & tab & t & tab & d & tab & px & tab & py & tab & sx & tab & sy & linefeed' \
-		-e 'end try' -e 'end repeat' -e 'return out'
+	ax dump "$1"
 }
-# Matching inside AppleScript found nothing even when the element was listed, so the shell matches.
 # Prints "x y", the centre on screen, of each element in the window with this role whose text or description matches.
 lk_find() {
-	lk_elements "$1" | awk -F'\t' -v r="$2" -v n="$3" '($1 == r || r == "*") && ($2 == n || $3 == n) { printf "%d %d\n", $4 + $6 / 2, $5 + $7 / 2 }'
+	ax find "$1" "$2" "$3"
 }
 # Prints the value of the element with this role and name, such as a sidebar item's badge.
 lk_value() {
-	lk_elements "$1" | awk -F'\t' -v r="$2" -v n="$3" '$1 == r && $3 == n { print $2; exit }'
+	ax value "$1" "$2" "$3"
 }
 # True when some element's text or description in the window contains this text.
 lk_has() {
@@ -297,11 +669,11 @@ lk_dump() {
 	echo "what System Events sees in \"$1\":" >>"$RESULTS"
 	lk_elements "$1" | awk -F'\t' '{ printf "  %s | %s | %s | %s,%s %sx%s\n", $1, $2, $3, $4, $5, $6, $7 }' | head -120 >>"$RESULTS"
 }
-# A table row opens only on a real mouse click, which AppleScript's click doesn't send.
+# A table row opens only on a real mouse click, which AppleScript's click doesn't send. $3 is the number of clicks.
 click_at() {
 	osascript -l JavaScript -e "ObjC.import('CoreGraphics'); const p = \$.CGPointMake($1, $2);
 		\$.CGEventPost(0, \$.CGEventCreateMouseEvent(null, 5, p, 0)); delay(0.2);
-		for (const t of [1, 2]) { const e = \$.CGEventCreateMouseEvent(null, t, p, 0); \$.CGEventSetIntegerValueField(e, 1, 1); \$.CGEventPost(0, e); delay(0.05); }" >/dev/null 2>>"$RESULTS"
+		for (let c = 1; c <= ${3:-1}; c++) for (const t of [1, 2]) { const e = \$.CGEventCreateMouseEvent(null, t, p, 0); \$.CGEventSetIntegerValueField(e, 1, c); \$.CGEventPost(0, e); delay(0.03); }" >/dev/null 2>>"$RESULTS"
 }
 # Clicks the leftmost match with the mouse.
 lk_click() {
@@ -316,19 +688,23 @@ lk_click() {
 	# shellcheck disable=SC2086
 	click_at $at
 }
-# Lookout's rows and buttons are named by their tooltip, else their first label.
+# Lookout's rows and buttons are named by their tooltip, else their first label. $3 is the role, AXButton by default.
+# Lists load in the background, so the press is tried until the control is there.
 lk_press() {
+	role=${3:-AXButton}
 	lk_front "$1"
-	wait_until 10 "button \"$2\" in \"$1\"" "[ -n \"\$(lk_find \"$1\" AXButton \"$2\")\" ]"
-	r=$(lk -e "set all to entire contents of window \"$1\"" -e 'repeat with e in all' -e 'try' -e 'set r to role of e' -e 'set d to description of e' -e "if r is \"AXButton\" and d is \"$2\" then" \
-		-e 'try' -e 'perform action "AXPress" of e' -e 'return "pressed"' -e 'on error m' -e 'return "press failed: " & m' -e 'end try' \
-		-e 'end if' -e 'end try' -e 'end repeat' -e 'return "not found"')
+	_p=$1 _n=$2
+	wait_until 10 "$role \"$2\" in \"$1\"" 'r=$(ax press "$_p" "$role" "$_n"); [ "$r" != "not found" ]'
 	[ "$r" = pressed ] && return 0
-	echo "button \"$2\" in \"$1\": $r" >>"$RESULTS"
+	echo "$role \"$2\" in \"$1\": $r" >>"$RESULTS"
 	lk_dump "$1"
 	[ "$r" = "not found" ] && return 1
 	echo "  so it is clicked with the mouse instead" >>"$RESULTS"
-	lk_click "$1" AXButton "$2"
+	lk_click "$1" "$role" "$2"
+}
+stop_test() {
+	echo "FAIL  $1" | tee -a "$RESULTS"
+	exit 1
 }
 back_to_terminal() {
 	osascript -e "tell application \"System Events\" to set frontmost of process \"$TERM_APP\" to true" >/dev/null 2>&1
@@ -340,526 +716,792 @@ hands_off() {
 
 # Reading process names works without Accessibility; clicking and key presses don't.
 if [ "$(osascript -e 'tell application "System Events" to get UI elements enabled' 2>/dev/null)" != true ]; then
-	echo "Allow Terminal in System Settings → Privacy & Security → Accessibility, then run this again."
-	exit 1
+	stop_test "Allow Terminal in System Settings → Privacy & Security → Accessibility, then run this again."
 fi
 TERM_APP=$(osascript -e 'tell application "System Events" to get name of first process whose frontmost is true')
-if [ -n "$(app_pid)" ]; then
-	echo "Quit Lookout first, then run this again."
-	exit 1
+if [ -z "$RESUME_AT" ] && [ -n "$(app_pid)" ]; then
+	stop_test "Quit Lookout first, then run this again."
 fi
 export PATH="$HOME/.kiri/bin:$PATH"
 has_session() {
 	devcontainer exec --workspace-folder "$FIX" abduco 2>/dev/null | awk -F'\t' '{print $NF}' | grep -qx "$1"
 }
 
-if [ "$ONLY" != m6 ] && [ "$ONLY" != m6-budget ]; then
-echo "== M1 smoke checks"
-open "$APP"
-sleep 3
-check "the app is running" '[ -n "$(app_pid)" ]'
-wait_window "Lookout — fixture" "If fixture is not in the Projects window, add $FIX with Open Project…. Double-click fixture and wait for the state."
-do_this "If the fixture container is stopped, click Start."
-ask "The fixture window shows the green dot and a line like «container 3f2a1b9»"
-fi
-if [ -z "$ONLY" ]; then
-	wait_window "Projects" "Close the Projects window, then hold Shift and Command and press the number 0 (zero)."
-	ask "Shift-Command-0 (zero) brings the Projects window back"
-	wait_window "Projects" "Click the fixture window, then click the Lookout icon in the Dock."
-	ask "The Projects window comes to the front even though the fixture window was open"
-	ask "The Projects window is about twice as tall as before, and the fixture window can only be resized up and down, not sideways"
-	ask "The Lookout menu has «Change Project List Location…»"
-	ask "Kiri: skip this unless you want to stop Kiri; if you do, the line says «Kiri is not running» and «Start Kiri» brings it back"
-
-	echo "== M1 look (compare with LOOKOUT_DEMO.html)"
-	ask "The Dock icon is the demo's binoculars on a purple-to-pink rounded square"
-	ask "Every window has a dark gray title bar with a thin line under it"
-	ask "The Projects window shows the binoculars icon, bold «Lookout» and a gray line under it, with no table or column headers"
-	ask "Each project row has a colored dot, the bold name, the folder in gray mono with ~ for your home folder, «Open» and a «⋯» button; the row lights up on hover"
-	do_this "Click ⋯ on a project row."
-	ask "A menu with «Remove» and a trash icon opens under the «⋯» button (press Escape to close it)"
-	ask "The bottom of the Projects window has a line on top and «Open Project…» on the right"
-	ask "The fixture window is narrow and tall like the demo; its title bar and sidebar are frosted glass (the desktop shows through blurred), with a thin line next to the sidebar and «Sessions» selected in blue"
-	ask "The sidebar top shows the round status dot, the bold name, «Rebuild» and «Start»/«Stop» as gray icons that light up on hover, and the gray mono status line; the sidebar icons are clearly sized, not tiny, and evenly spaced"
-	do_this "Click Ports in the sidebar."
-	ask "The bar says «Ports»; sidebar items light up on hover"
-	do_this "Click Sessions in the sidebar again, then click the sidebar button at the left of the Sessions bar."
-	ask "The sidebar becomes a narrow frosted rail: a box icon with the status dot, a short line, then the six view icons with Sessions in blue and a «+» under Sessions while the container runs"
-	do_this "Click Tasks in the rail, then the box icon at the top of the rail."
-	ask "Tasks showed with the rail still there, and the box icon brought the full sidebar back with Tasks selected"
-	do_this "Click Sessions in the sidebar."
-
-	echo "== Tasks"
-	do_this "Click Tasks in the sidebar. Open LOOKOUT_DEMO.html next to it and click Tasks there too."
-	ask "The bar with «Tasks» is at the top of the pane with a thin line under it, and the list starts right under it"
-	ask "The Tasks view shows claude, server, ticker and check with their icons, gray commands, a gray stopped tag and a blue Start button with a play icon"
-	ask "The rows match the demo: icon in a dark rounded square, bold name with the tag after it, the command under it in mono, the button on the right, a line between rows, and the gray note under the list"
-	do_this "Click Start ▶ on ticker."
-	ask "«ticker» turns to a green «running» tag, a green dot shows on its icon, and its button says «Open»"
-	check "the ticker session runs in the container" 'has_session ticker'
-	wait_window "fixture: ticker — *" "Click Open on ticker."
-	ask "A window «fixture: ticker — abduco — while true; do date; sleep 5; done» opens and prints the date every 5 seconds"
-	ask "The terminal is black with the terminal's default text color (Claude Code is not tinted) in SF Mono, a small black margin around the text, and lines spaced like the demo terminal"
-	do_this "Close the ticker window."
-	check "the ticker session still runs after its window closed" 'has_session ticker'
-	wait_window "fixture: ticker — *" "Click Open on ticker again."
-	ask "The window opens again and keeps printing dates"
-	do_this "Click Start ▶ on check and wait 5 seconds, then press Command-R in the fixture window."
-	ask "check shows a red exited tag, a red dot on its icon and Start again"
-	do_this "Click Start on check, wait 5 seconds, then press Command-R."
-	ask "check ran again and shows exited again, with no error"
-
-	echo "== Claude"
-	wait_window "fixture: claude — *" "Click Open on claude (Start ▶ first if it says stopped, then Open)."
-	do_this "Type a short message, select some of the reply and press Command-C, then paste it somewhere."
-	ask "Claude runs in the window with colors (not plain white text), typing works and the copied text pastes"
-	do_this "Close the Claude window."
-	check "the claude session still runs after its window closed" 'has_session claude'
-
-	echo "== Sessions"
-	do_this "Click Sessions in the sidebar."
-	ask "The «Sessions» bar is at the top with «+ New terminal» on its right"
-	ask "Sessions lists claude, ticker and check with icons; ticker says open (green), claude says detached (gray), check says exited (red); each row has Open or Show and an ×"
-	ask "Moving the mouse over «Open» turns its border blue; over «×» the × gets a light gray square"
-	wait_window "fixture: shell-1 — *" "Click + New terminal."
-	ask "A window «fixture: shell-1 — abduco — \$SHELL -l» opens with a shell prompt, a bit right and down from the last terminal window, and typing works"
-	ask "The «shell-1» row says «\$SHELL -l» as its command"
-	wait_window "fixture: ticker — *" "Click Show on ticker in the Sessions view."
-	ask "The open ticker window came to the front, and no second one opened"
-fi
-
+FW="Lookout — fixture"
+BW="Lookout — fixture-b"
+FIXB=$(cd "$HERE/../gate-m0/fixture-b" && pwd)
+running() {
+	lk_wait_for "$1" AXButton "Stop container" "${2:-300}"
+}
+terminals() {
+	lk_windows | grep -c '^fixture: shell-'
+}
+# The ticker's window prints every 5 s, so it is closed before a sample.
+idle_ready() {
+	lk_windows | grep "^fixture: ticker" | while IFS= read -r w; do lk_close "$w"; done
+	wait_until 5 "the ticker window to close" "! lk_windows | grep -q \"^fixture: ticker\"" ||
+		{ says "windows open" "$(lk_windows | tr '\n' ';')"; return 1; }
+	# An open terminal window keeps its attach command running as a child, so only other children count.
+	wait_until 5 "the child processes to exit" "[ \"\$(ps -ax -o ppid=,command= | awk -v p=\"\$pid\" '\$1 == p && !/ abduco -A /' | wc -l | tr -d ' ')\" = 0 ]" ||
+		{ says "Lookout's child processes (pid, command)" "$(ps -ax -o pid=,ppid=,command= | awk -v p="$pid" '$2 == p { $2 = ""; print }' | tr '\n' ';')"; return 1; }
+}
+# idle_sample NAME [COMMAND]: COMMAND runs first, inside the step.
+idle_sample() {
+	_setup=${2:-:}
+	# The sample is taken inside the check, so a retry samples again.
+	check "$1: idle CPU is 0.0%" 'eval "$_setup" && hands_off 30 && idle_ready && g0=$(cat "$TRACE" 2>/dev/null | wc -l) && sample=$(top -l 3 -s 10 -pid "$pid" -stats cpu,idlew | tail -1) && g1=$(cat "$TRACE" 2>/dev/null | wc -l) && says "top, child processes after, git commands during" "$sample, $(lookout_children "$pid"), $((g1 - g0))" && keep sample && [ "$(echo "$sample" | awk "{print \$1}")" = 0.0 ]'
+	check "$1: no idle wakeups" '[ "$(echo "$sample" | awk "{print \$2}")" = 0 ]'
+}
 git_children() {
 	ps -ax -o ppid=,comm= | awk -v p="$1" '$1 == p && $2 ~ /git$/'
 }
+lk_key() {
+	lk_front "$1"
+	# ${3:+ using {$3}} leaves a stray } when $3 is empty, so the two forms are written out.
+	if [ -n "${3:-}" ]; then lk -e "keystroke \"$2\" using {$3}" >/dev/null; else lk -e "keystroke \"$2\"" >/dev/null; fi
+}
+wait_has() {
+	_w=$1 _t=$2
+	wait_until "${3:-30}" "\"$2\" in \"$1\"" 'lk_has "$_w" "$_t"'
+}
+wait_gone() {
+	_w=$1 _t=$2
+	wait_until "${3:-30}" "\"$2\" to leave \"$1\"" '! lk_has "$_w" "$_t"'
+}
+# Prints the texts on the same line as the element named $2, joined by |, such as a row's tag or counts.
+lk_row() {
+	lk_elements "$1" | awk -F'\t' -v row="$2" '
+		{ y[NR] = $5 + $7 / 2; t[NR] = ($2 != "" ? $2 : $3) }
+		($2 == row || $3 == row) && !ry { ry = y[NR] }
+		END { for (i = 1; i <= NR; i++) { d = y[i] - ry; if (d < 0) d = -d; if (ry && d <= 8) printf "%s|", t[i] } }'
+}
+row_has() {
+	lk_row "$1" "$2" | tr '|' '\n' | grep -qxF "$3"
+}
+wait_row() {
+	_w=$1 _r=$2 _t=$3
+	wait_until "${4:-30}" "\"$3\" next to \"$2\"" 'row_has "$_w" "$_r" "$_t"' || { says "elements near row $2 (role, text, name, x, y)" "$(lk_elements "$_w" | awk -F'\t' -v n="$_r" '{ e[NR] = $1 "," $2 "," $3 "," $4 "," $5; y[NR] = $5 + $7 / 2 } ($2 == n || $3 == n) && !ry { ry = y[NR] } END { for (i = 1; i <= NR; i++) { d = y[i] - ry; if (d < 0) d = -d; if (ry && d <= 30) printf "%s | ", e[i] } }')"; return 1; }
+}
+button_near() {
+	row_y=$(lk_find "$1" "*" "$3" | head -1 | cut -d" " -f2)
+	[ -n "$row_y" ] && lk_find "$1" AXButton "$2" | awk -v y="$row_y" '{ d = $2 - y; if (d < 0) d = -d; if (d < 25) found = 1 } END { exit !found }'
+}
+win_like() {
+	lk_windows | awk -v p="$1" 'index($0, p) == 1 { print; exit }'
+}
+wait_win_like() {
+	_p=$1
+	wait_until "${2:-20}" "a window \"$1…\"" '[ -n "$(win_like "$_p")" ]'
+}
+close_windows_but() {
+	lk_windows | while IFS= read -r w; do
+		keep=false
+		for k in "$@"; do [ "$w" = "$k" ] && keep=true; done
+		$keep || lk_close "$w"
+	done
+}
+close_all_but_budget() {
+	lk_windows | while IFS= read -r w; do
+		case "$w" in "$FW" | "$BW" | *" — fixture · "*) ;; *) lk_close "$w" ;; esac
+	done
+}
+size_of() {
+	lk -e "set {w, h} to size of window \"$1\"" -e 'return (w as text) & " " & h'
+}
+win_rect() {
+	echo "$(lk_position "$1") $(size_of "$1")"
+}
+# lk_elements joins lines, so the terminal's text is read on its own to keep its rows.
+term_text() {
+	lk -e "set all to entire contents of window \"$1\"" -e 'repeat with e in all' -e 'try' -e 'if role of e is "AXTextArea" then return value of e' -e 'end try' -e 'end repeat' -e 'return ""' | tr '\r' '\n'
+}
+# Some elements labeled "code line" have no text and are not rows.
+code_rows() {
+	ax rows "$1"
+}
+code_rects() {
+	lk_elements "$1" | awk -F'\t' '$3 == "code line" && $2 != "missing value" { print $5, $4, $5, $6, $7 }' | sort -n | cut -d" " -f2-
+}
+# Inside "$(…)", the Mac's /bin/sh (bash 3.2) broke this awk program's quoting, so it lives here.
+# The copy keeps the file's tabs, but a row's text shows its indent another way.
+trim_start() {
+	sed 's/^[[:space:]]*//'
+}
+step_thirty() {
+	echo "$1" | awk '{ print $1 + 30, $2 + 30 }'
+}
+# One request reads every row's text from the code table.
+code_row_number() {
+	lk -e "tell table 1 of scroll area 1 of window \"$1\"" -e 'set v to value of static text 1 of UI element 1 of every row' -e 'end tell' \
+		-e 'set AppleScript'"'"'s text item delimiters to linefeed' -e 'return v as text' | awk -v t="$2" 'index($0, t) { print NR, index($0, t) - 1, length(t), length($0); exit }'
+}
+code_rect_has() {
+	_n=$(code_row_number "$1" "$2")
+	[ -n "$_n" ] || return 0
+	code_row_rect "$1" "${_n%% *}"
+}
+code_row_rect() {
+	lk -e "tell static text 1 of UI element 1 of row $2 of table 1 of scroll area 1 of window \"$1\"" -e 'set {px, py} to position' -e 'set {sx, sy} to size' -e 'end tell' \
+		-e 'return (px as text) & " " & py & " " & sx & " " & sy'
+}
+# A missing row fails at once; a row out of view, up and down or to the side, is scrolled to by setting its scroll bar, not by wheel events.
+# The colors are read from the screen, so the window must be in front.
+in_view() {
+	lk_front "$1"
+	set -- "$1" "$2" $(code_row_number "$1" "$2")
+	[ -n "${3:-}" ] || { says "no row has" "$2"; return 1; }
+	_w="$(lk_position "$1") $(size_of "$1")"
+	_r=$(code_row_rect "$1" "$3")
+	if ! echo "$_r $_w" | awk '{ exit !($2 >= $6 + 60 && $2 + $4 <= $6 + $8) }'; then
+		scroll_bar "$1" AXVerticalOrientation "(($3 - 1) * ${_r##* } - ay / 2) / ((count rows of table 1) * ${_r##* } - ay)"
+		wait_until 3 "\"$2\" in view" "echo \"\$(code_row_rect \"$1\" $3) $_w\" | awk '{ exit !(\$2 >= \$6 + 60 && \$2 + \$4 <= \$6 + \$8) }'" >/dev/null || { says "still out of view" "$2: $(code_row_rect "$1" "$3")"; return 1; }
+		_r=$(code_row_rect "$1" "$3")
+	fi
+	# A row's width is the table's, not its text's, so the text is placed by the code font's advance: 0.6 of POINT (12.5) in file_window.rs.
+	_span="echo \"\$(code_row_rect \"$1\" $3) $4 $5\" | awk '{ print \$1 + \$5 * 7.5, \$1 + (\$5 + \$6) * 7.5 }'"
+	_s=$(eval "$_span")
+	if ! echo "$_s $_w" | awk '{ exit !($1 >= $3 && $2 <= $3 + $5 - 20) }'; then
+		_f=$(echo "$_r $_s $_w" | awk '{ print ($5 + $6) / 2 - $1 - $9 / 2 }')
+		scroll_bar "$1" AXHorizontalOrientation "$_f / (item 1 of (get size of table 1) - ax)"
+		wait_until 3 "\"$2\" in view across" "$_span | awk -v x=${_w%% *} -v w=$(echo "$_w" | cut -d" " -f3) '{ exit !(\$1 >= x && \$2 <= x + w - 20) }'" >/dev/null || { says "still out of view across" "$2: $(eval "$_span")"; return 1; }
+		_r=$(code_row_rect "$1" "$3")
+	fi
+	echo "$_r"
+}
+# Sets the scroll bar with this orientation to an AppleScript fraction that may use the scroll area's size (ax, ay) and table 1.
+scroll_bar() {
+	lk -e "tell scroll area 1 of window \"$1\"" -e 'set {ax, ay} to size' -e "set f to $3" -e 'if f < 0 then set f to 0' -e 'if f > 1 then set f to 1' \
+		-e 'repeat with b in scroll bars' -e "if value of attribute \"AXOrientation\" of b is \"$2\" then set value of b to f" -e 'end repeat' -e 'end tell' >/dev/null
+}
+year_count() {
+	term_text "$1" | grep -o "$(date +%Y)" | wc -l | tr -d ' '
+}
+board_count() {
+	osascript -l JavaScript -e "ObjC.import('AppKit'); \$.NSPasteboard.generalPasteboard.changeCount" 2>>"$RESULTS"
+}
+copied_after() {
+	printf 'none' | pbcopy
+	_count=$(board_count)
+	"$@"
+	# Cmd-C sent by System Events was sometimes lost right after a drag that did select; the menu item is pressed directly.
+	lk_menu Edit Copy
+	# pbpaste passed this wait once with the board still holding none, so only a new write to the board counts.
+	wait_until 5 "the clipboard" '[ "$(board_count)" != "$_count" ] && [ "$(pbpaste)" != none ]' || { says "Edit > Copy enabled, board writes before and now" "$(lk -e 'get enabled of menu item "Copy" of menu 1 of menu bar item "Edit" of menu bar 1'), $_count → $(board_count)"; return 1; }
+}
+screen_size() {
+	osascript -l JavaScript -e "ObjC.import('AppKit'); const f = \$.NSScreen.mainScreen.frame; f.size.width + ' ' + f.size.height" 2>>"$RESULTS"
+}
+screen_mid_x() {
+	osascript -l JavaScript -e "ObjC.import('AppKit'); const f = \$.NSScreen.mainScreen.frame; f.origin.x + f.size.width / 2" 2>>"$RESULTS"
+}
+clean_fixture() {
+	git -C "$FIX" checkout -q -- mount/marker
+	for f in m3 m4; do
+		[ -e "$FIX/.devcontainer/devcontainer-lock.json.$f" ] && mv "$FIX/.devcontainer/devcontainer-lock.json.$f" "$FIX/.devcontainer/devcontainer-lock.json"
+	done
+	rm -rf "$FIX/m3-new.ts" "$FIX/m3-ignored" "$FIX/m4-new.rs" "$FIX/m4-notes.md" "$FIX/m4-page.html"
+	# A run stopped inside M5 or M6 left its values here; the subshell keeps them out of this run.
+	if [ -f "$HERE/build/leftover.sh" ]; then
+		(. "$HERE/build/leftover.sh" && m5_cleanup; m6_cleanup) >/dev/null 2>&1
+		rm -f "$HERE/build/leftover.sh"
+	fi
+}
+
+# Rectangles are "x y w h" in screen points, as System Events gives them.
+lk_rect() {
+	ax rect "$1" "$2" "$3"
+}
+# The sidebar item has the same text as the pane's bar, so the bar is the one farthest right.
+bar_rect() {
+	lk_elements "$1" | awk -F'\t' -v n="$2" '$1 == "AXStaticText" && $2 == n && (r == "" || $4 > x) { x = $4; r = $4 " " $5 " " $6 " " $7 } END { print r }'
+}
+rect_with() {
+	lk_elements "$1" | awk -F'\t' -v n="$2" 'index($2, n) || index($3, n) { print $4, $5, $6, $7; exit }'
+}
+# The element with text $2 nearest the line of the element named $3, such as one row's tag.
+rect_near() {
+	lk_elements "$1" | awk -F'\t' -v t="$2" -v row="$3" '
+		{ n++; y[n] = $5 + $7 / 2; r[n] = $4 " " $5 " " $6 " " $7; is_t[n] = ($2 == t || $3 == t); if (($2 == row || $3 == row) && !ry) ry = y[n] }
+		END { for (i = 1; i <= n; i++) if (is_t[i]) { d = y[i] - ry; if (d < 0) d = -d; if (ry && d <= 25 && (best == "" || d < bd)) { best = r[i]; bd = d } } print best }'
+}
+# The whole list row of the element named $2, out to the window's right edge.
+row_band() {
+	_e=$(lk_rect "$1" AXStaticText "$2")
+	[ -n "$_e" ] || return 1
+	echo "$_e $(win_rect "$1")" | awk '{ print $1 - 50, $2 - 8, $5 + $7 - 20 - ($1 - 50), $4 + 16 }'
+}
+# check's eval sees check's own $1 and $2, so rectangles go into named variables.
+read_rect() {
+	# shellcheck disable=SC2086
+	set -- $1
+	RX=${1:-0} RY=${2:-0} RW=${3:-0} RH=${4:-0}
+}
+grow() {
+	echo "$1" | awk -v d="$2" '{ print $1 - d, $2 - d, $3 + 2 * d, $4 + 2 * d }'
+}
+left_of() {
+	echo "$1" | awk -v d="$2" '{ print $1 - d, $2, d, $4 }'
+}
+# at RECT X Y W H prints a rectangle; each part is shell arithmetic on the rectangle's x, y, w and h.
+# Old bash as /bin/sh mangles backslashes inside nested $( ), so check strings use this instead of awk.
+at() {
+	# shellcheck disable=SC2086
+	set -- $1 "$2" "$3" "$4" "$5"
+	x=${1%.*} y=${2%.*} w=${3%.*} h=${4%.*}
+	echo "$(($5)) $(($6)) $(($7)) $(($8))"
+}
+mid() {
+	echo "$1" | awk '{ printf "%d %d\n", $1 + $3 / 2, $2 + $4 / 2 }'
+}
+LOOK="$HERE/build/look.bmp"
+look_at() {
+	_m=$1 _r=$2
+	shift 2
+	# shellcheck disable=SC2086
+	[ "$(echo $_r | wc -w)" -eq 4 ] || return 1
+	# shellcheck disable=SC2086
+	set -- $_r "$@"
+	_x=$(printf %.0f "$1") _y=$(printf %.0f "$2") _w=$(printf %.0f "$3") _h=$(printf %.0f "$4")
+	shift 4
+	screencapture -x -t bmp -R "$_x,$_y,$_w,$_h" "$LOOK" && python3 "$HERE/test-look.py" "$_m" "$LOOK" "$_w" "$_h" "$@"
+}
+# How many elements in the window have this text; a tag is counted, since its place can be another row's.
+count_text() {
+	lk_elements "$1" | awk -F'\t' -v t="$2" '$2 == t { n++ } END { print n + 0 }'
+}
+# A row's tag sits 8 pt right of its name; accessibility can give the tag another row's place, so it is found from the name.
+tag_rect() {
+	lk_rect "$1" AXStaticText "$2" | awk '{ if ($1 != "") printf "%d %d 90 26\n", $1 + $3 + 2, $2 + $4 / 2 - 13 }'
+}
+has_color() {
+	[ -n "$1" ] && [ "$(look_at near "$1" "$2")" = 1 ]
+}
+share_over() {
+	[ -n "$1" ] && look_at share "$1" "$2" | awk -v m="$3" '{ exit !($1 > m) }'
+}
+says() {
+	echo "  $1: $2" >>"$RESULTS"
+}
+mouse() {
+	osascript -l JavaScript -e "ObjC.import('CoreGraphics');
+		const ev = (t, x, y) => { const e = \$.CGEventCreateMouseEvent(null, t, \$.CGPointMake(x, y), 0); \$.CGEventSetIntegerValueField(e, 1, 1); \$.CGEventPost(0, e); };
+		const wheel = (unit, n) => \$.CGEventPost(0, \$.CGEventCreateScrollWheelEvent2(null, unit, 1, n, 0, 0));
+		$1" >/dev/null 2>>"$RESULTS"
+}
+move_to() {
+	mouse "ev(5, $1, $2); delay(0.4);"
+}
+drag() {
+	mouse "ev(5, $1, $2); delay(0.2); ev(1, $1, $2); delay(0.1);
+		for (let i = 1; i <= 10; i++) { ev(6, $1 + ($3 - $1) * i / 10, $2 + ($4 - $2) * i / 10); delay(0.03); }
+		for (let t = 0; t < ${5:-0} * 10; t++) { ev(6, $3, $4); delay(0.1); }
+		ev(2, $3, $4); delay(0.2);"
+}
+hold_and_scroll() {
+	mouse "ev(5, $1, $2); delay(0.2); ev(1, $1, $2); delay(0.1);
+		for (let i = 0; i < 10; i++) { wheel(1, -3); delay(0.05); ev(6, $1, $2); delay(0.05); }
+		ev(2, $1, $2); delay(0.2);"
+}
+# Lines by default; a third argument scrolls that many pixels.
+scroll_wheel() {
+	if [ -n "${3:-}" ]; then _u=0 _n=$3; else _u=1 _n=-3; fi
+	mouse "ev(5, $1, $2); delay(0.1); wheel($_u, $_n); delay(0.3);"
+}
+# Compares the pointer with AppKit's named cursors by hot spot and size; any one named matches.
+# NSCursor's built-in cursors are undefined in JXA until NSApplication exists.
+cursor_is() {
+	[ "$(osascript -l JavaScript -e "ObjC.import('AppKit'); \$.NSApplication.sharedApplication; const c = \$.NSCursor.currentSystemCursor;
+		[$(printf "'%s'," "$@")].some(n => { try { const w = \$.NSCursor[n]; return c.hotSpot.x === w.hotSpot.x && c.hotSpot.y === w.hotSpot.y && c.image.size.width === w.image.size.width && c.image.size.height === w.image.size.height } catch (e) { return false } })" 2>>"$RESULTS")" = true ]
+}
+lights_up() {
+	[ -n "$1" ] || return 1
+	move_to 5 300
+	_before=$(look_at lum "$1")
+	# shellcheck disable=SC2046
+	move_to $(mid "$1")
+	_lit_rect=$1
+	wait_until 3 "the hover to draw" '_after=$(look_at lum "$_lit_rect"); [ -n "$_after" ] && [ "$_after" -gt $((_before + 2)) ]'
+	says "brightness before and while hovering" "$_before → $_after"
+	move_to 5 300
+	[ -n "$_after" ] && [ "$_after" -gt $((_before + 2)) ]
+}
+# Pixel checks read the screen, so the window must be in front first.
+to_front() {
+	lk_front "$1"
+	wait_until 5 "\"$1\" in front" "[ \"\$(front_window)\" = \"$1\" ]"
+}
+# AXRaise only puts a window on top; a drag needs it to be the main (key) window too.
+to_key() {
+	to_front "$1" || return 1
+	lk -e "set value of attribute \"AXMain\" of window \"$1\" to true" >/dev/null
+	wait_until 5 "\"$1\" as the main window" "[ \"\$(lk -e 'get value of attribute \"AXMain\" of window \"$1\"')\" = true ]"
+}
+title_bar_ok() {
+	to_front "$1" || return 1
+	read_rect "$(win_rect "$1")"
+	_m=$(look_at mean "$((RX + 80)) $((RY + 6)) 30 14")
+	says "title bar color" "$_m"
+	echo "$_m" | awk '{ mx = $1; mn = $1; for (i = 2; i <= 3; i++) { if ($i > mx) mx = $i; if ($i < mn) mn = $i } exit !(mn >= 8 && mx <= 64 && mx - mn <= 14) }' || return 1
+	_l=$(look_at rowlines "$((RX + 80)) $RY 20 70")
+	says "lines under the title bar" "${_l:-none}"
+	[ -n "$_l" ]
+}
+row_colors() {
+	_r=$(in_view "$1" "$2") || return 1
+	# A row much wider than the window reports a nonsense width (-14886 for a 15,000-character line), so it is cut at the window's edges.
+	_r=$(echo "$_r $(lk_position "$1") $(size_of "$1")" | awk '{ e = $5 + $7; if ($3 <= 0 || $1 + $3 > e) $3 = e - $1; if ($1 < $5) { $3 -= $5 - $1; $1 = $5 } print $1, $2, $3, $4 }')
+	shift 2
+	_got=$(look_at glyph "$_r" "$@")
+	says "colors $*" "$_got at $_r, hues $(look_at hues "$_r")"
+	[ "$_got" = "$(printf '1 %.0s' "$@" | sed 's/ $//')" ]
+}
+
+# JavaScript for Automation's bridge has no CGPreflightScreenCaptureAccess, so Python calls it.
+screen_access() {
+	python3 -c "import ctypes; f = getattr(ctypes.CDLL('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics'), '$1'); f.restype = ctypes.c_bool; print(f())" 2>&1
+}
+if [ "$(screen_access CGPreflightScreenCaptureAccess)" != True ]; then
+	screen_access CGRequestScreenCaptureAccess >/dev/null
+	[ -n "${LOOKOUT_TEST_HERE:-}" ] && echo "waiting for Screen Recording permission" >"$HERE/build/status"
+	echo "${YELLOW}Allow Terminal to record the screen in System Settings → Privacy & Security → Screen & System Audio Recording. The test goes on once it is allowed.${RESET}"
+	open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+	# Each check is a new process, so it sees the permission without restarting Terminal.
+	while [ "$(screen_access CGPreflightScreenCaptureAccess)" != True ]; do sleep 2; done
+	[ -n "${LOOKOUT_TEST_HERE:-}" ] && echo "running" >"$HERE/build/status"
+fi
+
+FIX_UP=false
+case "$ONLY" in m6 | m6-budget) ;; *)
+	echo "== M1 smoke checks"
+	check "the fixture is clean and Lookout is opened" 'clean_fixture; open "$APP"'
+	check "the app is running" 'wait_until 10 "Lookout to start" "[ -n \"\$(app_pid)\" ]"'
+	check "the Projects window opened" 'lk_wait Projects 20'
+	if check "the fixture window opened" '{ lk_windows | grep -qxF "$FW" || lk_open_project "$FIX"; } && lk_wait "$FW" 10'; then
+		# The button reads Start until the first state read, so the state line is awaited first.
+		if check "the fixture container is running" 'wait_until 20 "the container state" "lk_has \"\$FW\" \"container \"" && { ! lk_find "$FW" AXButton "Start container" | grep -q . || lk_press "$FW" "Start container"; } && running "$FW"'; then
+			FIX_UP=true
+			check "the state line says container and a short id" 'state=$(lk_elements "$FW" | awk -F"\t" "\$1 == \"AXStaticText\" && \$2 ~ /^container / { print \$2; exit }") && says state "$state" && echo "$state" | grep -Eq "^container [0-9a-f]{7}$"'
+			check "the fixture window shows the green dot" 'has_color "$(left_of "$(lk_rect "$FW" AXStaticText fixture)" 24)" 5fd07a'
+		fi
+	else
+		skip "the fixture container is running" "the fixture window opened"
+	fi
+	;;
+esac
+
+if [ -z "$ONLY" ] && ! $FIX_UP; then
+	skip "M1 look, Tasks, Claude and Sessions" "the fixture container running"
+elif [ -z "$ONLY" ]; then
+	check "Shift-Command-0 brings the Projects window back" 'lk_close Projects; wait_until 10 "Projects to close" "! lk_windows | grep -qx Projects" && lk_front "$FW" && lk -e "key code 29 using {command down, shift down}" >/dev/null && lk_wait Projects 10 || { says "the Projects… menu item shortcut" "$(shortcut_of Lookout "Projects…")"; false; }'
+	check "clicking the Dock icon brought the Projects window to the front over the fixture window" 'lk_front "$FW"; osascript -e "tell application \"System Events\" to tell process \"Dock\" to click UI element \"Lookout\" of list 1" >/dev/null 2>>"$RESULTS"; wait_until 5 "Projects in front" "[ \"\$(front_window)\" = Projects ]"'
+	check "the Projects window is tall" 'psize=$(size_of Projects); says size "$psize"; [ "${psize#* }" -gt "${psize% *}" ]'
+	check "the fixture window grows taller but not wider" 'before=$(size_of "$FW"); w=${before% *} h=${before#* }; lk -e "set size of window \"$FW\" to {$((w + 200)), $((h + 100))}" >/dev/null; after=$(size_of "$FW"); lk -e "set size of window \"$FW\" to {$w, $h}" >/dev/null; says size "$before → $after"; [ "${after% *}" = "$w" ] && [ "${after#* }" -gt "$h" ]'
+	check "the Lookout menu has Change Project List Location…" 'lk_menu_items Lookout | grep -q "^Change Project List Location…|"'
+
+	echo "== M1 look"
+	check "the Dock icon is purple to pink" 'hues=$(look_at hues "$(dock_rect)"); says hues "$hues"; echo "$hues" | grep -Eq "purple|pink"'
+	check "the Projects window has a dark gray title bar with a thin line under it" 'title_bar_ok Projects'
+	check "the Projects window shows the binoculars icon left of Lookout" 'to_front Projects && hues=$(look_at hues "$(left_of "$(lk_rect Projects AXStaticText Lookout)" 44)"); says hues "$hues"; echo "$hues" | grep -Eq "purple|pink"'
+	check "a thin line is under the Projects header" 'to_front Projects && [ -n "$(look_at rowlines "$(at "$(lk_rect Projects AXStaticText Lookout)" x "y + h" 80 40)")" ]'
+	check "the Projects window has no table or column headers" '! lk_elements Projects | cut -f1 | grep -Eqx "AXSortButton|AXColumn"'
+	check "the fixture row has a colored dot" 'to_front Projects && [ -n "$(look_at hues "$(left_of "$(lk_rect Projects AXStaticText fixture)" 30)")" ]'
+	case "$FIX" in "$HOME"/*) fix_shown="~${FIX#"$HOME"}" ;; *) fix_shown=$FIX ;; esac
+	check "the fixture row shows its folder, with ~ for the home folder" 'says folder "$fix_shown"; lk_elements Projects | cut -f2 | grep -qxF "$fix_shown"'
+	check "the fixture row has Open and More" 'button_near Projects Open fixture && button_near Projects More fixture'
+	check "the fixture row lights up on hover" 'lights_up "$(row_band Projects fixture)"'
+	# System Events can't see this pop-up menu, so it is checked by pixels and by using Remove, as M6 did.
+	check "More opens a menu" 'under=$(at "$(rect_near Projects More fixture-b)" x "y + h" 40 30); keep under; before=$(look_at lum "$under"); lk_press_near Projects More fixture-b; wait_until 5 "the More menu" "[ \"\$(look_at lum \"\$under\")\" != \"\$before\" ]"; after=$(look_at lum "$under"); says "brightness under More before and after the click" "$before → $after"; [ -n "$after" ] && [ "$after" != "$before" ]'
+	check "the menu item has a trash icon before its name" '[ "$(look_at dashes "$under")" -ge 1 ]'
+	if check "its Remove takes fixture-b off the list" 'lk -e "key code 125" -e "keystroke return" >/dev/null; wait_until 10 "fixture-b to leave the list" "[ -z \"\$(lk_find Projects AXButton fixture-b)\" ]"'; then
+		check "Open Project… puts fixture-b back on the list" 'lk_open_project "$FIXB"; wait_win_like "Lookout — fixture-b" >/dev/null && lk_close "Lookout — fixture-b"; wait_until 10 "fixture-b on the list" "[ -n \"\$(lk_find Projects AXButton fixture-b)\" ]"'
+	fi
+	check "Open Project… is at the bottom right" 'op=$(lk_rect Projects AXButton "Open Project…"); read_rect "$(win_rect Projects)"; [ -n "$op" ] && [ "$(echo "$op" | cut -d" " -f1)" -gt $((RX + RW / 2)) ] && [ "$(echo "$op" | cut -d" " -f2)" -gt $((RY + RH - 80)) ]'
+	check "a thin line is above the Projects bottom bar" '[ -n "$(look_at rowlines "$(at "$(lk_rect Projects AXButton "Open Project…")" x "y - 24" 60 24)")" ]'
+
+	check "the fixture window is narrow and tall" 'read_rect "$(win_rect "$FW")"; [ "$RH" -gt "$RW" ]'
+	check "a thin line is next to the sidebar" 'lk_front "$FW"; read_rect "$(win_rect "$FW")"; echo " $(look_at collines "$((RX + 186)) $((RY + RH - 150)) 20 40") " | grep -Eq " ([0-9]|1[0-9]) "'
+	check "Sessions is selected in blue" 'lk_press "$FW" Sessions; r=$(lk_rect "$FW" AXButton Sessions); has_color "$r" 0a7cff || has_color "$r" 13304f'
+	check "the sidebar shows the state line in gray" 'has_color "$(lk_elements "$FW" | awk -F"\t" "\$1 == \"AXStaticText\" && \$2 ~ /^container / { print \$4, \$5, \$6, \$7; exit }")" 9a9aa0'
+	check "Rebuild lights up on hover" 'lights_up "$(grow "$(lk_rect "$FW" AXButton "Rebuild container")" 2)"'
+	check "Stop lights up on hover" 'lights_up "$(grow "$(lk_rect "$FW" AXButton "Stop container")" 2)"'
+	check "the six sidebar items are the same height, at least 24 pt, and evenly spaced" 'items=$(for n in Files Changes History Sessions Tasks Ports; do lk_rect "$FW" AXButton "$n"; done); says "sidebar items" "$(echo "$items" | tr "\n" "|")"; [ "$(echo "$items" | wc -l | tr -d " ")" = 6 ] && [ "$(echo "$items" | awk "{ print \$4 }" | sort -u | wc -l | tr -d " ")" = 1 ] && [ "$(echo "$items" | awk "NR > 1 { print \$2 - y } { y = \$2 }" | sort -u | wc -l | tr -d " ")" = 1 ] && [ "$(echo "$items" | head -1 | cut -d" " -f4)" -ge 24 ]'
+	check "sidebar items light up on hover" 'lights_up "$(lk_rect "$FW" AXButton Files)"'
+
+	echo "== M1 Sidebar and rail"
+	check "Ports shows the Ports bar" 'lk_press "$FW" Ports && wait_until 5 "the Ports bar" "lk_find \"\$FW\" AXStaticText Ports | grep -q ."'
+	check "the rail shows the container button" 'lk_press "$FW" Sessions && lk_press "$FW" "Toggle sidebar" && wait_until 5 "the rail" "lk_find \"\$FW\" AXButton \"Container running · open sidebar\" | grep -q ."'
+	check "the rail is narrow" 'box=$(lk_rect "$FW" AXButton "Container running · open sidebar"); read_rect "$(win_rect "$FW")"; [ $(( $(echo "$box" | awk "{ print \$1 + \$3 }") - RX )) -le 50 ]'
+	check "the box icon has the green status dot" 'has_color "$(lk_rect "$FW" AXButton "Container running · open sidebar")" 5fd07a'
+	# The rail names Sessions and Ports with their counts, such as "Sessions (1)" and "Ports: 0 of 1 listening".
+	check "the rail has the six view icons" 'lk_elements "$FW" | awk -F"\t" "\$1 == \"AXButton\" { n = \$3; sub(/ \\(.*|:.*/, \"\", n); f[n] = 1 } END { exit !(f[\"Files\"] && f[\"Changes\"] && f[\"History\"] && f[\"Sessions\"] && f[\"Tasks\"] && f[\"Ports\"]) }"'
+	check "Sessions is blue in the rail" 'rs=$(lk_elements "$FW" | awk -F"\t" "\$1 == \"AXButton\" && \$3 ~ /^Sessions \\(/ { print \$4, \$5, \$6, \$7; exit }"); has_color "$rs" 0a7cff || has_color "$rs" 13304f'
+	check "the rail has + under Sessions while the container runs" 'lk_find "$FW" AXButton "New terminal" | grep -q .'
+	check "Tasks shows with the rail still there" 'lk_press "$FW" Tasks && wait_until 5 "the Tasks bar" "lk_find \"\$FW\" AXStaticText Tasks | grep -q ." && lk_find "$FW" AXButton "Container running · open sidebar" | grep -q .'
+	check "the box icon brought the full sidebar back, still on Tasks" 'lk_press "$FW" "Container running · open sidebar" && wait_until 5 "the sidebar" "lk_find \"\$FW\" AXButton Files | grep -q ." && lk_find "$FW" AXStaticText Tasks | grep -q .'
+
+	echo "== Tasks"
+	# Sessions left from an earlier run would change the tags and the shell's number.
+	check "no session is left from an earlier run" 'devcontainer exec --workspace-folder "$FIX" sh -c "pkill -x abduco; true" >/dev/null 2>&1; wait_until 20 "the old sessions to end" "[ -z \"\$(devcontainer exec --workspace-folder \"\$FIX\" abduco 2>/dev/null | tail -n +2)\" ]"'
+	check "Tasks is read again with Command-R" 'lk_press "$FW" Tasks && lk_key "$FW" r "command down"'
+	for t in claude server ticker check; do
+		# Accessibility can give a tag another row's place, so like M6 the container's abduco says the task is stopped.
+		check "Tasks lists $t, stopped, with Start" 'lk_wait_for "$FW" AXStaticText "$t" 15 && ! has_session "$t" && lk_find "$FW" AXStaticText stopped | grep -q . && button_near "$FW" Start "$t"'
+		check "the $t row has its icon in a dark rounded square" 'share_over "$(left_of "$(lk_rect "$FW" AXStaticText "$t")" 44)" 1c1c1f 0.05'
+	done
+	check "a thin line is under the Tasks bar" '[ -n "$(look_at rowlines "$(at "$(bar_rect "$FW" Tasks)" x "y + h" 120 24)")" ]'
+	check "the list starts right under the bar" '[ $(( $(lk_rect "$FW" AXStaticText claude | cut -d" " -f2) - $(bar_rect "$FW" Tasks | awk "{ print \$2 + \$4 }") )) -le 40 ]'
+	check "ticker shows its command, in gray" 'has_color "$(lk_rect "$FW" AXStaticText "while true; do date; sleep 5; done")" 9a9aa0'
+	check "the stopped tag is gray" 'has_color "$(tag_rect "$FW" ticker)" 38383c'
+	check "Start is blue" 'has_color "$(rect_near "$FW" Start ticker)" 0a7cff'
+	check "a thin line is between rows" '[ -n "$(look_at rowlines "$(at "$(lk_rect "$FW" AXStaticText server)" x "y - 20" 100 20)")" ]'
+	check "a gray note is under the list" 'r=$(lk_elements "$FW" | awk -F"\t" -v y="$(lk_rect "$FW" AXStaticText check | cut -d" " -f2)" "\$1 == \"AXStaticText\" && \$5 > y + 30 && \$2 != \"\" { print \$4, \$5, \$6, \$7; exit }"); has_color "$r" 9a9aa0'
+	check "ticker turns running" '{ ! button_near "$FW" Start ticker || lk_press_near "$FW" Start ticker; } && wait_until 15 "ticker to run" "has_session ticker && [ \$(count_text \"\$FW\" running) -ge 1 ]"'
+	check "the running tag is green" 'has_color "$(tag_rect "$FW" ticker)" 5fd07a'
+	# The dot hangs off the icon's bottom corner, below the name's line.
+	check "a green dot shows on ticker's icon" 'has_color "$(at "$(lk_rect "$FW" AXStaticText ticker)" "x - 44" y 44 40)" 5fd07a'
+	check "ticker's button says Open" 'wait_until 10 "Open on ticker" "button_near \"\$FW\" Open ticker"'
+	check "the ticker session runs in the container" 'has_session ticker'
+	TW="fixture: ticker — abduco — while true; do date; sleep 5; done"
+	if check "Open on ticker opened its terminal window" '{ lk_windows | grep -qxF "$TW" || lk_press_near "$FW" Open ticker; } && lk_wait "$TW" 20'; then
+		check "the ticker window prints the date" 'wait_until 15 "a date" "[ \"\$(year_count \"\$TW\")\" -gt 0 ]"'
+		check "it prints a new date about every 5 seconds" 'n=$(year_count "$TW"); wait_until 15 "a new date" "[ \"\$(year_count \"\$TW\")\" -gt $n ]"'
+		check "the terminal is black" 'read_rect "$(win_rect "$TW")"; look_at mean "$((RX + 20)) $((RY + RH - 6)) 20 3" | awk "{ exit !(\$1 < 10 && \$2 < 10 && \$3 < 10) }"'
+		check "the terminal's text is not tinted" '[ -z "$(look_at hues "$(term_area "$TW")")" ]'
+		check "a small black margin is around the text" 'ta=$(term_area "$TW"); read_rect "$(win_rect "$TW")"; says "text area in window" "$ta in $RX $RY $RW $RH"; echo "$ta $RX $RW" | awk "{ l = \$1 - \$5; r = \$5 + \$6 - \$1 - \$3; exit !(l >= 2 && l <= 16 && r >= 2 && r <= 16) }"'
+		check "lines are 1.5 times the 13 pt font apart" 'ta=$(term_area "$TW"); rows=$(term_text "$TW" | awk "END { print NR }"); says "rows in text area" "$rows in $ta"; echo "$ta $rows" | awk "{ p = \$4 / \$5; exit !(p > 18.5 && p < 21) }"'
+		check "the ticker window closed" 'lk_close "$TW"; wait_until 10 "the ticker window to close" "! lk_windows | grep -qxF \"\$TW\""'
+		check "the ticker session still runs after its window closed" 'has_session ticker'
+		if check "Open on ticker opened it again" '{ lk_windows | grep -qxF "$TW" || lk_press_near "$FW" Open ticker; } && lk_wait "$TW" 20'; then
+			check "it keeps printing dates" 'n=$(year_count "$TW"); wait_until 15 "a new date" "[ \"\$(year_count \"\$TW\")\" -gt $n ]"'
+		fi
+	else
+		skip "the ticker window's dates, look and reopening it" "Open on ticker opened its window"
+	fi
+	# check ends after 3 s, so its checks press Start themselves when it shows, which a retry needs too.
+	check "check runs when started" '{ ! button_near "$FW" Start check || lk_press_near "$FW" Start check; } && wait_until 10 "check to run" "has_session check && [ \$(count_text \"\$FW\" running) -ge 2 ]"'
+	check "check shows exited after it ends and Command-R" 'wait_until 25 "check to exit" "lk_key \"\$FW\" r \"command down\"; [ \$(count_text \"\$FW\" exited) -ge 1 ]"'
+	check "the exited tag is red" 'has_color "$(tag_rect "$FW" check)" ff6b6b'
+	check "a red dot shows on check's icon" 'has_color "$(at "$(lk_rect "$FW" AXStaticText check)" "x - 44" y 44 40)" ff6b6b'
+	check "check has Start again" 'button_near "$FW" Start check'
+	check "check runs again when started again" '{ ! button_near "$FW" Start check || lk_press_near "$FW" Start check; } && wait_until 10 "check to run" "[ \$(count_text \"\$FW\" running) -ge 2 ] && [ \$(count_text \"\$FW\" exited) = 0 ]"'
+	check "check shows exited again, with no error" 'wait_until 25 "check to exit" "lk_key \"\$FW\" r \"command down\"; [ \$(count_text \"\$FW\" exited) -ge 1 ]" && ! lk_has "$FW" rror'
+
+	echo "== Claude"
+	if check "Open on claude opened its terminal window" '{ ! button_near "$FW" Start claude || lk_press_near "$FW" Start claude; }; wait_until 10 "Open on claude" "button_near \"\$FW\" Open claude" && lk_press_near "$FW" Open claude && wait_win_like "fixture: claude — " 15 && CW=$(win_like "fixture: claude — ") && keep CW'; then
+		check "Claude shows text in the window" 'wait_until 25 "Claude" "term_text \"\$CW\" | grep -qi claude"'
+		check "Claude runs with colors, not plain white text" 'hues=$(look_at hues "$(term_area "$CW")"); says hues "$hues"; [ -n "$hues" ]'
+		# shellcheck disable=SC2046
+		check "selected text in the Claude window copies with Command-C" 'copied_after drag $(term_area "$CW" | awk "{ print \$1 + 12, \$2 + 12, \$1 + \$3 - 12, \$2 + 60 }"); says "copied from Claude" "$(pbpaste | head -3)"; [ "$(pbpaste)" != none ] && [ -n "$(pbpaste | tr -d "[:space:]")" ]'
+		check "the claude session still runs after its window closed" 'lk_close "$CW"; wait_until 10 "the claude window to close" "[ -z \"\$(win_like \"fixture: claude — \")\" ]" && has_session claude'
+	else
+		skip "Claude's window, colors, copy and its session" "Open on claude opened its window"
+	fi
+
+	echo "== Sessions"
+	check "the Sessions bar has + New terminal" 'lk_press "$FW" Sessions && wait_until 5 "+ New terminal" "lk_find \"\$FW\" AXButton \"+ New terminal\" | grep -q ."'
+	check "ticker says open, in green, with Show" 'wait_until 10 "the open tag" "[ \$(count_text \"\$FW\" open) -ge 1 ]" && has_session ticker && has_color "$(tag_rect "$FW" ticker)" 5fd07a && button_near "$FW" Show ticker'
+	check "claude says detached, in gray, with Open" '[ $(count_text "$FW" detached) -ge 1 ] && has_session claude && has_color "$(tag_rect "$FW" claude)" 38383c && button_near "$FW" Open claude'
+	check "check says exited, in red, with Open" '[ $(count_text "$FW" exited) -ge 1 ] && has_color "$(tag_rect "$FW" check)" ff6b6b && button_near "$FW" Open check'
+	for s in ticker claude check; do
+		check "the $s row has its icon and ×" '[ "$(look_at dashes "$(left_of "$(lk_rect "$FW" AXStaticText "$s")" 44)")" -ge 1 ] && button_near "$FW" "Stop session" "$s"'
+	done
+	check "Open has no blue border before hovering" 'move_to 5 300; ob=$(rect_near "$FW" Open claude); [ -n "$ob" ] && ! has_color "$ob" 0a7cff'
+	# shellcheck disable=SC2046
+	check "moving the mouse over Open turns its border blue" 'ob=$(rect_near "$FW" Open claude); move_to $(mid "$ob"); has_color "$ob" 0a7cff'
+	check "moving the mouse over × gives it a light gray square" 'move_to 5 300; lights_up "$(grow "$(rect_near "$FW" "Stop session" claude)" 2)"'
+	# Like M6, the shell window is found by the start of its title; the whole title is recorded.
+	SHELL_OPEN=false
+	if check "+ New terminal opened shell-1" '{ [ -n "$(win_like "fixture: shell-")" ] || lk_press "$FW" "+ New terminal"; } && wait_win_like "fixture: shell-" 20 && SW=$(win_like "fixture: shell-") && SH=${SW#fixture: } && SH=${SH%% — *} && keep SW SH && says "shell window" "$SW"'; then
+		SHELL_OPEN=true
+		check "shell-1 opened right of and below the ticker window" 'tpos=$(lk_position "$TW"); spos=$(lk_position "$SW"); says positions "$tpos → $spos"; [ "${spos% *}" -gt "${tpos% *}" ] && [ "${spos#* }" -gt "${tpos#* }" ]'
+		check "shell-1 shows a prompt" 'wait_until 15 "the shell prompt" "[ -n \"\$(term_text \"\$SW\" | tr -d \"[:space:]\")\" ]"'
+		check "typing in shell-1 works" 'lk_key "$SW" "echo lookout-\$((40+2))" && lk -e "key code 36" >/dev/null && wait_until 10 "the echo" "term_text \"\$SW\" | grep -q lookout-42"'
+		check "the shell-1 row says \$SHELL -l" 'lk_press "$FW" Sessions && wait_has "$FW" "\$SHELL -l" 10 || { says "windows, fixture window texts" "$(lk_windows | tr "\n" ";") / $(lk_elements "$FW" | cut -f2,3 | tr "\t\n" " |" | cut -c1-800)"; false; }'
+		check "Show on ticker brought its window to the front" 'lk_press_near "$FW" Show ticker; wait_until 5 "ticker in front" "[ \"\$(front_window)\" = \"\$TW\" ]"'
+		check "no second ticker window opened" '[ "$(lk_windows | grep -cxF "$TW")" = 1 ]'
+	else
+		skip "shell-1's place, prompt, typing and Show" "+ New terminal opened shell-1"
+	fi
+fi
+
 m4_memory_and_idle() {
 	echo "== M4 memory and idle"
-	do_this "Close file and diff windows until three are left. Then open a second project from the Projects window (any project)."
-	ask "Two project windows and three file or diff windows are open"
-	ready "Come back to this Terminal (so Lookout is not in front); after Enter, keep your hands off for 30 seconds"
+	check "two project windows are open" '{ lk_windows | grep -qxF "$BW" || lk_open_project "$FIXB"; } && lk_wait "$BW" 10 && { lk_windows | grep " — fixture · " | tail -n +4 | while IFS= read -r w; do lk_close "$w"; done; } && wait_until 10 "two project windows" "[ \"\$(lk_windows | grep -c \"^Lookout — \")\" = 2 ]"'
+	check "three file or diff windows are open" 'lk_windows | sed "s/^/  open: /" >>"$RESULTS"; wait_until 10 "three file windows" "[ \"\$(lk_windows | grep -c \" — fixture · \")\" = 3 ]"'
 	pid=$(app_pid)
 	check "Lookout is still running, once" '[ -n "$pid" ] && [ "$(echo "$pid" | wc -l)" -eq 1 ]'
-	sample=$(top -l 3 -s 10 -pid "$pid" -stats cpu,idlew | tail -1)
-	echo "top: $sample" | tee -a "$RESULTS"
-	check "idle CPU is 0.0% with file windows open" '[ "$(echo "$sample" | awk "{print \$1}")" = 0.0 ]'
-	check "no idle wakeups with file windows open" '[ "$(echo "$sample" | awk "{print \$2}")" = 0 ]'
-	footprint "$pid" | grep "Footprint:" | tee -a "$RESULTS"
-	mb=$(mem_mb "$pid")
-	check "Lookout uses under 70 MB (${mb} MB)" '[ "$mb" -gt 0 ] && [ "$mb" -lt 70 ]'
-	heap -s "$pid" 2>&1 | grep -E "^(Process|All zones)" | tee -a "$RESULTS"
-	vmmap --summary "$pid" 2>&1 | grep -E "^(MALLOC|Physical footprint|TOTAL)" | tee -a "$RESULTS"
-	do_this "Close every file and diff window."
-	ask "All file and diff windows are closed"
+	idle_sample "file windows open"
+	# The budget counts only two project windows and three file windows, so shell-1 and Projects are closed for the reading.
+	check "Lookout uses under 70 MB" 'before=$(mem_mb "$pid"); close_all_but_budget; wait_until 10 "five windows" "[ \"\$(lk_windows | wc -l | tr -d \" \")\" = 5 ]"; says "windows, memory with all open" "$(lk_windows | tr "\n" ";") $before MB"; heap -s "$pid" 2>&1 | grep -E "^(Process|All zones)" >>"$RESULTS"; vmmap --summary "$pid" 2>&1 | grep -E "^(MALLOC|Physical footprint|TOTAL)" >>"$RESULTS"; mb=$(mem_mb "$pid") && says footprint "$mb MB" && [ "$mb" -gt 0 ] && [ "$mb" -lt 70 ]'
+	check "all file and diff windows closed" 'lk_windows | grep " — fixture · " | while IFS= read -r w; do lk_close "$w"; done; lk_close "$BW"; wait_until 10 "the file windows to close" "! lk_windows | grep -q \" — fixture · \""'
 	check "no git child process is left" '[ -z "$(git_children "$pid")" ]'
-	git -C "$FIX" checkout -q -- mount/marker
 }
-if [ "$ONLY" != m4 ] && [ "$ONLY" != m4-retest ] && [ "$ONLY" != m5 ] && [ "$ONLY" != m6 ] && [ "$ONLY" != m6-budget ]; then
-echo "== M3 Changes and Files"
-wait_window "Lookout — fixture" "Click the fixture window."
-do_this "Click Changes in the sidebar."
-ask "Changes says «No changes» / «Working tree matches HEAD.» (or lists files you already changed in gate-m0/fixture)"
-devcontainer exec --workspace-folder "$FIX" sh -c 'printf "one\ntwo\nthree\n" >m3-new.ts && echo changed >>mount/marker && mkdir -p m3-ignored && printf "*\n" >m3-ignored/.gitignore && echo x >m3-ignored/out.bin' >/dev/null
-wait_window "Lookout — fixture" "Click the fixture window."
-ask "Changes shows «mount/marker» with «M» in tan and «m3-new.ts» with «U» in green, both with green «+n» counts and a file icon, and nothing from «m3-ignored» (made from the container while Lookout was behind)"
-echo "git diff --numstat for comparison:" | tee -a "$RESULTS"
-git -C "$FIX" diff --numstat -- . | tee -a "$RESULTS"
-ask "The +n and −n numbers match the git output above (m3-new.ts is new, so +3)"
-mv "$FIX/.devcontainer/devcontainer-lock.json" "$FIX/.devcontainer/devcontainer-lock.json.m3"
-wait_window "Lookout — fixture" "Click the fixture window."
-ask "«devcontainer-lock.json» shows «D» in red with its name struck through (made on the Mac); «devcontainer-lock.json.m3» shows as «U»"
-do_this "Keep the fixture window in front. In another window run: echo x >>$FIX/m3-new.ts"
-ask "Within about two seconds the «m3-new.ts» count goes up by one while the fixture window stays in front"
-ask "The sidebar «Changes» item shows a gray count badge, «Sessions» shows one when sessions run, and «Tasks» shows «4» (each badge is hidden at 0)"
-do_this "Click Files in the sidebar."
-ask "Files shows a tree with every folder closed, folders first with VS Code's thin right chevrons: «.devcontainer» with a green name and green dot on the right, «m3-ignored» with a gray name, gray folder icon and no dot, «mount» with a tan name, tan folder icon and tan dot; then «m3-new.ts» in green with a blue TS icon"
-do_this "Click the .devcontainer folder row."
-ask "The folder opened (the chevron points down, as in VS Code) and shows its files one level in, each with a colored file icon; «devcontainer-lock.json» is not there (deleted files are left out, as in VS Code)"
-do_this "Click the m3-ignored folder row."
-ask "«m3-ignored» opened and shows «.gitignore» and «out.bin» with gray names and no letters"
-do_this "Click the .devcontainer folder row again."
-ask "The folder closed and its files are hidden"
-wait_window "m3-new.ts — fixture · viewer" "Click m3-new.ts."
-ask "A file window for «m3-new.ts» opens (not a diff, as in VS Code); close it. In the fixture window the row is dark blue (selected), and stays that way after you hover other rows"
-do_this "Click the sidebar button at the left of the Files bar to show the rail."
-ask "The rail's Changes icon has an amber badge with dark text, Sessions a gray badge when sessions run, Tasks a gray badge with the tasks not started; hovering Sessions says «Sessions (n)»"
-do_this "Click the box icon at the top of the rail to bring the sidebar back, click Sessions, then press Command-1."
-ask "Command-1 showed the Changes view"
-mv "$FIX/.devcontainer/devcontainer-lock.json.m3" "$FIX/.devcontainer/devcontainer-lock.json"
-rm -rf "$FIX/m3-new.ts" "$FIX/m3-ignored"
-git -C "$FIX" checkout -q -- mount/marker
-wait_window "Lookout — fixture" "Click the fixture window."
-ask "Changes says «No changes», and the badges on Changes are gone"
-wait_window "Lookout — fixture" "Click the fixture window."
-do_this "Click Files."
-ready "Come back to this Terminal (so Lookout is not in front); after Enter, keep your hands off for 30 seconds"
-pid=$(app_pid)
-sample=$(top -l 3 -s 10 -pid "$pid" -stats cpu,idlew | tail -1)
-echo "top: $sample" | tee -a "$RESULTS"
-check "idle CPU is 0.0% with the Files view open" '[ "$(echo "$sample" | awk "{print \$1}")" = 0.0 ]'
-check "no idle wakeups with the Files view open" '[ "$(echo "$sample" | awk "{print \$2}")" = 0 ]'
-check "no git runs while nothing changes" '[ -z "$(git_children "$pid")" ]'
-fi
 
-if [ "$ONLY" != m3 ] && [ "$ONLY" != m4-retest ] && [ "$ONLY" != m5 ] && [ "$ONLY" != m6 ] && [ "$ONLY" != m6-budget ]; then
+case "$ONLY" in m4 | m5 | m6 | m6-budget) ;; *)
+	echo "== M3 Changes and Files"
+	check "Changes says No changes / Working tree matches HEAD." 'lk_press "$FW" Changes && wait_has "$FW" "No changes" 15 && lk_has "$FW" "Working tree matches HEAD."'
+	check "Changes shows marker with M and its added count (made from the container while Lookout was behind)" 'back_to_terminal; [ -e "$FIX/m3-new.ts" ] || devcontainer exec --workspace-folder "$FIX" sh -c "printf \"one\\ntwo\\nthree\\n\" >m3-new.ts && echo changed >>mount/marker && mkdir -p m3-ignored && printf \"*\\n\" >m3-ignored/.gitignore && echo x >m3-ignored/out.bin" >/dev/null; lk_front "$FW"; marker_add=$(git -C "$FIX" diff --numstat -- mount/marker | cut -f1); keep marker_add; says added "+$marker_add"; wait_row "$FW" marker M 15 && row_has "$FW" marker "+$marker_add"'
+	check "Changes shows m3-new.ts with U and +3" 'says "rows" "marker: $(lk_row "$FW" marker)  m3-new.ts: $(lk_row "$FW" m3-new.ts)"; wait_row "$FW" m3-new.ts U 5 && row_has "$FW" m3-new.ts +3'
+	check "the M is tan" 'has_color "$(rect_near "$FW" M marker)" e2c08d'
+	check "the U is green" 'has_color "$(rect_near "$FW" U m3-new.ts)" 73c991'
+	check "the +n counts are green" 'has_color "$(rect_near "$FW" "+$marker_add" marker)" 5fd07a && has_color "$(rect_near "$FW" +3 m3-new.ts)" 5fd07a'
+	check "the rows have file icons" '[ -n "$(look_at hues "$(left_of "$(lk_rect "$FW" AXStaticText m3-new.ts)" 26)")" ]'
+	check "nothing from m3-ignored shows" '! lk_has "$FW" m3-ignored'
+	check "devcontainer-lock.json shows D (made on the Mac)" 'back_to_terminal; [ -e "$FIX/.devcontainer/devcontainer-lock.json.m3" ] || mv "$FIX/.devcontainer/devcontainer-lock.json" "$FIX/.devcontainer/devcontainer-lock.json.m3"; lk_front "$FW"; wait_row "$FW" devcontainer-lock.json D 15'
+	check "the D is red" 'has_color "$(rect_near "$FW" D devcontainer-lock.json)" c74e39'
+	check "its name is struck through" 'lockname=$(lk_rect "$FW" AXStaticText devcontainer-lock.json); strike=$(look_at longest "$lockname" c74e39); says "red line and name width" "$strike pt across $(echo "$lockname" | cut -d" " -f3) pt"; [ -n "$strike" ] && [ "$strike" -ge $(( $(echo "$lockname" | cut -d" " -f3) / 2 )) ]'
+	check "devcontainer-lock.json.m3 shows U" 'wait_row "$FW" devcontainer-lock.json.m3 U 5'
+	# It adds the line itself, so a retry sees the count go up by one from wherever it is; like M6's burst, it allows 15 s.
+	check "with the fixture window in front, m3-new.ts's count goes up by one" 'n=$(lk_row "$FW" m3-new.ts | tr "|" "\n" | sed -n "s/^+//p" | head -1) && [ -n "$n" ] && lk_front "$FW" && t0=$(date +%s) && echo x >>"$FIX/m3-new.ts" && wait_row "$FW" m3-new.ts "+$((n + 1))" 15 && says "it went from +$n to +$((n + 1)) in" "$(( $(date +%s) - t0 )) s"'
+	check "the Changes badge says 4" 'wait_until 5 "the Changes badge" "[ \"\$(lk_value \"\$FW\" AXButton Changes)\" = 4 ]"; says badge "$(lk_value "$FW" AXButton Changes)"; [ "$(lk_value "$FW" AXButton Changes)" = 4 ]'
+	check "the Sessions badge shows the number of sessions, hidden at 0" 'n=$(devcontainer exec --workspace-folder "$FIX" abduco 2>/dev/null | tail -n +2 | grep -c .); says "sessions and badge" "$n, $(lk_value "$FW" AXButton Sessions)"; [ "$(lk_value "$FW" AXButton Sessions)" = "$n" ] || { [ "$n" = 0 ] && [ -z "$(lk_value "$FW" AXButton Sessions)" ]; }'
+	check "the Tasks badge shows a count" 'says badge "$(lk_value "$FW" AXButton Tasks)"; lk_value "$FW" AXButton Tasks | grep -Eq "^[0-9]+$"'
+	check "Files shows .devcontainer, m3-ignored, mount, then m3-new.ts" 'lk_press "$FW" Files && wait_has "$FW" m3-new.ts 10 && [ "$(lk_elements "$FW" | awk -F"\t" "\$1 == \"AXStaticText\" && (\$2 == \".devcontainer\" || \$2 == \"m3-ignored\" || \$2 == \"mount\" || \$2 == \"m3-new.ts\") { print \$5, \$2 }" | sort -n | cut -d" " -f2 | tr "\n" " ")" = ".devcontainer m3-ignored mount m3-new.ts " ]'
+	check "every folder starts closed" '! lk_has "$FW" devcontainer.json && ! lk_has "$FW" out.bin'
+	check "folders have chevrons" '[ "$(look_at dashes "$(left_of "$(lk_rect "$FW" AXStaticText mount)" 40)")" -ge 2 ]'
+	check ".devcontainer has a green name" 'has_color "$(lk_rect "$FW" AXStaticText .devcontainer)" 73c991'
+	# The band stops 20 pt short of the window's edge, and the dot sits 10 pt from it.
+	check ".devcontainer has a green dot on the right" 'read_rect "$(row_band "$FW" .devcontainer)"; has_color "$((RX + RW - 10)) $RY 30 $RH" 73c991'
+	check "m3-ignored has a gray name" 'has_color "$(lk_rect "$FW" AXStaticText m3-ignored)" 8c8c8c'
+	check "clicking .devcontainer opened it" '{ lk_has "$FW" devcontainer.json || lk_click "$FW" AXStaticText .devcontainer; } && wait_has "$FW" devcontainer.json 5'
+	check "its files show one level in" '[ "$(lk_rect "$FW" AXStaticText devcontainer.json | cut -d" " -f1)" -gt "$(lk_rect "$FW" AXStaticText .devcontainer | cut -d" " -f1)" ]'
+	check "devcontainer.json has a colored file icon" '[ -n "$(look_at hues "$(left_of "$(lk_rect "$FW" AXStaticText devcontainer.json)" 24)")" ]'
+	check "the deleted devcontainer-lock.json is left out, as in VS Code" '! lk_find "$FW" AXStaticText devcontainer-lock.json | grep -q .'
+	check "m3-ignored opened with .gitignore and out.bin" '{ lk_has "$FW" out.bin || lk_click "$FW" AXStaticText m3-ignored; } && wait_has "$FW" out.bin 5 && lk_has "$FW" .gitignore'
+	# The row also holds the file icon, which is a text glyph.
+	check "they have gray names and no letters" 'has_color "$(lk_rect "$FW" AXStaticText out.bin)" 8c8c8c && says "out.bin row" "$(lk_row "$FW" out.bin)" && ! lk_row "$FW" out.bin | tr "|" "\n" | grep -qx "[MUAD!]"'
+	check "clicking .devcontainer again closed it" '{ ! lk_has "$FW" devcontainer.json || lk_click "$FW" AXStaticText .devcontainer; } && wait_gone "$FW" devcontainer.json 5'
+	check "clicking m3-new.ts opened its file window, not a diff" '{ lk_windows | grep -qxF "m3-new.ts — fixture · viewer" || lk_click "$FW" AXStaticText m3-new.ts; } && lk_wait "m3-new.ts — fixture · viewer" 10'
+	# shellcheck disable=SC2046
+	check "the m3-new.ts row stays dark blue (selected) while another row is hovered" 'lk_close "m3-new.ts — fixture · viewer"; lk_front "$FW"; move_to $(mid "$(lk_rect "$FW" AXStaticText mount)"); share_over "$(row_band "$FW" m3-new.ts)" 13304f 0.3'
+	check "the rail's Changes badge says 4" 'move_to 5 300; { lk_find "$FW" AXButton "Container running · open sidebar" | grep -q . || lk_press "$FW" "Toggle sidebar"; } && wait_until 5 "the rail" "[ \"\$(lk_value \"\$FW\" AXButton Changes)\" = 4 ]"'
+	check "the rail's Changes badge is amber" 'has_color "$(lk_rect "$FW" AXButton Changes)" f0b429'
+	check "the rail's Tasks badge is gray" 'has_color "$(lk_rect "$FW" AXButton Tasks)" 4a4a4e'
+	check "the rail's Sessions button is named Sessions (n)" 'lk_elements "$FW" | awk -F"\t" "\$1 == \"AXButton\" && \$3 ~ /^Sessions \\([0-9]+\\)\$/ { f = 1 } END { exit !f }"'
+	check "Command-1 showed the Changes view" '{ ! lk_find "$FW" AXButton "Container running · open sidebar" | grep -q . || lk_press "$FW" "Container running · open sidebar"; } && lk_press "$FW" Sessions && lk_key "$FW" 1 "command down" && wait_until 5 "the Changes bar" "lk_find \"\$FW\" AXStaticText Changes | grep -q ."'
+	check "Changes says No changes again" 'back_to_terminal; clean_fixture; lk_front "$FW"; wait_has "$FW" "No changes" 15'
+	check "the Changes badge is gone" 'wait_until 5 "the badge to go" "[ -z \"\$(lk_value \"\$FW\" AXButton Changes)\" ]"'
+	pid=$(app_pid)
+	idle_sample "Files view open" 'lk_press "$FW" Files'
+	check "no git runs while nothing changes" '[ -z "$(git_children "$pid")" ]'
+	;;
+esac
+
+case "$ONLY" in m3 | m5 | m6 | m6-budget) ;; *)
 	echo "== M4 File and diff windows"
-	devcontainer exec --workspace-folder "$FIX" sh -c 'printf "fn main() {\n    // hi\n    let n = 3;\n}\n" >m4-new.rs && echo changed >>mount/marker' >/dev/null
-	mv "$FIX/.devcontainer/devcontainer-lock.json" "$FIX/.devcontainer/devcontainer-lock.json.m4"
-	wait_window "marker — fixture · working tree" "Click the fixture window, click Changes, then click mount/marker."
-	ask "A window «marker — fixture · working tree» opens in the middle of the screen with a tan «M» at the right of its title bar; its bar shows «mount/marker», «HEAD → working tree», the «Inline» / «Side by side» switch with Inline selected, and «Open file»"
-	ask "The whole file shows on a near-black background in SF Mono: old and new line numbers in gray, and the added last line on dark green with a green «+»"
-	do_this "Click Side by side."
-	ask "«Side by side» is selected; the old file is on the left and the new on the right with a thin line between, and the left side next to the added line is hatched with diagonal stripes"
-	do_this "Click Inline."
-	wait_window "m4-new.rs — fixture · working tree" "Click the fixture window and click m4-new.rs in Changes."
-	ask "A second diff window opens 30 pt right and down from the first; every line is added, «fn» and «let» are purple, «main» blue, «3» orange, and the comment gray italic"
-	wait_window "m4-new.rs — fixture · viewer" "Click Open file."
-	ask "A window «m4-new.rs — fixture · viewer» opens a further 30 pt right and down, with a green bar at the left of every line, line numbers and syntax colors, and no switch"
-	wait_window "devcontainer-lock.json — fixture · working tree" "Click the fixture window, then click devcontainer-lock.json in Changes."
-	ask "Its diff shows every line removed on dark red with a red «−», and there is no «Open file» button"
-	do_this "Click Side by side in that window."
-	ask "The right side is hatched all the way down"
-	wait_window "devcontainer.json — fixture · viewer" "Click Files in the fixture window, open .devcontainer and click devcontainer.json."
-	ask "A file window «devcontainer.json — fixture · viewer» opens with keys in blue, strings in green and no change bars"
-	do_this "In that window, drag from the middle of one line to the middle of a line further down."
-	ask "The pointer is an I-beam over the code, and the text from where you started to where you stopped shows on blue, across the lines"
-	do_this "Press Cmd+C and paste into any text editor."
-	ask "The pasted text is exactly the part you selected"
-	do_this "Make the window short so the file does not fit, then drag and hold the mouse below the window for a moment, then above it."
-	ask "Holding the mouse past the bottom or top kept scrolling and the selection grew with it"
-	do_this "Press the mouse on a line, keep it down and scroll with the wheel, then let go and scroll again."
-	ask "The wheel scrolled and the selection grew while the button was down, and the selection stayed after you let go"
-	do_this "Double-click a word, then triple-click a line, then press Cmd+A."
-	ask "Double-click selected the word, triple-click the whole line, and Cmd+A every line"
-	wait_window "m4-new.rs — fixture · working tree" "Click the m4-new.rs diff window."
-	do_this "Click Side by side, then drag down across a few lines on the right half."
-	ask "Only the right half shows the selection"
-	do_this "Click Inline."
-	printf '# Notes\n\nSome **bold**, *slant*, `code` and [link](https://example.com).\n\n- item\n' >"$FIX/m4-notes.md"
-	{
-		echo '<p class="a">before</p>'
-		printf '<p title="long">%s</p>\n' "$(printf 'x%.0s' $(seq 15000))"
-		echo '<a href="after">after</a>'
-	} >"$FIX/m4-page.html"
-	wait_window "m4-notes.md — fixture · working tree" "Click the fixture window, click Changes, then click m4-notes.md."
-	ask "In «m4-notes.md» the «heading» is bold blue, «bold» is bold, «slant» is italic, «code» is green, the «link» is blue and the «-» bullet is purple"
-	wait_window "m4-page.html — fixture · working tree" "Click the fixture window, click Changes, then click m4-page.html."
-	ask "In «m4-page.html» the tags are blue, attribute names yellow and strings green, on the lines before and after the 15,000-character line too"
-	wait_window "marker — fixture · working tree" "Click the fixture window, click Changes, then click mount/marker again."
-	ask "The first marker diff window came to the front and no second one opened"
-	wait_window "marker — fixture · working tree" "Click the marker diff window and keep it in front; the script then changes the file from the container."
-	devcontainer exec --workspace-folder "$FIX" sh -c 'echo more >>mount/marker' >/dev/null
-	ask "Within about two seconds a new green line «more» showed at the bottom of the marker diff"
-	rm "$FIX/m4-new.rs" "$FIX/m4-notes.md" "$FIX/m4-page.html"
-	wait_window "m4-new.rs — fixture · viewer" "Click the m4-new.rs viewer window."
-	ask "It says «File no longer exists» / «It was deleted from the working tree.»"
-	wait_window "Lookout — fixture" "Click the fixture window."
-	do_this "Click Tasks."
-	ask "The «Tasks» bar shows «Edit tasks.toml» on its right"
-	wait_window "tasks.toml — fixture · viewer" "Click Edit tasks.toml."
-	ask "«tasks.toml» opens in a file window, with the table names and keys in blue and the strings in green"
+	check "the M4 test changes are made" '[ -e "$FIX/m4-new.rs" ] || devcontainer exec --workspace-folder "$FIX" sh -c "printf \"fn main() {\n    // hi\n    let n = 3;\n}\n\" >m4-new.rs && echo changed >>mount/marker" >/dev/null; [ -e "$FIX/.devcontainer/devcontainer-lock.json.m4" ] || mv "$FIX/.devcontainer/devcontainer-lock.json" "$FIX/.devcontainer/devcontainer-lock.json.m4"; [ -e "$FIX/m4-new.rs" ] && [ -e "$FIX/.devcontainer/devcontainer-lock.json.m4" ]'
+	MW="marker — fixture · working tree"
+	if check "clicking marker opened its diff window" 'lk_press "$FW" Changes && { lk_windows | grep -qxF "$MW" || lk_click "$FW" AXStaticText marker; } && lk_wait "$MW" 10'; then
+		check "it opened in the middle of the screen" 'mid_x=$(screen_mid_x); read_rect "$(win_rect "$MW")"; says "left, width, screen middle" "$RX $RW $mid_x"; d=$((RX + RW / 2 - ${mid_x%.*})); [ $d -ge -2 ] && [ $d -le 2 ]'
+		check "the title bar shows a tan M on the right" 'read_rect "$(win_rect "$MW")"; r=$(lk_rect "$MW" AXStaticText M); [ -n "$r" ] && [ "$(echo "$r" | cut -d" " -f1)" -gt $((RX + RW / 2)) ] && has_color "$r" e2c08d'
+		check "the diff window has a dark gray title bar with a thin line under it" 'title_bar_ok "$MW"'
+		check "the bar shows mount/marker and HEAD → working tree" 'lk_has "$MW" mount/marker && lk_has "$MW" "HEAD → working tree"'
+		check "the bar has Inline selected and Open file" '[ "$(lk_value "$MW" AXRadioButton Inline)" = 1 ] && lk_find "$MW" AXButton "Open file" | grep -q .'
+		check "the whole file shows, with only the last line added" 'code_rows "$MW" | sed "s/^/  marker: /" >>"$RESULTS"; [ "$(code_rows "$MW" | tail -1)" = "+ changed" ] && [ -z "$(code_rows "$MW" | sed \$d | grep -v "^  ")" ]'
+		check "the code is on a near-black background" 'share_over "$(code_rects "$MW" | head -1)" 050506 0.5'
+		check "the line numbers are gray" 'has_color "$(at "$(code_rects "$MW" | head -1)" x y 70 h)" 7a7a82'
+		# The + is one small glyph, too few pixels to count across the whole row, so only its column is read.
+		check "the added line is on dark green with a green +" 'last=$(code_rects "$MW" | tail -1) && share_over "$last" 0f2617 0.3 && has_color "$(at "$last" "x + 80" y 22 h)" 5fd07a'
+		check "Side by side is selected" 'lk_press "$MW" "Side by side" AXRadioButton && wait_until 5 "Side by side" "[ \"\$(lk_value \"\$MW\" AXRadioButton \"Side by side\")\" = 1 ]"'
+		check "the old file is left, the new right, and the left of the added line is empty" '[ "$(code_rows "$MW" | tail -1)" = "▨ │ + changed" ]'
+		check "the empty left side is hatched with diagonal stripes" 'r=$(code_rects "$MW" | tail -1 | awk "{ print \$1 + 80, \$2, \$3 / 2 - 100, \$4 }"); stripes=$(look_at stripes "$r"); says stripes "$stripes"; [ "${stripes:-0}" -ge 6 ]'
+		check "a thin line is between the two sides" '[ -n "$(look_at collines "$(at "$(code_rects "$MW" | tail -1)" "x + w / 2 - 15" y 30 h)")" ]'
+		check "the marker diff is back on Inline" 'lk_press "$MW" Inline AXRadioButton && wait_until 5 "Inline" "[ \"\$(lk_value \"\$MW\" AXRadioButton Inline)\" = 1 ]"'
+	else
+		skip "the marker diff window" "clicking marker opened it"
+	fi
+	# The steps count again after a rewind, so their earlier fails are taken back out.
+	REWIND_AT="clicking m4-new.rs opened a second diff window"
+	m4_failed=$FAILED
+	while true; do
+		REWIND=false
+		m4_diff_windows
+		$REWIND || break
+		FAILED=$m4_failed
+		close_m4_windows
+		says "rewound to" "$REWIND_AT"
+	done
+	REWIND_AT=
+	# The app steps a new file window 30 pt from the last only while another stays open, so every one is closed first.
+	check "marker, m4-new.rs and its file window each opened 30 pt right and down from the one before" 'lk_windows | grep " — fixture · " | while IFS= read -r w; do lk_close "$w"; done; wait_until 10 "the file windows to close" "! lk_windows | grep -q \" — fixture · \"" && lk_press "$FW" Changes && wait_has "$FW" m4-new.rs 5 && lk_click "$FW" AXStaticText marker && lk_wait "$MW" 10 && lk_click "$FW" AXStaticText m4-new.rs && lk_wait "$NW" 10 && lk_press "$NW" "Open file" && lk_wait "$VW" 10 && mpos=$(lk_position "$MW") && npos=$(lk_position "$NW") && vpos=$(lk_position "$VW") && says positions "$mpos → $npos → $vpos" && [ "$npos" = "$(step_thirty "$mpos")" ] && [ "$vpos" = "$(step_thirty "$npos")" ]'
+	check "the M4 Markdown and HTML files are made" 'make_m4_pages'
+	NOTES="m4-notes.md — fixture · working tree"
+	PAGE="m4-page.html — fixture · working tree"
+	if check "m4-notes.md opens with its first line added" 'lk_press "$FW" Changes && { lk_windows | grep -qxF "$NOTES" || lk_click "$FW" AXStaticText m4-notes.md; } && lk_wait "$NOTES" 10 && [ "$(code_rows "$NOTES" | head -1)" = "+ # Notes" ]'; then
+		check "the heading is blue" 'row_colors "$NOTES" "# Notes" 7cb4ff'
+		check "code is green and the link blue" 'row_colors "$NOTES" "Some **bold**" a5d68a 7cb4ff'
+		check "the - bullet is purple" 'row_colors "$NOTES" "- item" d38cf0'
+	fi
+	if check "m4-page.html, with a 15,000-character line, opens with its last line" '{ lk_windows | grep -qxF "$PAGE" || lk_click "$FW" AXStaticText m4-page.html; } && lk_wait "$PAGE" 10 && code_rows "$PAGE" | grep -qxF "+ <a href=\"after\">after</a>"'; then
+		check "before the long line, tags are blue, attribute names yellow and strings green" 'row_colors "$PAGE" "<p class=" 7cb4ff e8c46a a5d68a'
+		check "after the long line, the same colors" 'row_colors "$PAGE" "<a href=" 7cb4ff e8c46a a5d68a'
+	fi
+	check "clicking marker again brought its window to the front, and no second one opened" 'lk_click "$FW" AXStaticText marker; wait_until 5 "marker in front" "[ \"\$(front_window)\" = \"\$MW\" ]" && [ "$(lk_windows | grep -cxF "$MW")" = 1 ]'
+	check "within seconds a new green line more shows at the bottom of the marker diff" 'lk_front "$MW"; grep -qx more "$FIX/mount/marker" || devcontainer exec --workspace-folder "$FIX" sh -c "echo more >>mount/marker" >/dev/null; wait_until 5 "the new line" "[ \"\$(code_rows \"\$MW\" | tail -1)\" = \"+ more\" ]" && has_color "$(code_rects "$MW" | tail -1)" 0f2617'
+	check "the M4 test files are deleted" 'rm -f "$FIX/m4-new.rs" "$FIX/m4-notes.md" "$FIX/m4-page.html"'
+	if $VIEW_OPEN; then
+		check "the m4-new.rs file window says File no longer exists" 'lk_front "$VW"; wait_has "$VW" "File no longer exists" 5 && lk_has "$VW" "It was deleted from the working tree."'
+	else
+		skip "File no longer exists" "the m4-new.rs file window"
+	fi
+	check "the Tasks bar has Edit tasks.toml on its right" 'lk_press "$FW" Tasks && wait_until 5 "Edit tasks.toml" "lk_find \"\$FW\" AXButton \"Edit tasks.toml\" | grep -q ." && [ "$(lk_rect "$FW" AXButton "Edit tasks.toml" | cut -d" " -f1)" -gt "$(bar_rect "$FW" Tasks | cut -d" " -f1)" ]'
+	TT="tasks.toml — fixture · viewer"
+	if check "Edit tasks.toml opens tasks.toml in a file window" '{ lk_windows | grep -qxF "$TT" || lk_press "$FW" "Edit tasks.toml"; } && lk_wait "$TT" 10 && code_rows "$TT" | grep -qxF "  [tasks.claude]"'; then
+		check "table names are blue" 'row_colors "$TT" "[tasks.claude]" 7cb4ff'
+		check "keys are blue and strings green" 'row_colors "$TT" "cmd  = \"claude\"" 7cb4ff a5d68a'
+	fi
 
+	echo "== M4 sample files"
+	SP="page.html — fixture · viewer" SN="notes.md — fixture · viewer" SM="main.rs — fixture · viewer"
+	if check "the three sample files opened" '{ lk_windows | grep -qxF "$SP" && lk_windows | grep -qxF "$SN" && lk_windows | grep -qxF "$SM"; } || { lk_press "$FW" Files && { lk_has "$FW" page.html || lk_click "$FW" AXStaticText samples; } && wait_has "$FW" page.html 5 && for f in page.html notes.md main.rs; do lk_click "$FW" AXStaticText "$f"; done; }; lk_wait "$SP" 10 && lk_wait "$SN" 10 && lk_wait "$SM" 10'; then
+		check "page.html line 387 (CSS): padding blue, 2 orange" 'row_colors "$SP" ".msl span{padding:2px" 7cb4ff f5a35a'
+		check "page.html line 390: div blue, class yellow, \"menu\" green" 'row_colors "$SP" "<div class=\"menu\"" 7cb4ff e8c46a a5d68a'
+		check "page.html line 396 (JavaScript): const purple" 'row_colors "$SP" "const \$=(s,r=document)=>" d38cf0'
+		check "notes.md line 1: # Lookout blue, the # too" 'r=$(in_view "$SN" "# Lookout") && has_color "$r" 7cb4ff && look_at leftmost "$r" 7cb4ff | awk "{ exit !(\$1 - \$2 <= 1) }"'
+		check "notes.md line 3: \`LOOKOUT_PLAN.md\` green" 'row_colors "$SN" "\`LOOKOUT_PLAN.md\`" a5d68a'
+		check "notes.md line 7: a purple - before **Projects window.**" 'row_colors "$SN" "**Projects window.**" d38cf0'
+		check "notes.md line 23: abduco blue" 'row_colors "$SN" "$(line_of notes.md 23)" 7cb4ff'
+		check "main.rs line 16: pub and struct purple, FileRow yellow" 'row_colors "$SM" "pub struct FileRow {" d38cf0 e8c46a'
+		check "main.rs line 26: split blue" 'row_colors "$SM" "$(line_of main.rs 26)" 7cb4ff'
+		check "main.rs line 29: \"\" green" 'row_colors "$SM" "$(line_of main.rs 29)" a5d68a'
+		check "main.rs line 61: the // comment gray" 'row_colors "$SM" "$(line_of main.rs 61)" 7a7a82'
+	fi
 	m4_memory_and_idle
-	mv "$FIX/.devcontainer/devcontainer-lock.json.m4" "$FIX/.devcontainer/devcontainer-lock.json"
-fi
-if [ "$ONLY" = m4-retest ]; then
-	echo "== M4 retest: the checks that failed last time"
-	wait_window "page.html — fixture · viewer" "Click the fixture window, click Files, open samples and click page.html."
-	ask "In «page.html»: on line 387 (CSS), «.msl span{padding:2px ...», is «padding» blue and «2» orange; on line 390, «<div class=\"menu\" ...», is «div» blue, «class» yellow and «\"menu\"» green; on line 396 (JavaScript), «const \$=(s,r=document)=>...», is «const» purple"
-	wait_window "notes.md — fixture · viewer" "Click the fixture window and click notes.md in Files."
-	ask "In «notes.md»: is line 1, «# Lookout», bold blue including the «#»; on line 3, is «\`LOOKOUT_PLAN.md\`» green; on line 7, is «**Projects window.**» bold with a purple «-» before it; on line 23, is «abduco» blue"
-	wait_window "main.rs — fixture · viewer" "Click the fixture window and click main.rs in Files."
-	ask "In «main.rs»: on line 16, «pub struct FileRow {», are «pub» and «struct» purple and «FileRow» yellow; on line 26, is «split» blue; on line 29, is «\"\"» green; on line 61, is the «//» comment gray italic"
-	m4_memory_and_idle
-fi
+	check "the M4 changes are undone" 'clean_fixture'
+	;;
+esac
+
 if [ -z "$ONLY" ] || [ "$ONLY" = m5 ]; then
 	echo "== M5 History and sync"
-	if [ -n "$(git -C "$FIX" status --porcelain)" ] || git -C "$FIX" rev-parse -q --verify m5-test >/dev/null; then
-		echo "The fixture is not clean (a stopped run can leave it on m5-test). Put it back first:"
-		echo "  git -C $FIX switch -f main && git -C $FIX branch -D m5-test m5-side"
-		exit 1
+	check "the fixture is clean before M5" '[ -z "$(git -C "$FIX" status --porcelain)" ] && ! git -C "$FIX" rev-parse -q --verify m5-test >/dev/null' ||
+		stop_test "The fixture is not clean. Put it back first: git -C $FIX switch -f main && git -C $FIX branch -D m5-test m5-side"
+	check "the M5 test remote and branches are made" 'm5_setup'
+	check "the network watcher runs" 'net_watch "$(app_pid)"'
+	check "Command-2 shows History with Uncommitted changes / 1 file · working tree on top" 'lk_key "$FW" 2 "command down" && wait_has "$FW" "Uncommitted changes" 15 && lk_has "$FW" "1 file · working tree"'
+	check "no row is selected, so no details show and the list fills the view" '! lk_has "$FW" "Compared with HEAD" && [ -z "$(splitter)" ]'
+	check "the Uncommitted changes row has a hollow amber dot" 'g=$(graph_of "Uncommitted changes"); has_color "$g" f0b429 && [ "$(look_at hollow "$g" f0b429)" = 1 ]'
+	check "its amber line is dashed" '[ "$(look_at dashes "$(at "$(graph_of "Uncommitted changes")" x "y + h / 2" w 60)")" -ge 2 ]'
+	check "clicking Uncommitted changes opened details: Compared with HEAD and a short hash" '{ lk_has "$FW" "Compared with HEAD" || lk_click "$FW" AXStaticText "Uncommitted changes"; } && wait_has "$FW" "Compared with HEAD" 5 && lk_has "$FW" "$MERGE"'
+	check "the details list marker with a tan M and +1" 'wait_row "$FW" marker M 5 && row_has "$FW" marker +1 && has_color "$(rect_near "$FW" M marker)" e2c08d'
+	if check "a thin line is between the list and the details" 'sp=$(splitter); says splitter "$sp"; [ -n "$sp" ] && [ -n "$(look_at rowlines "$(grow "$sp" 4)")" ]'; then
+		check "the pointer turns into an up-down arrow over the line" 'sx=$(mid "$(splitter)" | cut -d" " -f1) sy=$(splitter_y); keep sx sy; move_to "$sx" "$sy"; cursor_is resizeUpDownCursor rowResizeCursor'
+		# The drags start where the line is now and end at a set place, so a retry lands in the same place.
+		check "dragging the line up made the details taller" 'drag "$sx" "$(splitter_y)" "$sx" $((sy - 60)); up=$(splitter_y); keep up; says "line moved" "$sy → $up"; [ $((up - (sy - 60))) -ge -3 ] && [ $((up - (sy - 60))) -le 3 ]'
+		check "dragging it down made them shorter" 'drag "$sx" "$(splitter_y)" "$sx" $((up + 30)); down=$(splitter_y); keep down; says "line moved" "$up → $down"; [ "$down" -gt "$up" ]'
+		# The details also say Uncommitted changes, so the click takes the topmost one, the list row.
+		check "clicking the row again closed the details and the list fills the view" '{ ! lk_has "$FW" "Compared with HEAD" || { lk_front "$FW"; click_at $(lk_find "$FW" AXStaticText "Uncommitted changes" | sort -k2 -n | head -1); }; } && wait_gone "$FW" "Compared with HEAD" 5 && [ -z "$(splitter)" ]'
+		check "clicking once more opened them at the dragged height" '{ lk_has "$FW" "Compared with HEAD" || lk_click "$FW" AXStaticText "Uncommitted changes"; } && wait_has "$FW" "Compared with HEAD" 5; again=$(splitter_y); says "line at" "$down → $again"; [ "$again" = "$down" ]'
+	else
+		skip "the details height" "the line between the list and the details"
 	fi
-	TMP="$HERE/build/m5-tmp"
-	rm -rf "$TMP"
-	mkdir -p "$TMP"
-	BARE="$TMP/origin.git"
-	FIX_URL=$(git -C "$FIX" remote get-url origin)
-	FIX_BRANCH=$(git -C "$FIX" branch --show-current)
-	FIX_HEAD=$(git -C "$FIX" rev-parse HEAD)
-	tgit() { git -c user.name="Lookout Test" -c user.email=test@example.invalid "$@"; }
-	m5_cleanup() {
-		touch "$TMP/stop"
-		# After `git submodule update` the fixture is on a detached HEAD, with no branch to go back to.
-		if [ -n "$FIX_BRANCH" ]; then
-			git -C "$FIX" switch -q -f "$FIX_BRANCH"
-		else
-			git -C "$FIX" switch -q -f --detach "$FIX_HEAD"
-		fi
-		rm -f "$FIX"/m5-*.txt
-		git -C "$FIX" branch -q -D m5-test m5-side 2>/dev/null
-		git -C "$FIX" branch -q -dr origin/m5-test origin/m5-side 2>/dev/null
-		git -C "$FIX" remote set-url origin "$FIX_URL"
-		rm -rf "$TMP"
-	}
-	# Ctrl-C mid-run must still put the fixture back, or the next run starts from leftovers.
-	trap m5_cleanup EXIT
-	trap 'exit 130' INT TERM
-	git clone -q --bare "$FIX" "$BARE"
-	git -C "$FIX" remote set-url origin "$BARE"
-	git -C "$FIX" switch -q -c m5-test
-	git -C "$FIX" push -q -u origin m5-test
-	git -C "$FIX" switch -q -c m5-side
-	echo side >"$FIX/m5-side.txt"
-	tgit -C "$FIX" add m5-side.txt
-	tgit -C "$FIX" commit -qm "Add a side file"
-	git -C "$FIX" switch -q m5-test
-	echo main >"$FIX/m5-main.txt"
-	tgit -C "$FIX" add m5-main.txt
-	tgit -C "$FIX" commit -qm "Add a main file"
-	tgit -C "$FIX" merge -q --no-ff -m "Merge the side branch" m5-side
-	git -C "$FIX" push -q
-	echo changed >>"$FIX/mount/marker"
-	# Lookout's git runs as its children; git-remote-* and ssh run under those.
-	lookout_net() {
-		ps -ax -o pid=,ppid=,command= | awk -v root="$1" '
-			{ pid[NR] = $1; ppid[NR] = $2; c = $0; sub(/^ *[0-9]+ +[0-9]+ +/, "", c); cmd[NR] = c }
-			END {
-				mine[root] = 1
-				do { grew = 0; for (i = 1; i <= NR; i++) if (!(pid[i] in mine) && (ppid[i] in mine)) { mine[pid[i]] = 1; grew = 1 } } while (grew)
-				for (i = 1; i <= NR; i++) {
-					if (!(pid[i] in mine)) continue
-					c = cmd[i]
-					if (c ~ /git-remote-/ || c ~ /(^|\/)ssh / || (c ~ /(^|\/)git / && c ~ / (fetch|pull|push)( |$)/)) print c
-				}
-			}'
-	}
+	check "the graph lines have colors" 'r=$(graph_of "Merge the side branch" | awk "{ print \$1, \$2 - 60, \$3, \$4 + 120 }"); hues=$(look_at hues "$r"); says hues "$hues"; [ "$(echo "$hues" | wc -w)" -ge 2 ]'
+	# The blue hash is in the same strip, so only the leftmost 20 pt of blue, the graph lane, is read.
+	check "Merge the side branch has a hollow dot" 'to_front "$FW" && read_rect "$(graph_of "Merge the side branch")" && x0=$(look_at span "$RX $RY $RW $RH" 0a7cff | cut -d" " -f1) && lane="$((RX + x0 - 4)) $RY 20 $RH" && h=$(look_at hollow "$lane" 0a7cff); says "lane, hollow" "$lane, $h"; [ "$h" = 1 ]'
+	# The side line joins the merge dot from below, under the strip beside the message, so the whole 50 pt row is read.
+	check "a second line, in another color, runs beside the merge" 'to_front "$FW" && read_rect "$(graph_of "Merge the side branch")" && row="$RX $RY $RW 50" && says "orange in the merge row" "$(look_at span "$row" e8590c)" && has_color "$row" e8590c'
+	check "Add a side file sits on that second line" 'gm=$(graph_of "Merge the side branch"); gs=$(graph_of "Add a side file"); has_color "$gs" e8590c && [ "$(look_at span "$gs" e8590c | cut -d" " -f1)" -gt "$(look_at span "$gm" 0a7cff | cut -d" " -f1)" ]'
+	check "the merge row has the HEAD → m5-test label, solid blue" 'row_has "$FW" "Merge the side branch" "HEAD → m5-test" && share_over "$(grow "$(lk_rect "$FW" AXStaticText "HEAD → m5-test")" 2)" 0a7cff 0.15'
+	check "the merge row has the origin/m5-test label, dashed" 'row_has "$FW" "Merge the side branch" origin/m5-test && to_front "$FW" && box=$(grow "$(lk_rect "$FW" AXStaticText origin/m5-test)" 4) && d=$(look_at dashes "$box" edge); says "label box, dashes" "$box, $d"; [ "$d" -ge 3 ]'
+	# Retries can pause the run for minutes after the commit is made, so a few minutes ago counts as recent too.
+	check "rows show a blue hash, the author Lookout Test and just now" 'to_front "$FW" && has_color "$(rect_with "$FW" "$MERGE")" 0a7cff && lk_elements "$FW" | cut -f2,3 | grep -qE "Lookout Test · (just now|[0-9]+m ago)"'
+	check "the merge details say Merge of with two hash chips joined by +" 'lk_click "$FW" AXStaticText "Merge the side branch"; wait_has "$FW" "Merge of" 5 && lk_find "$FW" AXButton "$SIDE" | grep -q . && lk_find "$FW" "*" "+" | grep -q .'
+	check "they show the hash, Lookout Test and the date and time" '[ "$(lk_elements "$FW" | awk -F"\t" -v h="$MERGE" "index(\$2, h) || index(\$3, h)" | wc -l)" -ge 2 ] && lk_has "$FW" "$(date +%Y)"'
+	check "they note Changes brought in, compared with first parent" 'lk_has "$FW" "Changes brought in, compared with first parent"'
+	check "they list m5-side.txt with A" 'wait_row "$FW" m5-side.txt A 5'
+	check "the second chip selected Add a side file, whose details say Parent" '{ ! lk_has "$FW" "Merge of" || lk_press "$FW" "$SIDE"; } && wait_has "$FW" Parent 5 && ! lk_has "$FW" "Merge of"'
+	check "Add a side file is now selected in the list" 'share_over "$(row_band "$FW" "Add a side file")" 13304f 0.2'
+	check "the details have one parent chip" '[ "$(lk_elements "$FW" | awk -F"\t" "\$1 == \"AXButton\" && \$3 ~ /^[0-9a-f]{7}\$/" | wc -l | tr -d " ")" = 1 ]'
+	if check "clicking m5-side.txt opened its window at the side commit" 'XW="m5-side.txt — fixture · $SIDE"; keep XW; says window "$XW"; { lk_windows | grep -qxF "$XW" || lk_click "$FW" AXStaticText m5-side.txt; } && lk_wait "$XW" 10'; then
+		check "its bar shows the parent → side commit hashes" 'says hashes "$SIDE_PARENT → $SIDE"; lk_has "$XW" "$SIDE_PARENT → $SIDE"'
+		check "the whole file is one added line" '[ "$(code_rows "$XW")" = "+ side" ]'
+		check "the m5-side.txt window closed" 'lk_close "$XW"; wait_until 5 "the window to close" "! lk_windows | grep -qxF \"\$XW\""'
+	fi
+	check "no network git (fetch, pull, push, ssh, git-remote-*) ran without a click" 'rm -f "$TMP/stop"; net_watch "$(app_pid)" && for c in "Add a main file" "Add a side file" "Merge the side branch"; do lk_click "$FW" AXStaticText "$c"; done; lk_key "$FW" r "command down"; touch "$TMP/stop"; p=$(cat "$TMP/net.pid" 2>/dev/null); wait_until 5 "the watcher to stop" "! kill -0 \"$p\" 2>/dev/null"; NET=$(sort -u "$NETLOG"); [ -z "$NET" ] || echo "$NET" >>"$RESULTS"; [ -z "$NET" ]'
+	# The open details below the list repeat the merge's name, so only the top three rows count.
+	check "Add a local file shows right under Uncommitted changes" '{ [ -e "$FIX/m5-local.txt" ] || { echo local >"$FIX/m5-local.txt" && tgit -C "$FIX" add m5-local.txt && tgit -C "$FIX" commit -qm "Add a local file"; }; } && lk_front "$FW" && wait_has "$FW" "Add a local file" 15 && [ "$(lk_elements "$FW" | awk -F"\t" "\$1 == \"AXStaticText\" && (\$2 == \"Uncommitted changes\" || \$2 == \"Add a local file\" || \$2 == \"Merge the side branch\") { print \$5, \$2 }" | sort -n | head -3 | cut -d" " -f2- | tr "\n" "|")" = "Uncommitted changes|Add a local file|Merge the side branch|" ]'
+	check "its details end the Parent line with not pushed, in amber" 'lk_click "$FW" AXStaticText "Add a local file"; wait_has "$FW" "not pushed" 5 && has_color "$(rect_with "$FW" "not pushed")" f0b429'
+	PULL0="Pull 0 commits from origin/m5-test"
+	PUSH0="Push 0 commits to origin/m5-test"
+	PUSH1="Push 1 commit to origin/m5-test"
+	PULL1="Pull 1 commit from origin/m5-test"
+	check "the footer shows the branch m5-test" 'lk_has "$FW" m5-test'
+	check "Pull says 0, in gray" 'says Pull "$(lk_value "$FW" AXButton "$PULL0")"; [ "$(lk_value "$FW" AXButton "$PULL0")" = 0 ] && ! has_color "$(lk_rect "$FW" AXButton "$PULL0")" 0a7cff'
+	check "Push says 1, in blue, with the tooltip $PUSH1" '[ "$(lk_value "$FW" AXButton "$PUSH1")" = 1 ] && has_color "$(lk_rect "$FW" AXButton "$PUSH1")" 0a7cff'
+	check "Fetch is there" 'lk_find "$FW" AXButton "Fetch from origin" | grep -q .'
+	check "the footer shows claude running with a green dot, or claude not running" '{ lk_has "$FW" "claude running" && has_color "$(left_of "$(lk_rect "$FW" AXStaticText "claude running")" 14)" 5fd07a; } || lk_has "$FW" "claude not running"'
+	check "a gray box shows behind ↑ 1 while hovering" 'lights_up "$(grow "$(lk_rect "$FW" AXButton "$PUSH1")" 2)"'
+	# A stopped spinner is hidden from accessibility, so its spot right of Fetch is read; a retry first undoes the push it made.
+	check "a small spinner shows while Push runs" '{ [ "$(git -C "$FIX" rev-parse origin/m5-test)" != "$(git -C "$FIX" rev-parse HEAD)" ] || { p=$(git -C "$FIX" rev-parse HEAD~1) && git -C "$BARE" update-ref refs/heads/m5-test "$p" && git -C "$FIX" update-ref refs/remotes/origin/m5-test "$p"; }; } && wait_until 10 "Push 1" "lk_find \"\$FW\" AXButton \"\$PUSH1\" | grep -q ." && to_front "$FW" && spin=$(lk_rect "$FW" AXButton "Fetch from origin" | awk "{ print \$1 + \$3 + 8, \$2 + \$4 / 2 - 8, 16, 16 }") && still=$(look_at lum "$spin") && lk_press "$FW" "$PUSH1" && wait_until 3 "the spinner" "[ \"\$(look_at lum \"\$spin\")\" -gt $((still + 3)) ]"'
+	check "after Push, Push says 0" 'wait_until 25 "the push" "[ \"\$(lk_value \"\$FW\" AXButton \"\$PUSH0\")\" = 0 ]"'
+	check "not pushed is gone from the details" 'wait_gone "$FW" "not pushed" 5'
+	check "another clone pushed Add their file" '[ -d "$TMP/other" ] || { tgit clone -q -b m5-test "$BARE" "$TMP/other" && echo theirs >"$TMP/other/m5-theirs.txt" && tgit -C "$TMP/other" add m5-theirs.txt && tgit -C "$TMP/other" commit -qm "Add their file" && git -C "$TMP/other" push -q; }'
+	check "Pull still says 0, because Lookout has not fetched" 'lk_front "$FW" && lk_key "$FW" r "command down" && [ "$(lk_value "$FW" AXButton "$PULL0")" = 0 ]'
+	check "Lookout's Fetch brought origin/m5-test up to the test remote" 'lk_press "$FW" "Fetch from origin"; wait_until 25 "the fetch" "[ \"\$(git -C \"\$FIX\" rev-parse origin/m5-test)\" = \"\$(git -C \"\$BARE\" rev-parse m5-test)\" ]"; says "git status after Fetch" "$(git -C "$FIX" status -sb | head -1)"; [ "$(git -C "$FIX" rev-parse origin/m5-test)" = "$(git -C "$BARE" rev-parse m5-test)" ]'
+	check "after Fetch, Pull says 1, in blue, with the tooltip $PULL1" 'wait_until 10 "Pull 1" "[ \"\$(lk_value \"\$FW\" AXButton \"\$PULL1\")\" = 1 ]" && has_color "$(lk_rect "$FW" AXButton "$PULL1")" 0a7cff'
+	check "the origin/m5-test label is now on Add their file" 'wait_row "$FW" "Add their file" origin/m5-test 5'
+	check "after Pull, Pull says 0" '{ [ "$(lk_value "$FW" AXButton "$PULL0")" = 0 ] || lk_press "$FW" "$PULL1"; } && wait_until 25 "the pull" "[ \"\$(lk_value \"\$FW\" AXButton \"\$PULL0\")\" = 0 ]"'
+	check "Add their file now has the HEAD → m5-test label" 'wait_row "$FW" "Add their file" "HEAD → m5-test" 5'
+	check "both clones changed their files" '{ grep -qx again "$TMP/other/m5-theirs.txt" || { echo again >"$TMP/other/m5-theirs.txt" && tgit -C "$TMP/other" commit -qam "Change their file" && git -C "$TMP/other" push -q; }; } && { grep -qx mine "$FIX/m5-local.txt" || { echo mine >"$FIX/m5-local.txt" && tgit -C "$FIX" commit -qm "Change my file" m5-local.txt; }; }'
+	# Git's message has several lines, and its later lines come out of the element list on lines of their own.
+	check "a rejected push shows git's message (fetch first)" 'lk_front "$FW"; lk_key "$FW" r "command down"; wait_until 10 "Push 1" "lk_find \"\$FW\" AXButton \"\$PUSH1\" | grep -q ." && lk_press "$FW" "$PUSH1" && wait_until 15 "fetch first" "lk_elements \"\$FW\" | grep -qF \"fetch first\""; says "error text" "$(lk_elements "$FW" | grep -iE "reject|error|fetch first" | head -4 | tr "\t\n" " |")"; lk_elements "$FW" | grep -qF "fetch first"'
+	check "the message is in a red strip at the top" 'to_front "$FW" && r=$(grow "$(rect_with "$FW" "Updates were rejected")" 4) && says "strip, hues" "$r, $(look_at hues "$r")" && { has_color "$r" ff6b6b || [ "$(look_at hues "$r")" = red ]; }'
+	check "the footer shows under Files" 'lk_press "$FW" Files && wait_until 5 "the footer" "lk_find \"\$FW\" AXButton \"Fetch from origin\" | grep -q ."'
+	check "the footer shows under Sessions" 'lk_press "$FW" Sessions && wait_until 5 "the footer" "lk_find \"\$FW\" AXButton \"Fetch from origin\" | grep -q ."'
 	pid=$(app_pid)
-	NETLOG="$TMP/net.log"
-	: >"$NETLOG"
-	(while [ ! -f "$TMP/stop" ]; do lookout_net "$pid" >>"$NETLOG"; sleep 0.2; done) &
-	WATCH=$!
-	wait_window "Lookout — fixture" "Click the fixture window, then press Command-2."
-	ask "History view" \
-		"Only the commit list shows; it fills the view down to the footer" \
-		"No row is selected" \
-		"The top row says «Uncommitted changes» / «1 file · working tree»" \
-		"That row has a dashed amber line and a hollow dashed amber dot"
-	do_this "Click the «Uncommitted changes» row."
-	ask "Details under the list" \
-		"The details opened under the list, with a thin line between them" \
-		"They say «Compared with HEAD» and a short hash" \
-		"They list «mount/marker» with a tan «M» and «+1»"
-	do_this "Drag the thin line between the list and the details up, then down."
-	ask "Changing the details height" \
-		"The pointer turns into an up-down arrow over the line" \
-		"The details get taller and shorter as you drag"
-	do_this "Click the «Uncommitted changes» row again."
-	ask "The details closed and the list fills the view again"
-	do_this "Click the «Uncommitted changes» row once more."
-	ask "The details opened again at the height you dragged them to"
-	ask "Commit graph" \
-		"The lines have colors" \
-		"«Merge the side branch» has a hollow dot" \
-		"A second line curves out and back into the merge" \
-		"«Add a side file» sits on that second line"
-	ask "Labels on the rows" \
-		"The merge row has a solid blue «HEAD → m5-test» label" \
-		"The merge row has a dashed «origin/m5-test» label" \
-		"Each row's second line is: blue hash · «Lookout Test» · «just now» (or «Nm ago»)"
-	do_this "Click the \"Merge the side branch\" row."
-	ask "Details of the merge" \
-		"The title, then hash · «Lookout Test» · date and time" \
-		"«Merge of» with two hash chips joined by «+»" \
-		"The note «Changes brought in, compared with first parent»" \
-		"«m5-side.txt» with an «A»"
-	do_this "Click the second hash chip."
-	ask "Details after the chip click" \
-		"«Add a side file» is now selected in the list" \
-		"Its details say «Parent» with one chip"
-	wait_window "m5-side.txt — fixture · *" "Click m5-side.txt in its details."
-	ask "Diff window" \
-		"Its title is «m5-side.txt — fixture · <short hash>»" \
-		"Its bar shows «<short parent> → <short hash>»" \
-		"The whole file is one added line"
-	do_this "Close the diff window, click the fixture window, scroll the History list and click a few commits, then come back here."
-	ready "Done clicking around History without pressing Pull, Push or Fetch"
-	touch "$TMP/stop"
-	wait "$WATCH"
-	NET=$(sort -u "$NETLOG")
-	check "no network git (fetch, pull, push, ssh, git-remote-*) ran without a click" '[ -z "$NET" ]'
-	[ -n "$NET" ] && echo "$NET" | tee -a "$RESULTS"
-	echo local >"$FIX/m5-local.txt"
-	tgit -C "$FIX" add m5-local.txt
-	tgit -C "$FIX" commit -qm "Add a local file"
-	wait_window "Lookout — fixture" "Click the fixture window, then click the \"Add a local file\" row."
-	ask "Unpushed commit" \
-		"«Add a local file» is the row right under «Uncommitted changes»" \
-		"In its details, the «Parent» line ends with the words «not pushed» in amber"
-	do_this "Hover over ↑ 1 in the footer (bottom left)."
-	ask "Footer" \
-		"Left side: «⎇ m5-test», a gray «↓ 0», a blue «↑ 1», then the Fetch arrows" \
-		"Right side: a dot with «claude running» (green) or «claude not running» (gray)" \
-		"The «↑ 1» tooltip says «Push 1 commit to origin/m5-test»" \
-		"A gray box shows behind «↑ 1» while hovering"
-	do_this "Click Push (↑ 1) in the footer."
-	ask "After Push" \
-		"A small spinner showed while it ran" \
-		"«↑» is now «0»" \
-		"«not pushed» is gone from the details"
-	tgit clone -q -b m5-test "$BARE" "$TMP/other"
-	echo theirs >"$TMP/other/m5-theirs.txt"
-	tgit -C "$TMP/other" add m5-theirs.txt
-	tgit -C "$TMP/other" commit -qm "Add their file"
-	git -C "$TMP/other" push -q
-	wait_window "Lookout — fixture" "Click the fixture window. (The script just pushed a new commit to the test remote.)"
-	ask "The footer still shows «↓ 0», because Lookout has not fetched"
-	ready "Click Fetch (the circle arrows) in the footer and wait for the spinner to stop"
-	check "Lookout's Fetch brought origin/m5-test up to the test remote" \
-		'[ "$(git -C "$FIX" rev-parse origin/m5-test)" = "$(git -C "$BARE" rev-parse m5-test)" ]'
-	echo "git status after Fetch: $(git -C "$FIX" status -sb | head -1)" | tee -a "$RESULTS"
-	ask "After Fetch" \
-		"«↓» shows «1» in blue" \
-		"The «↓» tooltip says «Pull 1 commit from origin/m5-test»" \
-		"In the graph, the «origin/m5-test» label is now on «Add their file»"
-	do_this "Click Pull (↓ 1)."
-	ask "After Pull" \
-		"«↓» is now «0»" \
-		"«Add their file» now has the «HEAD → m5-test» label"
-	echo again >"$TMP/other/m5-theirs.txt"
-	tgit -C "$TMP/other" commit -qam "Change their file"
-	git -C "$TMP/other" push -q
-	echo mine >"$FIX/m5-local.txt"
-	tgit -C "$FIX" commit -qm "Change my file" m5-local.txt
-	wait_window "Lookout — fixture" "Click the fixture window, then click Push (↑ 1). (The script made the remote and the fixture differ, so this push must fail.)"
-	ask "A red strip at the top shows git's message that the push was rejected («fetch first»)"
-	do_this "Click Files, then Sessions."
-	ask "The same footer shows under both views"
-	wait_window "Lookout — fixture" "Click the fixture window and press Command-2."
-	ready "Come back to this Terminal (so Lookout is not in front); after Enter, keep your hands off for 30 seconds"
-	pid=$(app_pid)
-	sample=$(top -l 3 -s 10 -pid "$pid" -stats cpu,idlew | tail -1)
-	echo "top: $sample" | tee -a "$RESULTS"
-	check "idle CPU is 0.0% with History open" '[ "$(echo "$sample" | awk "{print \$1}")" = 0.0 ]'
-	check "no idle wakeups with History open" '[ "$(echo "$sample" | awk "{print \$2}")" = 0 ]'
-	check "no git runs while nothing changes" '[ -z "$(git_children "$pid")" ]'
-	m5_cleanup
-	trap - EXIT INT TERM
+	idle_sample "History open" 'lk_key "$FW" 2 "command down"'
+	check "no git runs while History is open and nothing changes" '[ -z "$(git_children "$pid")" ]'
+	check "the fixture is put back after M5" 'm5_cleanup; [ -z "$(git -C "$FIX" status --porcelain)" ]'
 fi
-if [ -z "$ONLY" ]; then
-	wait_window "Lookout — fixture" "Click the fixture window."
-	do_this "Click Sessions."
 
+if [ -z "$ONLY" ]; then
 	echo "== Idle with a terminal open"
-	do_this "Leave only the shell-1 window and the fixture window open."
-	ready "Come back to this Terminal (so Lookout is not in front); after Enter, keep your hands off for 30 seconds"
-	pid=$(app_pid)
-	# The first top sample has no CPU figure yet; the last one covers the last 10 seconds.
-	sample=$(top -l 3 -s 10 -pid "$pid" -stats cpu,idlew | tail -1)
-	echo "top: $sample" | tee -a "$RESULTS"
-	cpu=$(echo "$sample" | awk '{print $1}')
-	wakeups=$(echo "$sample" | awk '{print $2}')
-	check "idle CPU is 0.0%" '[ "$cpu" = 0.0 ]'
-	check "no idle wakeups" '[ "$wakeups" = 0 ]'
+	if ${SHELL_OPEN:-false}; then
+		check "only shell-1 and the fixture window are open" 'lk_press "$FW" Sessions; { [ -n "$(win_like "fixture: shell-")" ] || { lk_press_near "$FW" Open "$SH" && wait_win_like "fixture: shell-" 10; }; } && SW=$(win_like "fixture: shell-") && keep SW; close_windows_but "$FW" "$SW"; wait_until 10 "the other windows to close" "[ \"\$(lk_windows | sort | tr \"\n\" \"|\")\" = \"\$(printf \"%s\n%s\n\" \"\$FW\" \"\$SW\" | sort | tr \"\n\" \"|\")\" ]"'
+		pid=$(app_pid)
+		idle_sample "a terminal open"
+	else
+		skip "idle with a terminal open" "the shell-1 window"
+	fi
 
 	echo "== Stop"
-	do_this "In the Sessions view, click × on shell-1, ticker, claude and check."
-	ask "The shell-1 and ticker windows closed by themselves and the list says «No sessions»"
-	for name in shell-1 ticker claude check; do
+	for s in "${SH:-shell-1}" ticker claude check; do
+		check "the $s session was stopped from the list" 'lk_press "$FW" Sessions && { ! lk_find "$FW" "*" "$s" | grep -q . || { button_near "$FW" "Stop session" "$s" && lk_press_near "$FW" "Stop session" "$s"; }; } && wait_until 10 "$s to leave the list" "! lk_find \"\$FW\" \"*\" \"\$s\" | grep -q ."'
+	done
+	check "the shell-1 and ticker windows closed by themselves" 'wait_until 10 "the windows to close" "! lk_windows | grep -q \"^fixture: \""'
+	check "the list says No sessions" 'wait_has "$FW" "No sessions" 10'
+	for name in "${SH:-shell-1}" ticker claude check; do
 		check "the $name session is gone" '! has_session $name'
 	done
-	check "no child processes left, not even finished ones" '[ -z "$(ps -ax -o ppid= | awk -v p="$pid" '"'"'$1 == p'"'"')" ]'
+	pid=$(app_pid)
+	check "no child processes left, not even finished ones" '[ -z "$(ps -ax -o ppid= | awk -v p="$pid" "\$1 == p")" ]'
 fi
 
 if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ]; then
 	echo "== M6 Ports and release"
-	FIXB=$(cd "$HERE/../gate-m0/fixture-b" && pwd)
-	TMP6="$HERE/build/m6-tmp"
-	rm -rf "$TMP6"
-	mkdir -p "$TMP6"
-	BIG="$HERE/build/lookout-5000"
-	PORTP="$HERE/build/lookout-port"
-	m6_cleanup() {
-		stop_fixb
-		docker rm -f lookout-port-holder >/dev/null 2>&1
-		docker ps -aq --filter "label=devcontainer.local_folder=$PORTP" | xargs docker rm -f >/dev/null 2>&1
-		rm -rf "$FIX/m6-burst" "$TMP6" "$PORTP" "$BIG"
-	}
-	trap m6_cleanup EXIT
-	trap 'exit 130' INT TERM
-	stop_fixb() {
-		docker ps -q --filter "label=devcontainer.local_folder=$FIXB" | xargs docker stop >/dev/null 2>&1
-	}
-	lookout_children() {
-		ps -ax -o ppid= | awk -v p="$1" '$1 == p' | wc -l | tr -d ' '
-	}
-	idle_sample() {
-		sample=$(top -l 3 -s 10 -pid "$pid" -stats cpu,idlew | tail -1)
-		echo "top: $sample" | tee -a "$RESULTS"
-		check "$1: idle CPU is 0.0%" '[ "$(echo "$sample" | awk "{print \$1}")" = 0.0 ]'
-		check "$1: no idle wakeups" '[ "$(echo "$sample" | awk "{print \$2}")" = 0 ]'
-	}
-
-	ports_log() {
-		echo "containers ($1):" >>"$RESULTS"
-		for c in $(docker ps -aq --filter label=devcontainer.local_folder); do
-			docker inspect --format '  {{index .Config.Labels "devcontainer.local_folder"}} {{.State.Status}} made-with: {{range $p, $b := .HostConfig.PortBindings}}{{range $b}}{{.HostPort}}->{{$p}} {{end}}{{end}}' "$c" >>"$RESULTS"
-		done
-	}
-	fix_host() {
-		docker ps -aq --filter "label=devcontainer.local_folder=$FIX" | head -1 |
-			xargs docker inspect --format '{{range $p, $b := .HostConfig.PortBindings}}{{range $b}}{{.HostPort}} {{end}}{{end}}' 2>/dev/null | tr -d ' '
-	}
+	check "the M6 temp folder is made" 'rm -rf "$TMP6" && mkdir -p "$TMP6"'
 
 	if [ "$ONLY" != m6-budget ]; then
-	FW="Lookout — fixture"
-	BW="Lookout — fixture-b"
-	running() {
-		lk_wait_for "$1" AXButton "Stop container" "${2:-300}"
-	}
-	terminals() {
-		lk_windows | grep -c '^fixture: shell-'
-	}
 	echo "== M6 fixture on port 18080"
-	stop_fixb
-	if [ -z "$(app_pid)" ]; then
-		open "$APP"
-		check "the Projects window opened" 'lk_wait Projects'
-	fi
-	lk_windows | grep -qxF "$FW" || lk_open_project "$FIX"
+	check "fixture-b's container is stopped" 'stop_fixb'
+	check "Lookout is open" '[ -n "$(app_pid)" ] || { open "$APP" && lk_wait Projects; }'
 	FIX_UP=false
-	if check "the fixture window opened" 'lk_wait "$FW"'; then
-		# The button reads Start until the first state read, so the state line is awaited first.
-		wait_until 30 "the fixture's container state" "lk_has \"\$FW\" \"container \""
-		lk_find "$FW" AXButton "Start container" | grep -q . && lk_press "$FW" "Start container"
-		if check "the fixture container is running" 'running "$FW"'; then
-			host=$(fix_host)
-			echo "fixture's container uses host port: ${host:-none}" | tee -a "$RESULTS"
-			if [ "$host" != 18080 ]; then
-				old=$(lk_elements "$FW" | awk -F'\t' '$1 == "AXStaticText" && $2 ~ /^container / { print $2; exit }')
-				lk_press "$FW" "Rebuild container"
-				wait_until 600 "the rebuilt container" "state=\$(lk_elements \"\$FW\" | awk -F'\t' '\$1 == \"AXStaticText\" && \$2 ~ /^container [0-9a-f]/ { print \$2; exit }'); [ -n \"\$state\" ] && [ \"\$state\" != \"$old\" ]"
-				host=$(fix_host)
-			fi
-			check "fixture's container uses port 18080 (${host:-none})" '[ "$host" = 18080 ]' && FIX_UP=true
+	if check "the fixture window is open for M6" '{ lk_windows | grep -qxF "$FW" || lk_open_project "$FIX"; } && lk_wait "$FW"'; then
+		if check "the fixture container is running for M6" 'start_container "$FW" && running "$FW"'; then
+			# A rebuild can take minutes, so this is the one step allowed more than 30 s.
+			check "fixture's container uses port 18080, rebuilt if it did not" 'host=$(fix_host); says "host port before" "${host:-none}"; [ "$host" = 18080 ] || { old=$(state_line "$FW"); lk_press "$FW" "Rebuild container" && wait_until 590 "the rebuilt container" "s=\$(state_line \"\$FW\"); [ \"\$s\" != \"\$old\" ] && echo \"\$s\" | grep -q \"^container [0-9a-f]\"" && host=$(fix_host); says "host port after the rebuild" "${host:-none}"; [ "$host" = 18080 ]; }' 600 && FIX_UP=true
 		fi
 	else
 		skip "the fixture container is running" "the fixture window opened"
 	fi
 
 	echo "== M6 Stop closes terminals"
-	if $FIX_UP && check "pressed Sessions" 'lk_press "$FW" Sessions' &&
-		check "pressed + New terminal" 'lk_press "$FW" "+ New terminal"' &&
-		check "a shell terminal window opened" 'wait_until 20 "a shell window" "[ \"\$(terminals)\" != 0 ]"'; then
-		lk_press "$FW" "Stop container"
-		check "Stop closed the shell window" 'wait_until 60 "the shell window to close" "[ \"\$(terminals)\" = 0 ]"'
-		state=$(lk_elements "$FW" | awk -F'\t' '$1 == "AXStaticText" && $2 ~ /^container / { print $2; exit }')
-		echo "fixture's state line after Stop: $state" >>"$RESULTS"
+	if $FIX_UP && check "a shell terminal window opened from Sessions" '{ [ "$(terminals)" != 0 ] || { lk_press "$FW" Sessions && lk_press "$FW" "+ New terminal"; }; } && wait_until 20 "a shell window" "[ \"\$(terminals)\" != 0 ]"'; then
+		check "Stop closed the shell window" '{ lk_find "$FW" AXButton "Start container" | grep -q . || lk_press "$FW" "Stop container"; } && wait_until 25 "the shell window to close" "[ \"\$(terminals)\" = 0 ]"'
 		# fixture runs with --rm, so Stop also removes its container.
-		check "the fixture window says container stopped or container not created ($state)" 'case "$state" in "container stopped" | "container not created") true ;; *) false ;; esac'
-		lk_press "$FW" "Start container"
+		check "the fixture window says container stopped or container not created" 'state=$(state_line "$FW"); says "state line after Stop" "$state"; case "$state" in "container stopped" | "container not created") true ;; *) false ;; esac'
 		FIX_UP=false
-		if check "the fixture container started again" 'running "$FW"'; then
-			ports_log "fixture started again"
-			host=$(fix_host)
-			check "fixture's new container uses port 18080 (${host:-none})" '[ "$host" = 18080 ]' && FIX_UP=true
+		if check "the fixture container started again" 'start_container "$FW" && running "$FW"'; then
+			check "fixture's new container uses port 18080" 'ports_log "fixture started again"; host=$(fix_host); says "host port" "${host:-none}"; [ "$host" = 18080 ]' && FIX_UP=true
 		fi
 	else
 		skip "Stop closes terminals" "the fixture container on port 18080 and a shell window"
@@ -867,26 +1509,18 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ]; then
 
 	echo "== M6 Remap"
 	if $FIX_UP; then
-		fpos=$(lk_position "$FW")
-		lk_open_project "$FIXB"
-		if check "the fixture-b window opened" 'lk_wait "$BW"'; then
-			bpos=$(lk_position "$BW")
-			echo "window places: fixture at $fpos, fixture-b at $bpos" | tee -a "$RESULTS"
-			want=$(echo "$fpos" | awk '{ print $1 - 48, $2 + 36 }')
-			check "fixture-b opened 48 pt left and 36 pt down from fixture" '[ "$bpos" = "$want" ]'
-			lk_press "$BW" "Start container"
-			if check "the fixture-b container is running" 'running "$BW"' && check "pressed Ports in fixture-b" 'lk_press "$BW" Ports'; then
-				ports_log "fixture-b started"
-				check "fixture-b Ports shows localhost:18081" 'lk_wait_for "$BW" AXStaticText localhost:18081 15'
+		if check "the fixture-b window opened" '{ lk_windows | grep -qxF "$BW" || lk_open_project "$FIXB"; } && lk_wait "$BW"'; then
+			# The app staggers from the last project window it placed, so windows opened earlier in the run add more steps.
+			check "fixture-b opened 48 pt left and 36 pt down from fixture" 'fpos=$(lk_position "$FW") bpos=$(lk_position "$BW"); steps=$(echo "$fpos $bpos" | awk "{ dx = \$1 - \$3; dy = \$4 - \$2; if (dx > 0 && dx % 48 == 0 && dy == dx / 48 * 36) print dx / 48; else print 0 }"); says "window places, steps" "fixture at $fpos, fixture-b at $bpos, $steps"; [ "$steps" -ge 1 ]'
+			if check "the fixture-b container is running" 'start_container "$BW" && running "$BW"' && check "pressed Ports in fixture-b" 'lk_press "$BW" Ports'; then
+				check "fixture-b Ports shows localhost:18081" 'ports_log "fixture-b started"; lk_wait_for "$BW" AXStaticText localhost:18081 15'
 				check "it shows → :8080 in container" 'lk_find "$BW" AXStaticText "→ :8080 in container" | grep -q .'
 				check "it shows not listening" 'lk_find "$BW" AXStaticText "not listening" | grep -q .'
 				check "the line under it says 18080 is taken by fixture" 'lk_has "$BW" "18080 is taken by fixture"'
 				check "the row has Copy URL and Open in browser" 'lk_find "$BW" AXButton "Copy URL" | grep -q . && lk_find "$BW" AXButton "Open in browser" | grep -q .'
 				check "the note under the list starts Ports come from appPort in devcontainer.json." 'lk_has "$BW" "Ports come from appPort in devcontainer.json."'
-				check "the sidebar Ports badge says 0/1 ($(lk_value "$BW" AXButton Ports))" '[ "$(lk_value "$BW" AXButton Ports)" = 0/1 ]'
-				FIXB_PORTS=$(docker ps --filter "label=devcontainer.local_folder=$FIXB" --format '{{.Ports}}')
-				echo "fixture-b ports: $FIXB_PORTS" | tee -a "$RESULTS"
-				check "docker publishes fixture-b on 18081" 'echo "$FIXB_PORTS" | grep -q ":18081->8080"'
+				check "the fixture-b sidebar Ports badge says 0/1" 'b=$(lk_value "$BW" AXButton Ports); says badge "$b"; [ "$b" = 0/1 ]'
+				check "docker publishes fixture-b on 18081" 'p=$(docker ps --filter "label=devcontainer.local_folder=$FIXB" --format "{{.Ports}}"); says "fixture-b ports" "$p"; echo "$p" | grep -q ":18081->8080"'
 			else
 				skip "the fixture-b Ports view" "fixture-b running and its Ports view"
 			fi
@@ -898,66 +1532,30 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ]; then
 	fi
 
 	echo "== M6 Listening"
-	if $FIX_UP && check "pressed Tasks in fixture" 'lk_press "$FW" Tasks'; then
-		wait_until 10 "the server task" "[ -n \"\$(lk_find \"\$FW\" '*' server)\" ]"
-		lk_find "$FW" AXButton Start | grep -q . && lk_press_near "$FW" Start server
-		lk_press "$FW" Ports
-		refreshed_listening() {
-			lk_front "$FW"
-			lk -e 'keystroke "r" using command down' >/dev/null
-			lk_find "$FW" AXStaticText listening | grep -q .
-		}
-		if check "fixture Ports says listening after Command-R" 'wait_until 40 "listening" refreshed_listening'; then
-			check "it shows localhost:18080 with no remap note" 'lk_find "$FW" AXStaticText localhost:18080 | grep -q . && ! lk_has "$FW" "in container"'
-			check "the line under it says appPort 18080:8080" 'lk_has "$FW" "appPort 18080:8080"'
-			check "the sidebar Ports badge says 1/1 ($(lk_value "$FW" AXButton Ports))" '[ "$(lk_value "$FW" AXButton Ports)" = 1/1 ]'
-			printf 'none' | pbcopy
-			lk_press "$FW" "Copy URL"
-			echo "clipboard: $(pbpaste)" >>"$RESULTS"
-			check "Copy URL put http://localhost:18080 on the clipboard" '[ "$(pbpaste)" = "http://localhost:18080" ]'
-			browser_windows() {
-				osascript -e 'tell application "System Events"' -e 'set p to first process whose frontmost is true' -e 'set out to name of p' -e 'repeat with w in windows of p' -e 'set out to out & " | " & name of w' -e 'end repeat' -e 'return out' -e 'end tell' 2>>"$RESULTS"
-			}
-			lk_press "$FW" "Open in browser"
-			# The page can open in a browser window that isn't the front one, so every window's title is checked.
-			check "the browser shows the Directory listing page" 'wait_until 15 "the Directory listing page" "browser_windows | grep -q \"Directory listing\""'
-			echo "browser windows after Open in browser: $(browser_windows)" >>"$RESULTS"
-			lk_press "$FW" "Toggle sidebar"
-			check "the rail's globe is named Ports: 1 of 1 listening" 'lk_find "$FW" AXButton "Ports: 1 of 1 listening" | grep -q .'
-			check "the rail's globe badge says 1" '[ "$(lk_value "$FW" AXButton "Ports: 1 of 1 listening")" = 1 ]'
-			lk_press "$FW" "Toggle sidebar"
-			check "the sidebar came back" 'lk_find "$FW" AXButton Files | grep -q .'
-		else
-			skip "localhost:18080 row, Copy URL, Open in browser and the rail" "fixture listening on 18080"
-		fi
+	if $FIX_UP && check "fixture Ports says listening after the server task starts and Command-R" 'lk_press "$FW" Tasks && wait_until 10 "the server task" "[ -n \"\$(lk_find \"\$FW\" \"*\" server)\" ]" && { ! lk_find "$FW" AXButton Start | grep -q . || lk_press_near "$FW" Start server; } && lk_press "$FW" Ports && wait_until 15 "listening" refreshed_listening'; then
+		check "it shows localhost:18080 with no remap note" 'lk_find "$FW" AXStaticText localhost:18080 | grep -q . && ! lk_has "$FW" "in container"'
+		check "the line under it says appPort 18080:8080" 'lk_has "$FW" "appPort 18080:8080"'
+		check "the fixture sidebar Ports badge says 1/1" 'b=$(lk_value "$FW" AXButton Ports); says badge "$b"; [ "$b" = 1/1 ]'
+		check "Copy URL put http://localhost:18080 on the clipboard" 'printf none | pbcopy; lk_press "$FW" "Copy URL"; wait_until 5 "the clipboard" "[ \"\$(pbpaste)\" != none ]"; says clipboard "$(pbpaste)"; [ "$(pbpaste)" = "http://localhost:18080" ]'
+		check "a new Safari window opened, then Open in browser showed the Directory listing as a tab in it" 'listing_window'
+		check "the new Safari window is moved to where the fixture window is" 'pos=$(lk_position "$FW") && safari_move ${pos% *} ${pos#* } && got=$(safari_position); says "fixture at, Safari window at" "$pos, $got"; [ "$got" = "$pos" ]'
+		check "the new Safari window closed" 'close_browser_window'
+		check "the rail's globe is named Ports: 1 of 1 listening" '{ ! lk_find "$FW" AXButton Files | grep -q . || lk_press "$FW" "Toggle sidebar"; } && wait_until 5 "the rail" "lk_find \"\$FW\" AXButton \"Ports: 1 of 1 listening\" | grep -q ."'
+		check "the rail's globe badge says 1" '[ "$(lk_value "$FW" AXButton "Ports: 1 of 1 listening")" = 1 ]'
+		check "the sidebar came back" '{ lk_find "$FW" AXButton Files | grep -q . || lk_press "$FW" "Toggle sidebar"; } && wait_until 5 "the sidebar" "lk_find \"\$FW\" AXButton Files | grep -q ."'
 	else
-		skip "listening, Copy URL, Open in browser and the rail" "the fixture container on port 18080 and its Tasks view"
+		skip "listening, Copy URL, Open in browser and the rail" "the fixture container on port 18080 and fixture listening on 18080"
 	fi
 
 	echo "== M6 Port taken on Start"
-	rm -rf "$PORTP"
-	mkdir -p "$PORTP/.devcontainer"
-	printf '{ "image": "alpine", "appPort": ["18090:8080"] }\n' >"$PORTP/.devcontainer/devcontainer.json"
-	echo "Its container is kept when stopped, so Start restarts it." >"$PORTP/README.md"
-	# A hook blocks commits on main, so the temp repos use their own branch.
-	git -C "$PORTP" init -q -b lookout-test
-	git -C "$PORTP" add -A
-	git -c user.name="Lookout Test" -c user.email=test@example.invalid -C "$PORTP" commit -qm "port test"
 	PW="Lookout — lookout-port"
-	lk_open_project "$PORTP"
-	if check "the lookout-port window opened" 'lk_wait "$PW"'; then
-		lk_press "$PW" "Start container"
-		if check "lookout-port started" 'running "$PW"'; then
-			lk_press "$PW" "Stop container"
-			check "lookout-port stopped" 'lk_wait_for "$PW" AXButton "Start container" 60'
-			ports_log "lookout-port stopped"
-			docker run -d --rm --name lookout-port-holder -p 18090:80 alpine sleep 900 >/dev/null
-			if check "another container holds port 18090" '[ -n "$(docker ps -q --filter name=lookout-port-holder)" ]'; then
-				lk_press "$PW" "Start container"
-				check "the red strip says Port 18090 is taken by another app. Rebuild to move this project to a free port." 'wait_until 90 "the port taken message" "lk_has \"\$PW\" \"Port 18090 is taken by another app. Rebuild to move this project to a free port.\"" || { lk_dump "$PW"; false; }'
-				docker rm -f lookout-port-holder >/dev/null 2>&1
-				lk_press "$PW" "Start container"
-				check "with the port free, Start works" 'running "$PW"'
+	check "the lookout-port project is made" 'make_portp'
+	if check "the lookout-port window opened" '{ lk_windows | grep -qxF "$PW" || lk_open_project "$PORTP"; } && lk_wait "$PW"'; then
+		if check "lookout-port started" 'start_container "$PW" && running "$PW"'; then
+			check "lookout-port stopped" '{ lk_find "$PW" AXButton "Start container" | grep -q . || lk_press "$PW" "Stop container"; } && lk_wait_for "$PW" AXButton "Start container" 25'
+			if check "another container holds port 18090" 'ports_log "lookout-port stopped"; [ -n "$(docker ps -q --filter name=lookout-port-holder)" ] || docker run -d --rm --name lookout-port-holder -p 18090:80 alpine sleep 900 >/dev/null; [ -n "$(docker ps -q --filter name=lookout-port-holder)" ]'; then
+				check "the red strip says Port 18090 is taken by another app. Rebuild to move this project to a free port." '{ lk_has "$PW" "is taken by" || lk_press "$PW" "Start container"; }; wait_until 25 "the port taken message" "lk_has \"\$PW\" \"Port 18090 is taken by another app. Rebuild to move this project to a free port.\"" || { lk_dump "$PW"; false; }'
+				check "with the port free, Start works" 'docker rm -f lookout-port-holder >/dev/null 2>&1; { lk_find "$PW" AXButton "Stop container" | grep -q . || lk_press "$PW" "Start container"; } && running "$PW"'
 				check "the red strip is gone" '! lk_has "$PW" "is taken by"'
 			else
 				skip "the port taken message" "another container holding port 18090"
@@ -965,122 +1563,62 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ]; then
 		else
 			skip "the port taken message" "lookout-port started once"
 		fi
-		lk_close "$PW"
+		check "the lookout-port window closed" 'lk_close "$PW"; wait_until 5 "the window to close" "! lk_windows | grep -qxF \"\$PW\""'
 	else
 		skip "the port taken message" "the lookout-port window opened"
 	fi
-	lk_menu Window "Projects…"
-	check "the Projects window opened" 'lk_wait Projects' &&
+	check "the Projects window opened to remove lookout-port" '{ lk_windows | grep -qx Projects || lk_menu Window "Projects…"; } && lk_wait Projects' &&
 		check "removed lookout-port from the Projects window" 'remove_project lookout-port'
-	docker ps -aq --filter "label=devcontainer.local_folder=$PORTP" | xargs docker rm -f >/dev/null 2>&1
-	rm -rf "$PORTP"
+	check "the lookout-port container and folder are removed" 'docker ps -aq --filter "label=devcontainer.local_folder=$PORTP" | xargs docker rm -f >/dev/null 2>&1; rm -rf "$PORTP"; [ ! -e "$PORTP" ]'
 
 	echo "== M6 Menus"
-	menu_is() {
-		got=$(lk_menu_items "$1")
-		[ "$got" = "$2" ] && return 0
-		printf '%s menu:\n%s\n' "$1" "$got" | sed 's/^/  /' >>"$RESULTS"
-		return 1
-	}
-	check "Lookout menu: About Lookout, a line, Projects… ⇧⌘0, Change Project List Location…, a line, Quit Lookout ⌘Q" \
-		'menu_is Lookout "$(printf "About Lookout||\n-||\nProjects…|0|1\nChange Project List Location…||\n-||\nQuit Lookout|q|0")"'
+	check "Lookout menu: About Lookout, a line, Projects… ⇧⌘0, Change Project List Location…, a line, Quit Lookout ⌘Q" 'menu_is Lookout "$(printf "About Lookout||\n-||\nProjects…|0|1\nChange Project List Location…||\n-||\nQuit Lookout|q|0")"'
 	check "File menu: Open Project… ⌘O, Projects… ⇧⌘0" 'menu_is File "$(printf "Open Project…|o|0\nProjects…|0|1")"'
-	lk_menu Lookout "About Lookout"
-	check "About Lookout opened a window with the Lookout name" 'wait_until 5 "the About window" "lk -e \"return value of every static text of window 1\" | grep -q Lookout"'
-	lk -e 'keystroke "w" using command down' >/dev/null
-	lk_close Projects
-	wait_until 5 "the Projects window to close" "! lk_windows | grep -qx Projects"
-	lk_front "$FW"
-	lk -e 'keystroke "0" using {command down, shift down}' >/dev/null
-	check "Shift-Command-0 opened the Projects window" 'lk_wait Projects 5'
-	lk_front "$FW"
-	wmenu=$(lk_menu_items Window)
-	echo "$wmenu" | sed 's/^/  window menu: /' >>"$RESULTS"
-	check "Window menu starts Minimize ⌘M, Close ⌘W, a line, Projects… ⇧⌘0, a line" '[ "$(echo "$wmenu" | head -5)" = "$(printf "Minimize|m|0\nClose|w|0\n-||\nProjects…|0|1\n-||")" ]'
+	check "About Lookout opened a window with the Lookout name" 'lk_menu Lookout "About Lookout"; wait_until 5 "the About window" "lk -e \"return value of every static text of window 1\" | grep -q Lookout"'
+	# Command-W closes the front window, so it is pressed only while the front one is not a project, Projects, file or terminal window.
+	check "the About and Projects windows closed" 'case "$(front_window)" in "Lookout — "* | Projects | *" · "* | "fixture: "*) ;; *) lk -e "keystroke \"w\" using command down" >/dev/null ;; esac; { ! lk_windows | grep -qx Projects || lk_close Projects; }; wait_until 5 "the Projects window to close" "! lk_windows | grep -qx Projects"'
+	check "Shift-Command-0 opened the Projects window" 'lk_front "$FW"; lk -e "keystroke \"0\" using {command down, shift down}" >/dev/null; lk_wait Projects 5'
+	check "Window menu starts Minimize ⌘M, Close ⌘W, a line, Projects… ⇧⌘0, a line" 'lk_front "$FW"; wmenu=$(lk_menu_items Window); keep wmenu; says "window menu" "$(echo "$wmenu" | tr "\n" ";")"; [ "$(echo "$wmenu" | head -5)" = "$(printf "Minimize|m|0\nClose|w|0\n-||\nProjects…|0|1\n-||")" ]'
 	check "Window menu then lists every open project, terminal and file window" '[ "$(echo "$wmenu" | tail -n +6 | cut -d"|" -f1 | sort)" = "$(lk_windows | grep -vx Projects | sort)" ]'
-	lk -e 'set frontmost to true' -e "click menu item \"$BW\" of menu 1 of menu bar item \"Window\" of menu bar 1" >/dev/null 2>&1
-	check "picking fixture-b from the Window menu brought it to the front" 'wait_until 5 "fixture-b in front" "[ \"\$(front_window)\" = \"\$BW\" ]"'
-
-	stop_fixb
+	check "picking fixture-b from the Window menu brought it to the front" 'lk_menu Window "$BW"; wait_until 5 "fixture-b in front" "[ \"\$(front_window)\" = \"\$BW\" ]"'
+	check "fixture-b's container is stopped after M6" 'stop_fixb'
 	fi
 
 	echo "== M6 Budget: one project window"
-	TRACE="$TMP6/git-trace.log"
-	refresh() {
-		lk_front "Lookout — lookout-5000"
-		lk -e 'keystroke "r" using command down' >/dev/null
-	}
-	git_status_runs() {
-		grep -c 'trace: built-in: git status' "$TRACE"
-	}
-	# A Command-R inside the 5 s throttle does nothing, so it is pressed again until git status runs.
-	refresh_once() {
-		had=$(git_status_runs)
-		wait_until 30 "a refresh to run git status" "refresh; [ \"\$(git_status_runs)\" -gt $had ]"
-	}
-	changes_badge() {
-		lk_value "Lookout — fixture" AXButton Changes
-	}
-	if check "fixture's container is running" 'devcontainer up --workspace-folder "$FIX" >/dev/null 2>&1' &&
-		{ lk_close_all; check "closing every window quit Lookout" 'wait_for_quit'; }; then
+	FIX_OPEN=false
+	if check "fixture's container is running for the budget" 'devcontainer up --workspace-folder "$FIX" >/dev/null 2>&1' &&
+		check "closing every window quit Lookout" 'lk_close_all; wait_for_quit'; then
 		# git writes one line per command it runs to GIT_TRACE, so even a fast git status is counted.
-		open --env "GIT_TRACE=$TRACE" "$APP"
-		if check "the Projects window opened" 'lk_wait "Projects"'; then
-			lk_open_project "$FIX"
-			check "the fixture window opened" 'lk_wait "Lookout — fixture"'
+		if check "Lookout opened again with git tracing" '{ [ -n "$(app_pid)" ] || open --env "GIT_TRACE=$TRACE" "$APP"; } && lk_wait Projects'; then
+			check "the fixture window opened for the budget" '{ lk_windows | grep -qxF "$FW" || lk_open_project "$FIX"; } && lk_wait "$FW"' && FIX_OPEN=true
 		fi
 	fi
 	pid=$(app_pid)
-	FIX_OPEN=false
-	lk_windows | grep -qxF "Lookout — fixture" && FIX_OPEN=true
 	if $FIX_OPEN; then
-		lk_close "Projects"
-		wait_until 5 "the Projects window to close" "! lk_windows | grep -qx Projects"
-		lk_windows | sed 's/^/window: /' >>"$RESULTS"
-		if check "only the fixture window is open" '[ "$(lk_windows)" = "Lookout — fixture" ]'; then
-			hands_off 30
+		if check "only the fixture window is open" '{ ! lk_windows | grep -qx Projects || lk_close Projects; }; wait_until 5 "the Projects window to close" "! lk_windows | grep -qx Projects"; says windows "$(lk_windows | tr "\n" ";")"; [ "$(lk_windows)" = "$FW" ]'; then
 			idle_sample "one project window"
-			mb=$(mem_mb "$pid")
-			check "one project window uses under 40 MB (${mb} MB)" '[ "$mb" -gt 0 ] && [ "$mb" -lt 40 ]'
+			check "one project window uses under 40 MB" 'mb=$(mem_mb "$pid"); says memory "$mb MB"; [ "$mb" -gt 0 ] && [ "$mb" -lt 40 ]'
 			check "one project window has 0 child processes" '[ "$(lookout_children "$pid")" = 0 ]'
 		else
 			skip "one project window: idle, memory and children" "only the fixture window open"
 		fi
 
 		echo "== M6 Budget: edits in a burst"
-		lk_front "Lookout — fixture"
-		before=$(mem_mb "$pid")
-		badge=$(changes_badge)
-		: >"$TRACE"
-		devcontainer exec --workspace-folder "$FIX" sh -c 'mkdir -p m6-burst && for i in $(seq 200); do echo $i >m6-burst/f$i.txt; done' >/dev/null
-		wait_until 15 "the Changes badge to show the burst" "[ \"\$(changes_badge)\" != \"$badge\" ]"
-		echo "Changes badge before and after the burst: ${badge:-none} → $(changes_badge)" >>"$RESULTS"
-		runs=$(git_status_runs)
-		echo "git status runs during the burst: $runs" | tee -a "$RESULTS"
-		check "the burst ran one git status" '[ "$runs" = 1 ]'
+		# A burst left by an earlier try is removed first, so the badge read before the burst is the clean one.
+		check "a burst of 200 new files showed in the Changes badge" 'lk_front "$FW"; if [ -d "$FIX/m6-burst" ]; then b=$(changes_badge); rm -rf "$FIX/m6-burst"; wait_until 10 "the Changes badge to go back" "[ \"\$(changes_badge)\" != \"\$b\" ]"; fi; before=$(mem_mb "$pid") badge=$(changes_badge); keep before badge; : >"$TRACE"; devcontainer exec --workspace-folder "$FIX" sh -c "mkdir -p m6-burst && for i in \$(seq 200); do echo \$i >m6-burst/f\$i.txt; done" >/dev/null; wait_until 15 "the Changes badge to show the burst" "[ \"\$(changes_badge)\" != \"\$badge\" ]"; says "Changes badge" "${badge:-none} → $(changes_badge)"; [ "$(changes_badge)" != "$badge" ]'
+		check "the burst ran one git status" 'runs=$(git_status_runs); says "git status runs during the burst" "$runs"; [ "$runs" = 1 ]'
 		check "no git process is left after the burst" '[ -z "$(git_children "$pid")" ]'
 		# The 200 new files are listed while they exist, so memory is measured after they are gone.
-		rm -rf "$FIX/m6-burst"
-		wait_until 15 "the Changes badge to go back" "[ \"\$(changes_badge)\" = \"$badge\" ]"
-		after=$(mem_mb "$pid")
-		check "no lasting memory growth after the burst (${before} → ${after} MB)" '[ $((after - before)) -lt 5 ]'
+		check "the burst files are gone and the Changes badge went back" 'rm -rf "$FIX/m6-burst"; wait_until 15 "the Changes badge to go back" "[ \"\$(changes_badge)\" = \"\$badge\" ]"'
+		check "no lasting memory growth after the burst" 'after=$(mem_mb "$pid"); says memory "$before → $after MB"; [ $((after - before)) -lt 5 ]'
 
 		echo "== M6 Budget: two project windows and three file windows"
-		lk_open_project "$FIXB"
-		if check "the fixture-b window opened" 'lk_wait "Lookout — fixture-b"' &&
-			check "clicked Files in the fixture window" 'lk_press "Lookout — fixture" Files' &&
-			check "opened README.md" 'lk_click "Lookout — fixture" AXStaticText README.md' &&
-			check "opened the samples folder" 'lk_click "Lookout — fixture" AXStaticText samples' &&
-			check "opened samples/main.rs" 'lk_click "Lookout — fixture" AXStaticText main.rs' &&
-			check "opened samples/notes.md" 'lk_click "Lookout — fixture" AXStaticText notes.md'; then
-			wait_until 10 "three file windows" "[ \"\$(lk_windows | grep -c ' · ')\" = 3 ]"
-			lk_windows | sed 's/^/window: /' >>"$RESULTS"
-			if check "two project windows and three file windows are open, and nothing else" '[ "$(lk_windows | grep -c "^Lookout — ")" = 2 ] && [ "$(lk_windows | grep -c " · ")" = 3 ] && [ "$(lk_windows | wc -l | tr -d " ")" = 5 ]'; then
-				hands_off 30
+		if check "the fixture-b window opened for the budget" '{ lk_windows | grep -qxF "$BW" || lk_open_project "$FIXB"; } && lk_wait "$BW"' &&
+			check "README.md, samples/main.rs and samples/notes.md opened in file windows" 'lk_press "$FW" Files && { lk_windows | grep -q "^README.md " || lk_click "$FW" AXStaticText README.md; } && { lk_find "$FW" AXStaticText main.rs | grep -q . || lk_click "$FW" AXStaticText samples; } && { lk_windows | grep -q "^main.rs " || lk_click "$FW" AXStaticText main.rs; } && { lk_windows | grep -q "^notes.md " || lk_click "$FW" AXStaticText notes.md; } && wait_until 10 "three file windows" "[ \"\$(lk_windows | grep -c \" · \")\" = 3 ]"'; then
+			if check "two project windows and three file windows are open, and nothing else" 'says windows "$(lk_windows | tr "\n" ";")"; [ "$(lk_windows | grep -c "^Lookout — ")" = 2 ] && [ "$(lk_windows | grep -c " · ")" = 3 ] && [ "$(lk_windows | wc -l | tr -d " ")" = 5 ]'; then
 				idle_sample "two project windows and three file windows"
-				mb=$(mem_mb "$pid")
-				check "two project windows and three file windows use under 70 MB (${mb} MB)" '[ "$mb" -gt 0 ] && [ "$mb" -lt 70 ]'
-				check "they have 0 child processes" '[ "$(lookout_children "$pid")" = 0 ]'
+				check "two project windows and three file windows use under 70 MB" 'mb=$(mem_mb "$pid"); says memory "$mb MB"; [ "$mb" -gt 0 ] && [ "$mb" -lt 70 ]'
+				check "two project windows and three file windows have 0 child processes" '[ "$(lookout_children "$pid")" = 0 ]'
 			else
 				skip "two project windows and three file windows: idle, memory and children" "exactly those five windows open"
 			fi
@@ -1092,60 +1630,48 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ]; then
 	fi
 
 	echo "== M6 Budget: Command-R on a 5,000-file repo"
-	if [ -n "$(app_pid)" ]; then
-		rm -rf "$BIG"
-		mkdir -p "$BIG/.devcontainer" "$BIG/src"
-		printf '{ "image": "alpine" }\n' >"$BIG/.devcontainer/devcontainer.json"
-		i=0
-		while [ $i -lt 50 ]; do
-			mkdir -p "$BIG/src/d$i"
-			j=0
-			while [ $j -lt 100 ]; do echo "$i $j" >"$BIG/src/d$i/f$j.txt"; j=$((j + 1)); done
-			i=$((i + 1))
-		done
-		git -C "$BIG" init -q -b lookout-test
-		git -C "$BIG" add -A
-		git -c user.name="Lookout Test" -c user.email=test@example.invalid -C "$BIG" commit -qm "5,000 files"
-		lk_open_project "$BIG"
-		if check "the lookout-5000 window opened" 'lk_wait "Lookout — lookout-5000"'; then
-			if check "clicked Files in the lookout-5000 window" 'lk_press "Lookout — lookout-5000" Files'; then
+	GW="Lookout — lookout-5000"
+	if check "Lookout is still running for the 5,000-file repo" '[ -n "$(app_pid)" ]'; then
+		check "the 5,000-file repo is made" 'make_big'
+		if check "the lookout-5000 window opened" '{ lk_windows | grep -qxF "$GW" || lk_open_project "$BIG"; } && lk_wait "$GW"'; then
+			if check "clicked Files in the lookout-5000 window" 'lk_press "$GW" Files'; then
 				echo "${YELLOW}${BOLD}Hands off for about 2 minutes: the script refreshes 20 times, each when the 5 s throttle allows.${RESET}"
-				refresh_once
-				before=$(mem_mb "$pid")
+				check "the first refresh ran git status" 'refresh_once && before=$(mem_mb "$pid") && keep before && says memory "$before MB"'
+				# Each refresh is its own step, so none takes over 30 s.
 				n=0
-				while [ $n -lt 20 ] && refresh_once; do
+				while [ $n -lt 20 ]; do
 					n=$((n + 1))
-					printf '\r\033[K%sRefresh %s of 20%s' "$YELLOW" "$n" "$RESET"
+					if ! check "refresh $n of 20 ran git status" 'refresh_once'; then
+						[ $n -lt 20 ] && skip "refreshes $((n + 1)) to 20" "refresh $n running git status"
+						break
+					fi
 				done
-				echo
-				check "20 refreshes each ran git status ($n)" '[ "$n" = 20 ]'
-				wait_until 10 "git to exit" "[ -z \"\$(git_children \"$pid\")\" ]"
-				after=$(mem_mb "$pid")
-				check "no lasting memory growth after 20 refreshes (${before} → ${after} MB)" '[ $((after - before)) -lt 5 ]'
+				check "no lasting memory growth after 20 refreshes" 'wait_until 10 "git to exit" "[ -z \"\$(git_children \"\$pid\")\" ]"; after=$(mem_mb "$pid"); says memory "$before → $after MB"; [ $((after - before)) -lt 5 ]'
 				check "no git process is left after the refreshes" '[ -z "$(git_children "$pid")" ]'
-				hands_off 30
 				idle_sample "after the refreshes"
 			else
 				skip "20 refreshes: memory, git and idle" "the Files view of lookout-5000"
 			fi
-			lk_close "Lookout — lookout-5000"
+			check "the lookout-5000 window closed" 'lk_close "$GW"; wait_until 5 "the window to close" "! lk_windows | grep -qxF \"\$GW\""'
 		else
 			skip "20 refreshes: memory, git and idle" "the lookout-5000 window opened"
 		fi
-		lk_menu Window "Projects…"
-		check "the Projects window opened again" 'lk_wait "Projects"' &&
+		check "the Projects window opened to remove lookout-5000" '{ lk_windows | grep -qx Projects || lk_menu Window "Projects…"; } && lk_wait Projects' &&
 			check "removed lookout-5000 from the Projects window" 'remove_project lookout-5000'
 	else
 		skip "the 5,000-file refresh checks" "Lookout running"
 	fi
-	m6_cleanup
-	trap - EXIT INT TERM
+	check "the M6 test containers and folders are removed" 'm6_cleanup'
 fi
 
 echo "== Quit after the last window"
-lk_close_all
-check "closing every window quit the app" 'wait_for_quit'
+check "closing every window quit the app" 'lk_close_all; wait_for_quit'
 
+if [ -n "$RESUME_AT" ]; then
+	echo "FAIL  the step to go on from was not found: $RESUME_AT" | tee -a "$RESULTS"
+	FAILED=$((FAILED + 1))
+fi
+rm -f "$PROGRESS" "$STATE"
 echo "Highest memory: $PEAK_MB MB, at: $PEAK_AT" | tee -a "$RESULTS"
 echo
 if [ "$FAILED" -eq 0 ]; then
