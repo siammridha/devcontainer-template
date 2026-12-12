@@ -35,19 +35,46 @@ Use the latest macOS design language, particularly Apple's Liquid Glass aestheti
   - Remove the sidebar toggle button entirely.
   - Sidebar items: Files, Changes, Terminal and Ports. The container button is removed, since Start/Stop and Restart are on the toolbar. Rebuild container is removed with it.
   - Sidebar icons are 20 pt, in 36 pt buttons, with a 5 pt gap between items.
-- **Project window title bar:**
-  - Shows the project name only (no "Lookout", no project color dot), at 16 pt.
-  - Under the name, in small text, a status dot and the container status: green "running", orange "restarting", red "stopped".
+  - To decide: the selected item's look and movement (a round glass background that slides between items, as tried in prototype B). Decide after looking at Apple's example projects, such as "Landmarks: Building an app with Liquid Glass", running on macOS 26.
+- **Project window title:**
+  - The project name sits at the top of the content area, above the current section, not in the title bar (the title bar holds the toolbar). Name only (no "Lookout", no project color dot), 16 pt bold, on one line, cut off with "…" when too long. A thin line separates it from the section below.
+  - An 8 pt status dot sits at the top left corner of the name: green running, orange restarting, red stopped. The status text is not shown, but it stays readable by accessibility (id `window.containerStatus`).
+- **Window title bars:** all title bars are transparent with no bottom border.
+  - Terminal and file windows: the title is hidden. It shows, with the title bar background and line, when the mouse is over the title bar or something in it has focus. The close, minimize and zoom buttons are always visible. The title is hidden with opacity, so it stays readable by accessibility.
+  - The project window is not affected, since its toolbar is in the title bar.
+  - Terminal windows use the terminal's background color (#0E0E10) for the whole window, so there is no lighter strip at the top.
+  - No project color dot in terminal or file window titles. The file window title is `<file> — <project>`, plus ` · <commit>` when showing a commit. No "working tree" or "viewer".
+- **Glass buttons in sections:** buttons inside the project window's sections use the glass style, the same as the toolbar.
+  - Files: New file, New folder and Collapse folders as icon buttons in one glass capsule at the top right of the Files section. New file and New folder are created in the selected folder (or in the selected file's folder, or the project root when nothing is selected), with names "untitled" / "untitled folder" (a number is added if taken). Its parent folders open, and the name is ready to rename right away: Enter or clicking away keeps it, Escape keeps the original name. Collapse folders closes all folders. Ids: `files.newFile`, `files.newFolder`, `files.collapse`.
+  - Terminal: "+ New terminal" is a glass capsule with text. Open and Start on task and terminal rows are glass capsules; Start is glass tinted blue so it still stands out. Edit tasks.toml is a round glass icon button (pencil) with the tooltip "Edit tasks.toml" (id `terminal.editTasks`).
+  - Ports: Copy URL and Open in browser are glass icon buttons in one capsule on each port row.
+  - Diff window: Open file is a round glass icon button (id `diff.openFile`). The Inline / Side by side control is a glass capsule. Its selected background slides to the clicked option and changes width to fit it (about 0.4 s, with a small overshoot). With Reduce motion on, it moves without sliding.
+- **Icons:** the native app uses SF Symbols. The HTML prototype draws its own icons, since SF Symbols may not be used outside Apple platforms.
 - **Project window size:** the width is fixed at 500 pt. Only the height can be resized; zoom makes it full height and keeps the width.
+- **Arrange windows button:** a button at the top right of the project window's toolbar, in its own glass capsule. It is not a menu: one click arranges that project's windows.
+  - The project window moves to the left edge and takes the full screen height. Its width does not change.
+  - File windows and terminal windows both open: file windows fill the top half of the space to the right, terminal windows fill the bottom half. The two halves are the same height.
+  - Only terminal windows, or only file windows: they fill all of the space to the right.
+  - Two or more windows of the same kind sit side by side in their part, all the same width.
+  - Only this project's windows move. Minimized windows stay where they are.
+  - Icon: a rounded square outline with filled rounded blocks inside, with gaps between them, like the macOS arrange icon. The blocks show the layout the click will make: a tall block on the left for the project window, and on the right one block per open file window (top) and terminal window (bottom). The icon updates when a window is opened, closed, minimized or restored. The icon is 22 pt, larger than the other toolbar icons (18 pt).
+  - Accessibility: id `toolbar.arrange`, label "Arrange windows".
 - **Toasts:**
   - Every error message is shown in a toast. Container progress is shown in a toast too: "Container starting…", "Container stopping…", "Container restarting…".
   - A toast appears at the bottom right of the project window, just above the footer, and slides in from the window's right edge, right to left. With no project window open, it appears at the bottom right of the screen.
   - Each toast has a bold title and, when there are details, a short description under it.
-  - Every toast has a color: green when something is done (pushed, pulled, up to date, copied, started, killed, reattached, refreshed, container restarted), yellow for notices and progress (container starting, stopping and restarting, detached, About, Open Project), red for errors (git push failed, couldn't copy, container is stopped, nothing listening on a port).
-  - An error toast shows the first two lines of the error output (monospace), then a "Show full error" button when there is more. The button shows all of it and turns into "Show less"; while open, the toast stays until it is closed. For example, git push failed shows git's own error and hint lines.
+  - Every toast has a color: green when something is done (pushed, pulled, up to date, copied, started, killed, reattached, refreshed, container restarted), yellow for notices and progress (container starting, stopping and restarting, detached, About, Open Project), red for errors (push failed, couldn't copy, container is stopped, nothing listening on a port).
+  - An error toast shows the first two lines of the error output (monospace), then a "Show full error" button when there is more. The button shows all of it and turns into "Show less"; while open, the toast stays until it is closed. For example, Push failed shows the error and hint lines from the push.
   - Error toasts stay 6 seconds, others about 3 seconds.
+- **Terminal section rows:**
+  - A running task's pill says "attached" (green) when its terminal window is open, and "detached" (gray) when it is not. Stopped tasks show no pill; the row's accessibility label still says "stopped".
+  - The Open button says "Show" when the terminal window is already open, and "Open" when it is not. Its label changes the same way ("Show server" / "Open server"); its id stays `….open`.
+  - There is no Kill (×) button on task or terminal rows. A task or terminal is stopped by typing `exit` in its terminal window.
 - **Footer:** shows only the branch with Pull and Push. The claude status is removed. Pull and Push sit closer together (6 pt apart).
 - **Terminal windows:** Lookout's own built-in terminal (as in v1), not the Mac's Terminal app. The menu bar shows "Lookout" when a terminal window has focus, and there is no Terminal app in the Dock. Sessions run in abduco (as in v1), and the title is `<project>: <session> — <command>`, without "abduco".
+- **Wording:** Lookout's own text (notes, toasts, empty states) never names the tools behind it: no "abduco", "git" or "devcontainer". The word "container" is fine.
+  - Examples: "Start the container first." (not "dev container"), "Push failed" (not "git push failed"), "Tasks and terminals keep running in the background. Open one to see it in a terminal window." The Started and Killed toasts show no command line. The Ports note only says that when another open project already uses the same port, Lookout maps this one to the next free port on your Mac.
+  - Not changed: file names (such as `.devcontainer/tasks.toml`), what runs inside terminals, and the error output shown inside an error toast.
 - **Menus:** Projects is removed from the Lookout menu and the Window menu. It stays in the File menu (⇧⌘0).
 - **Demo only:** the demo guide ("Try it" window and its sidebar button) and the "Try:" suggestion buttons under the claude prompt are removed. In the demo, typing a prompt that has no script lists the prompts that work.
 
