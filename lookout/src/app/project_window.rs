@@ -8,10 +8,11 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityRadioButtonRole, NSBackingStoreType, NSButton, NSControl,
-    NSControlSize, NSFont, NSFontWeightBold, NSFontWeightSemibold, NSGlassEffectView,
-    NSImageScaling, NSImageView, NSLayoutConstraint, NSPasteboard, NSPasteboardTypeString,
-    NSProgressIndicator, NSProgressIndicatorStyle, NSScreen, NSTableView, NSTextField, NSView,
-    NSVisualEffectMaterial, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
+    NSControlSize, NSFloatingWindowLevel, NSFont, NSFontWeightBold, NSFontWeightSemibold,
+    NSGlassEffectView, NSImageScaling, NSImageView, NSLayoutConstraint, NSLayoutYAxisAnchor,
+    NSNormalWindowLevel, NSPasteboard, NSPasteboardTypeString, NSProgressIndicator,
+    NSProgressIndicatorStyle, NSScreen, NSTableView, NSTextField, NSTitlebarSeparatorStyle, NSView,
+    NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL, ns_string,
@@ -20,8 +21,8 @@ use objc2_foundation::{
 use lookout::config;
 use lookout::container::{
     Cmd, Output, State, Toggle, add_stopped_ports, kiri_status_cmd, kiri_stopped, last_lines,
-    listening_cmd, parse_containers, parse_listening, parse_state, port_free, start_kiri_cmd,
-    start_stopped, state_cmd, stop_cmd, up,
+    listening_cmd, parse_containers, parse_listening, parse_state, port_free, restart_cmd,
+    start_kiri_cmd, start_stopped, state_cmd, stop_cmd, up,
 };
 use lookout::git::{self, Repo};
 use lookout::history;
@@ -31,8 +32,9 @@ use lookout::lists::{
 };
 use lookout::projects::Project;
 use lookout::refresh::Throttle;
-use lookout::sessions::{self, Sessions, next_shell_name};
+use lookout::sessions::{self, Session, Sessions, next_shell_name};
 use lookout::tasks::{self, Task};
+use lookout::toolbar::Item;
 use lookout::tree::{self, Kind as TreeKind, change_rows, tree_rows};
 
 use super::file_list::{self, FileList};
@@ -41,9 +43,10 @@ use super::history_view::{self, HistoryView};
 use super::list_view::Button;
 use super::style::{
     ACC, AMBER, BADGE_DARK, BADGE_GRAY, BADGE_GREEN_INK, Badge, DIM, FlatButton, GRAY, GREEN, INK,
-    Icon, Kind, Panel, RED, StatusDot, WIN, add, at_most, eq, fill, fill_width, frosted, glass,
-    height_of, hex, icon_image, line, panel, shrinks, size, slide, status_dot, symbol_view, text,
+    Icon, Kind, Panel, RED, StatusDot, WIN, add, at_most, eq, fill, fill_width, glass, height_of,
+    hex, icon_image, line, panel, shrinks, size, slide, status_dot, symbol_view, text,
 };
+use super::toolbar::{Bar, Look, TaskLook, TaskStatus};
 use super::watch::Watcher;
 use super::{
     file_windows_changed, in_background, list_view, open_file, open_terminal, terminal_open,
@@ -95,6 +98,8 @@ struct RailItem {
 pub struct Ivars {
     project: Project,
     window: Retained<NSWindow>,
+    bar: Retained<Bar>,
+    floating: Cell<bool>,
     status: Retained<StatusDot>,
     error_label: Retained<NSTextField>,
     error_strip: Retained<Panel>,
@@ -150,11 +155,27 @@ define_class!(
     unsafe impl NSWindowDelegate for ProjectWindow {
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _note: &NSNotification) {
+            self.apply_toolbar();
             self.refresh(false);
             let ivars = self.ivars();
             if ivars.stale.get() {
                 self.read_git();
             }
+        }
+
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, _note: &NSNotification) {
+            self.apply_toolbar();
+        }
+
+        #[unsafe(method(windowWillBeginSheet:))]
+        fn window_will_begin_sheet(&self, _note: &NSNotification) {
+            self.ivars().bar.sheet_began();
+        }
+
+        #[unsafe(method(windowDidEndSheet:))]
+        fn window_did_end_sheet(&self, _note: &NSNotification) {
+            self.ivars().bar.sheet_ended();
         }
 
         #[unsafe(method(windowWillClose:))]
@@ -184,30 +205,6 @@ define_class!(
             self.refresh(false);
         }
 
-        #[unsafe(method(toggleContainer:))]
-        fn toggle_container(&self, _sender: Option<&AnyObject>) {
-            let Some(state) = self.ivars().state.borrow().clone() else {
-                return;
-            };
-            match (state.toggle(), state) {
-                (Toggle::Stop, State::Running { id }) => {
-                    self.run_action("stopping…", move || stop_cmd(&id).run())
-                }
-                (Toggle::Start, State::Stopped { .. }) => {
-                    let path = self.ivars().project.path.clone();
-                    self.run_action("starting…", move || start_stopped(&path))
-                }
-                (Toggle::Start, _) => {
-                    let path = self.ivars().project.path.clone();
-                    self.run_action("starting…", move || up(&path, false))
-                }
-                (Toggle::StartKiri, _) => {
-                    self.run_action("starting Kiri…", || start_kiri_cmd().run())
-                }
-                _ => {}
-            }
-        }
-
         #[unsafe(method(copyURL:))]
         fn copy_url(&self, sender: Option<&NSControl>) {
             let Some(url) = sender.map(|s| port_url(s.tag())) else {
@@ -227,13 +224,8 @@ define_class!(
         }
 
         #[unsafe(method(newTerminal:))]
-        fn new_terminal(&self, _sender: Option<&AnyObject>) {
-            let path = &self.ivars().project.path;
-            let name = match &*self.ivars().sessions.borrow() {
-                Some(Sessions::List(list)) => next_shell_name(list, |n| terminal_open(path, n)),
-                _ => return,
-            };
-            self.open_session(&name);
+        fn new_terminal_action(&self, _sender: Option<&AnyObject>) {
+            self.new_terminal();
         }
 
         #[unsafe(method(openRow:))]
@@ -251,7 +243,7 @@ define_class!(
             } else {
                 sessions::start_cmd(path, &row.name, &row.cmd)
             };
-            self.run_session_cmd(cmd, "Could not start the task.");
+            self.run_session_cmd(cmd, "Could not start the task.", None);
         }
 
         #[unsafe(method(selectView:))]
@@ -327,6 +319,7 @@ define_class!(
             self.run_session_cmd(
                 sessions::stop_cmd(&self.ivars().project.path, &row.name),
                 "No abduco process matched this session, so nothing was stopped.",
+                None,
             );
         }
     }
@@ -359,33 +352,21 @@ impl ProjectWindow {
             project.name()
         )));
         window.setTitlebarAppearsTransparent(true);
-        let root = panel(mtm, None, 0.0);
-        window.setContentView(Some(&root));
-        let titlebar_height = root.bounds().size.height - window.contentLayoutRect().size.height;
-        let titlebar = frosted(mtm, NSVisualEffectMaterial::Titlebar);
-        add(&root, &titlebar);
-        fill_width(&titlebar, &root);
-        eq(&titlebar.topAnchor(), &root.topAnchor(), 0.0);
-        height_of(&titlebar, titlebar_height);
-        let titlebar_line = line(mtm);
-        root.addSubview(&titlebar_line);
-        fill_width(&titlebar_line, &root);
-        eq(&titlebar_line.topAnchor(), &titlebar.bottomAnchor(), 0.0);
-        height_of(&titlebar_line, 1.0);
-        let body = panel(mtm, None, 0.0);
-        add(&root, &body);
-        fill_width(&body, &root);
-        eq(&body.topAnchor(), &titlebar_line.bottomAnchor(), 0.0);
-        eq(&body.bottomAnchor(), &root.bottomAnchor(), 0.0);
-
+        window.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
+        let bar = Bar::new(mtm, &project.path.to_string_lossy());
+        let tasks = tasks::load(&project.path);
         let pane = panel(mtm, Some(hex(WIN)), 0.0);
-        add(&body, &pane);
-        fill(&pane, &body);
+        window.setContentView(Some(&pane));
+        // The pane runs under the see-through title bar; the guide is where the toolbar ends.
+        let guide = window
+            .contentLayoutGuide()
+            .expect("a titled window has a content guide");
+        let below_bar: Retained<NSLayoutYAxisAnchor> = unsafe { msg_send![&*guide, topAnchor] };
 
         let (rail, rail_content) = glass(mtm, 16.0);
         add(&pane, &rail);
         eq(&rail.leadingAnchor(), &pane.leadingAnchor(), 8.0);
-        eq(&rail.topAnchor(), &pane.topAnchor(), 8.0);
+        eq(&rail.topAnchor(), &below_bar, 8.0);
         eq(&pane.bottomAnchor(), &rail.bottomAnchor(), 8.0);
         rail.widthAnchor()
             .constraintEqualToConstant(RAIL_BUTTON + 2.0 * RAIL_GAP)
@@ -572,6 +553,8 @@ impl ProjectWindow {
         let this = Self::alloc(mtm).set_ivars(Ivars {
             project,
             window,
+            bar,
+            floating: Cell::new(false),
             status,
             error_label,
             error_strip,
@@ -587,7 +570,7 @@ impl ProjectWindow {
             rows: RefCell::new(Vec::new()),
             shown: RefCell::new(None),
             sessions: RefCell::new(None),
-            tasks: RefCell::new(Ok(Vec::new())),
+            tasks: RefCell::new(tasks),
             ports: RefCell::new(None),
             state: RefCell::new(None),
             doing: Cell::new(None),
@@ -623,6 +606,8 @@ impl ProjectWindow {
         ivars
             .window
             .setDelegate(Some(ProtocolObject::from_ref(&*this)));
+        ivars.bar.set_look(this.look());
+        ivars.bar.attach(&this, &ivars.window);
         this.watch(None);
         this.select(TERMINAL);
         this.apply_state();
@@ -934,7 +919,7 @@ impl ProjectWindow {
         footer.branch.setHidden(branch.is_none());
         footer.branch_icon.setHidden(branch.is_none());
         let syncing = ivars.syncing.get();
-        let tracking = branch.is_some_and(|b| b.name.is_some() && b.upstream.is_some());
+        let tracking = tracking(&repo);
         if let Some(branch) = branch {
             let [pull, push] = branch.tips();
             footer.sync[0].set_count(branch.behind, &pull);
@@ -949,6 +934,8 @@ impl ProjectWindow {
         } else {
             unsafe { footer.spinner.stopAnimation(None) };
         }
+        drop(repo);
+        self.apply_toolbar();
     }
 
     // The only place Lookout talks to a remote, and only after a click.
@@ -1012,6 +999,135 @@ impl ProjectWindow {
             (None, None) => (GRAY, "reading".to_string()),
         };
         ivars.status.set(color, &label);
+        self.apply_toolbar();
+    }
+
+    fn look(&self) -> Look {
+        let ivars = self.ivars();
+        let state = ivars.state.borrow();
+        let running = matches!(*state, Some(State::Running { .. }));
+        let sessions = ivars.sessions.borrow();
+        let live: &[Session] = match &*sessions {
+            Some(Sessions::List(list)) if running => list,
+            _ => &[],
+        };
+        let tasks = ivars.tasks.borrow();
+        let tasks = tasks.as_deref().unwrap_or_default();
+        Look {
+            toggle: state.as_ref().map(State::toggle),
+            busy: ivars.doing.get().is_some(),
+            running,
+            can_restart: running,
+            tasks: tasks
+                .iter()
+                .map(|t| TaskLook {
+                    name: t.name.clone(),
+                    symbol: tasks::symbol(&t.icon),
+                    claude: is_claude(&t.name, tasks),
+                    status: match live.iter().find(|s| s.name == t.name) {
+                        Some(s) if s.exited => TaskStatus::Exited,
+                        Some(_) => TaskStatus::Running,
+                        None => TaskStatus::Stopped,
+                    },
+                })
+                .collect(),
+            sync: !ivars.syncing.get() && tracking(&ivars.repo.borrow()),
+            floating: ivars.floating.get(),
+            active: ivars.window.isKeyWindow(),
+        }
+    }
+
+    fn toggle_container(&self) {
+        let Some(state) = self.ivars().state.borrow().clone() else {
+            return;
+        };
+        match (state.toggle(), state) {
+            (Toggle::Stop, State::Running { id }) => {
+                self.run_action("stopping…", move || stop_cmd(&id).run())
+            }
+            (Toggle::Start, State::Stopped { .. }) => {
+                let path = self.ivars().project.path.clone();
+                self.run_action("starting…", move || start_stopped(&path))
+            }
+            (Toggle::Start, _) => {
+                let path = self.ivars().project.path.clone();
+                self.run_action("starting…", move || up(&path, false))
+            }
+            (Toggle::StartKiri, _) => {
+                self.run_action("starting Kiri…", || start_kiri_cmd().run())
+            }
+            _ => {}
+        }
+    }
+
+    fn new_terminal(&self) {
+        let path = &self.ivars().project.path;
+        let name = match &*self.ivars().sessions.borrow() {
+            Some(Sessions::List(list)) => next_shell_name(list, |n| terminal_open(path, n)),
+            _ => return,
+        };
+        self.open_session(&name);
+    }
+
+    fn apply_toolbar(&self) {
+        self.ivars().bar.set_look(self.look());
+    }
+
+    pub fn press(&self, item: &Item) {
+        let ivars = self.ivars();
+        match item {
+            Item::Container => self.toggle_container(),
+            Item::Restart => {
+                let state = ivars.state.borrow().clone();
+                if let Some(State::Running { id }) = state {
+                    self.run_action("restarting…", move || restart_cmd(&id).run());
+                }
+            }
+            Item::Task(name) => self.press_task(name),
+            Item::NewTerminal => self.new_terminal(),
+            Item::Refresh => self.refresh(true),
+            Item::Pull => self.sync(history::Sync::Pull),
+            Item::Push => self.sync(history::Sync::Push),
+            Item::Float => {
+                let on = !ivars.floating.get();
+                ivars.floating.set(on);
+                ivars.window.setLevel(if on {
+                    NSFloatingWindowLevel
+                } else {
+                    NSNormalWindowLevel
+                });
+                self.apply_toolbar();
+            }
+        }
+    }
+
+    // A stopped task starts and then opens; a running one opens or comes forward.
+    fn press_task(&self, name: &str) {
+        let ivars = self.ivars();
+        let session = match &*ivars.sessions.borrow() {
+            Some(Sessions::List(list)) => list.iter().find(|s| s.name == name).cloned(),
+            _ => None,
+        };
+        if session.as_ref().is_some_and(|s| !s.exited) {
+            return self.open_session(name);
+        }
+        let cmd = {
+            let tasks = ivars.tasks.borrow();
+            let Some(task) = tasks
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .find(|t| t.name == name)
+            else {
+                return;
+            };
+            let path = &ivars.project.path;
+            match session {
+                Some(_) => sessions::restart_cmd(path, name, &task.cmd),
+                None => sessions::start_cmd(path, name, &task.cmd),
+            }
+        };
+        self.run_session_cmd(cmd, "Could not start the task.", Some(name.to_string()));
     }
 
     fn show_error(&self, text: Option<&str>) {
@@ -1051,7 +1167,13 @@ impl ProjectWindow {
         }
     }
 
-    fn run_session_cmd(&self, cmd: Result<Cmd, String>, failed: &'static str) {
+    /// `open` names a session to open once the command succeeds.
+    fn run_session_cmd(
+        &self,
+        cmd: Result<Cmd, String>,
+        failed: &'static str,
+        open: Option<String>,
+    ) {
         let cmd = match cmd {
             Ok(cmd) => cmd,
             Err(e) => return self.show_error(Some(&e)),
@@ -1060,14 +1182,16 @@ impl ProjectWindow {
         in_background(
             self,
             self.mtm(),
-            move || (cmd.run(), failed),
-            |this, (out, failed): (Output, &'static str)| {
+            move || (cmd.run(), failed, open),
+            |this, (out, failed, open): (Output, &'static str, Option<String>)| {
                 if !out.ok {
                     let text = match out.stderr.trim() {
                         "" => failed.to_string(),
                         _ => last_lines(&out.stderr, 5),
                     };
                     this.show_error(Some(&text));
+                } else if let Some(name) = open {
+                    this.open_session(&name);
                 }
                 this.refresh(true);
             },
@@ -1255,6 +1379,10 @@ impl ProjectWindow {
         fill(&list, &ivars.detail_box);
         *ivars.list.borrow_mut() = Some(list);
     }
+}
+
+fn tracking(repo: &Option<Option<Repo>>) -> bool {
+    matches!(repo, Some(Some(r)) if r.branch.name.is_some() && r.branch.upstream.is_some())
 }
 
 fn rail_frame(index: usize) -> NSRect {
