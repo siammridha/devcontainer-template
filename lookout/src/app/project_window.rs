@@ -59,7 +59,7 @@ const QUIET: f64 = 0.5;
 const BURST_MAX: f64 = 2.0;
 const TASKS_FILE: &str = ".devcontainer/tasks.toml";
 const TERMINAL_NOTE: &str = "Tasks and terminals keep running in the background. Open one to see it in a terminal window. Closing the window keeps it running.";
-const PORTS_NOTE: &str = "Ports come from appPort in devcontainer.json. When another open project already publishes the same port, Lookout maps this one to the next free port on your Mac. The dev container CLI publishes them; it doesn't auto-forward like VS Code.";
+const PORTS_NOTE: &str = "When another open project already uses the same port, Lookout maps this one to the next free port on your Mac.";
 
 const VIEWS: [(&str, &str, &str); 4] = [
     ("Files", "folder", "rail.files"),

@@ -49,9 +49,7 @@ pub const HATCH: u32 = 0x19191c;
 pub const ADD_BG: Rgba = Rgba(GREEN, 0.12);
 pub const DEL_BG: Rgba = Rgba(RED, 0.13);
 pub const CHIP: Rgba = Rgba(ACC, 0.18);
-pub const TAG_GRAY: u32 = 0x38383c;
 pub const BUTTON_FILL: u32 = 0x3a3a3e;
-pub const TILE: u32 = 0x1c1c1f;
 pub const LINE_NO: u32 = 0x7a7a82;
 pub const SEG_TRACK: u32 = 0x3a3a3e;
 pub const SEG_SELECTED: u32 = 0x636366;
@@ -67,8 +65,6 @@ pub const GIT_CONFLICT: u32 = 0xe4676b;
 pub const GIT_IGNORED: u32 = 0x8c8c8c;
 // VS Code's dark theme foreground and icon.foreground.
 pub const VS_FOREGROUND: u32 = 0xcccccc;
-
-const BUTTON_ICON: f64 = 16.0;
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Rgba(pub u32, pub f64);
@@ -282,7 +278,6 @@ pub fn dot(mtm: MainThreadMarker, color: impl Into<Rgba>, diameter: f64) -> Reta
 pub enum Kind {
     Plain,
     Primary,
-    Icon(&'static str),
     Chip,
     Sync(&'static str),
 }
@@ -314,10 +309,6 @@ define_class!(
                     rounded(bounds, Some(&hex(BUTTON_FILL)), Some(&border), 6.0);
                 }
                 Kind::Primary => rounded(bounds, Some(&hex(ACC)), Some(&hex(ACC)), 6.0),
-                Kind::Icon(_) if hover => {
-                    rounded(bounds, Some(&hex(Rgba(WHITE, 0.1))), None, 6.0);
-                }
-                Kind::Icon(_) => {}
                 Kind::Chip => rounded(bounds, Some(&hex(CHIP)), None, 4.0),
                 Kind::Sync(_) if hover => {
                     rounded(bounds, Some(&hex(BUTTON_FILL)), Some(&hex(LINE)), 5.0);
@@ -415,7 +406,6 @@ impl FlatButton {
         let image = match kind {
             Kind::Plain | Kind::Chip => None,
             Kind::Primary => Some(symbol_view(mtm, "play.fill", WHITE, 11.0, 14.0)),
-            Kind::Icon(symbol) => Some(symbol_view(mtm, symbol, DIM, BUTTON_ICON, 26.0)),
             Kind::Sync(symbol) => Some(symbol_view(mtm, symbol, DIM, 12.0, 14.0)),
         };
         let sync_label = match kind {
@@ -442,16 +432,6 @@ impl FlatButton {
         this.setTag(tag as isize);
         track_hover(&this);
 
-        if let Kind::Icon(_) = kind {
-            this.setToolTip(Some(&NSString::from_str(title)));
-            size(&this, 26.0, 26.0);
-            if let Some(image) = &image {
-                add(&this, image);
-                eq(&image.centerXAnchor(), &this.centerXAnchor(), 0.0);
-                eq(&image.centerYAnchor(), &this.centerYAnchor(), 0.0);
-            }
-            return this;
-        }
         if let (Kind::Sync(_), Some(image)) = (kind, &image) {
             height_of(&this, 22.0);
             add(&this, image);
@@ -518,9 +498,6 @@ impl FlatButton {
         ivars.hover.set(hover);
         let lit = hover && self.isEnabled();
         match (ivars.kind, &ivars.icon) {
-            (Kind::Icon(_), Some(icon)) => {
-                icon.setContentTintColor(Some(&hex(if lit { INK.into() } else { DIM })));
-            }
             (Kind::Sync(_), Some(icon)) => {
                 let color = hex(match (ivars.hot.get(), lit) {
                     (true, _) => ACC.into(),
@@ -550,12 +527,7 @@ impl FlatButton {
 
     pub fn set_enabled(&self, enabled: bool) {
         self.setEnabled(enabled);
-        let dimmed = if let Kind::Icon(_) = self.ivars().kind {
-            0.35
-        } else {
-            0.4
-        };
-        self.setAlphaValue(if enabled { 1.0 } else { dimmed });
+        self.setAlphaValue(if enabled { 1.0 } else { 0.4 });
         self.set_hover(self.ivars().hover.get());
     }
 }
@@ -1281,20 +1253,18 @@ pub fn glass_icon_button(
     button
 }
 
-#[allow(dead_code)] // V2-M7 Files bar
 pub struct GroupItem<'a> {
     pub icon: Icon<'a>,
+    pub action: Sel,
     pub side: f64,
     pub label: &'a str,
     pub id: &'a str,
     pub tag: isize,
 }
 
-#[allow(dead_code)] // V2-M7 Files bar
 pub fn glass_icon_group(
     mtm: MainThreadMarker,
     items: &[GroupItem],
-    action: Sel,
     target: Option<&AnyObject>,
 ) -> Retained<NSGlassEffectView> {
     let (group, content) = glass(mtm, 18.0);
@@ -1305,7 +1275,7 @@ pub fn glass_icon_group(
             NSButton::buttonWithImage_target_action(
                 &icon_image(item.icon, None, item.side),
                 target,
-                Some(action),
+                Some(item.action),
                 mtm,
             )
         };
