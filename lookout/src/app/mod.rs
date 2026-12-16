@@ -387,12 +387,17 @@ pub fn open_file(
         windows.insert(key, w.clone());
     });
     w.show();
+    windows_changed(project);
 }
 
 fn file_window_closed(mtm: MainThreadMarker, key: &file_window::Key) {
     let window = STATE.with(|s| s.file_windows.borrow_mut().remove(key));
     let window = MainThreadBound::new(window, mtm);
-    later(move || drop(window));
+    let path = key.0.clone();
+    later(move || {
+        drop(window);
+        windows_changed(&path);
+    });
 }
 
 fn file_windows_changed(project: &Path, git_dir: Option<PathBuf>) {
@@ -412,7 +417,40 @@ fn file_windows_changed(project: &Path, git_dir: Option<PathBuf>) {
 fn terminals_changed(path: &Path) {
     if let Some(w) = STATE.with(|s| s.project_windows.borrow().get(path).cloned()) {
         w.terminals_changed();
+        w.windows_changed();
     }
+}
+
+/// A file or terminal window of this project opened, closed, minimized or came back.
+pub fn windows_changed(path: &Path) {
+    if let Some(w) = STATE.with(|s| s.project_windows.borrow().get(path).cloned()) {
+        w.windows_changed();
+    }
+}
+
+/// This project's file and terminal windows that are not minimized, in a steady order.
+pub fn shown_windows(path: &Path) -> (Vec<Retained<NSWindow>>, Vec<Retained<NSWindow>>) {
+    STATE.with(|s| {
+        let mut files: Vec<_> = s
+            .file_windows
+            .borrow()
+            .iter()
+            .filter(|(key, w)| key.0 == path && !w.window().isMiniaturized())
+            .map(|(key, w)| (key.1.clone(), w.window().retain()))
+            .collect();
+        let mut terminals: Vec<_> = s
+            .terminal_windows
+            .borrow()
+            .iter()
+            .filter(|(key, w)| key.0 == path && !w.window().isMiniaturized())
+            .map(|(key, w)| (key.1.clone(), w.window().retain()))
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        terminals.sort_by(|a, b| a.0.cmp(&b.0));
+        let windows =
+            |list: Vec<(String, Retained<NSWindow>)>| list.into_iter().map(|(_, w)| w).collect();
+        (windows(files), windows(terminals))
+    })
 }
 
 // A closing window can still message its controller, so free it on a later turn of the run loop.

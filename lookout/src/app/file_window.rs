@@ -834,6 +834,16 @@ define_class!(
     unsafe impl NSObjectProtocol for FileWindow {}
 
     unsafe impl NSWindowDelegate for FileWindow {
+        #[unsafe(method(windowDidMiniaturize:))]
+        fn window_did_miniaturize(&self, _note: &NSNotification) {
+            super::windows_changed(&self.ivars().key.0);
+        }
+
+        #[unsafe(method(windowDidDeminiaturize:))]
+        fn window_did_deminiaturize(&self, _note: &NSNotification) {
+            super::windows_changed(&self.ivars().key.0);
+        }
+
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _note: &NSNotification) {
             self.check();

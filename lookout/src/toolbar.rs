@@ -10,6 +10,7 @@ pub enum Item {
     Pull,
     Push,
     Float,
+    Arrange,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +35,7 @@ impl Item {
             Item::Pull => "pull".to_string(),
             Item::Push => "push".to_string(),
             Item::Float => "float".to_string(),
+            Item::Arrange => "arrange".to_string(),
         }
     }
 
@@ -46,12 +48,13 @@ impl Item {
             "pull" => Item::Pull,
             "push" => Item::Push,
             "float" => Item::Float,
+            "arrange" => Item::Arrange,
             _ => Item::Task(id.strip_prefix(TASK)?.to_string()),
         })
     }
 }
 
-/// Stop and Restart, a space, the claude task, then a flexible space.
+/// Stop and Restart, a space, the claude task, a flexible space, then Arrange at the right.
 pub fn default_layout(claude: Option<&str>) -> Vec<Slot> {
     let mut slots = vec![
         Slot::Item(Item::Container),
@@ -61,7 +64,7 @@ pub fn default_layout(claude: Option<&str>) -> Vec<Slot> {
     if let Some(claude) = claude {
         slots.push(Slot::Item(Item::Task(claude.to_string())));
     }
-    slots.push(Slot::Flexible);
+    slots.extend([Slot::Flexible, Slot::Item(Item::Arrange)]);
     slots
 }
 
@@ -75,6 +78,7 @@ pub fn allowed<'a>(tasks: impl IntoIterator<Item = &'a str>) -> Vec<Item> {
         Item::Pull,
         Item::Push,
         Item::Float,
+        Item::Arrange,
     ]);
     items
 }
@@ -122,7 +126,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_has_stop_restart_space_claude_and_flexible_space() {
+    fn default_has_stop_restart_space_claude_flexible_space_and_arrange() {
         assert_eq!(
             default_layout(Some("ai")),
             [
@@ -131,6 +135,7 @@ mod tests {
                 Slot::Space,
                 Slot::Item(Item::Task("ai".to_string())),
                 Slot::Flexible,
+                Slot::Item(Item::Arrange),
             ]
         );
         assert_eq!(default_layout(None)[3], Slot::Flexible);
@@ -158,7 +163,8 @@ mod tests {
                 "refresh",
                 "pull",
                 "push",
-                "float"
+                "float",
+                "arrange"
             ]
         );
     }
@@ -178,7 +184,7 @@ mod tests {
         let text = save(&slots);
         assert_eq!(
             text,
-            "container,restartContainer,space,task.claude,flexible,task.server"
+            "container,restartContainer,space,task.claude,flexible,arrange,task.server"
         );
         assert_eq!(load(&text), slots);
         assert_eq!(load("nope,space"), [Slot::Space]);

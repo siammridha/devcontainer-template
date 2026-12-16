@@ -18,6 +18,7 @@ use objc2_foundation::{
     NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL, ns_string,
 };
 
+use lookout::arrange::{self, Frame};
 use lookout::config;
 use lookout::container::{
     Cmd, Output, State, Toggle, add_stopped_ports, kiri_status_cmd, kiri_stopped, last_lines,
@@ -1013,6 +1014,7 @@ impl ProjectWindow {
         };
         let tasks = ivars.tasks.borrow();
         let tasks = tasks.as_deref().unwrap_or_default();
+        let (files, terminals) = super::shown_windows(&ivars.project.path);
         Look {
             toggle: state.as_ref().map(State::toggle),
             busy: ivars.doing.get().is_some(),
@@ -1034,6 +1036,8 @@ impl ProjectWindow {
             sync: !ivars.syncing.get() && tracking(&ivars.repo.borrow()),
             floating: ivars.floating.get(),
             active: ivars.window.isKeyWindow(),
+            files: files.len(),
+            terminals: terminals.len(),
         }
     }
 
@@ -1098,7 +1102,45 @@ impl ProjectWindow {
                 });
                 self.apply_toolbar();
             }
+            Item::Arrange => self.arrange(),
         }
+    }
+
+    // Each frame is worked out from the windows as they are now and is not kept.
+    fn arrange(&self) {
+        let window = &self.ivars().window;
+        let Some(screen) = window.screen() else {
+            return;
+        };
+        let v = screen.visibleFrame();
+        let screen = Frame {
+            x: v.origin.x,
+            y: v.origin.y,
+            w: v.size.width,
+            h: v.size.height,
+        };
+        let (files, terminals) = super::shown_windows(&self.ivars().project.path);
+        let layout = arrange::layout(
+            screen,
+            window.frame().size.width,
+            files.len(),
+            terminals.len(),
+        );
+        let rect = |f: &Frame| NSRect::new(NSPoint::new(f.x, f.y), NSSize::new(f.w, f.h));
+        window.setFrame_display(rect(&layout.project), true);
+        for (w, f) in files
+            .iter()
+            .zip(&layout.files)
+            .chain(terminals.iter().zip(&layout.terminals))
+        {
+            w.setFrame_display(rect(f), true);
+            w.orderFront(None);
+        }
+        window.makeKeyAndOrderFront(None);
+    }
+
+    pub fn windows_changed(&self) {
+        self.apply_toolbar();
     }
 
     // A stopped task starts and then opens; a running one opens or comes forward.
