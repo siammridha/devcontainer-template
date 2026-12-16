@@ -16,8 +16,7 @@ use objc2_app_kit::{
     NSGlassEffectViewStyle, NSGradient, NSImage, NSImageScaling, NSImageSymbolConfiguration,
     NSImageView, NSLayoutAnchor, NSLayoutConstraintOrientation, NSLineBreakMode, NSLineCapStyle,
     NSLineJoinStyle, NSMenuItem, NSTextAlignment, NSTextField, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowDidBecomeKeyNotification,
+    NSTrackingAreaOptions, NSView, NSWindow, NSWindowDidBecomeKeyNotification,
     NSWindowDidResignKeyNotification, NSWorkspace,
 };
 use objc2_foundation::{
@@ -939,17 +938,6 @@ fn sized_icon(symbol: &str, description: &str, point: f64) -> Retained<NSImage> 
     image.imageWithSymbolConfiguration(&config).unwrap_or(image)
 }
 
-pub fn frosted(
-    mtm: MainThreadMarker,
-    material: NSVisualEffectMaterial,
-) -> Retained<NSVisualEffectView> {
-    let view = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), NSRect::ZERO);
-    view.setMaterial(material);
-    view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-    view.setState(NSVisualEffectState::FollowsWindowActiveState);
-    view
-}
-
 pub fn icon(symbol: &str, description: &str) -> Retained<NSImage> {
     NSImage::imageWithSystemSymbolName_accessibilityDescription(
         &NSString::from_str(symbol),
@@ -961,7 +949,6 @@ pub fn icon(symbol: &str, description: &str) -> Retained<NSImage> {
 #[derive(Clone, Copy)]
 pub enum Icon<'a> {
     Symbol(&'a str),
-    #[allow(dead_code)] // V2-M3 claude task item
     Claude,
 }
 

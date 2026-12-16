@@ -6,6 +6,7 @@ mod project_window;
 mod projects_window;
 mod style;
 mod terminal_window;
+mod toolbar;
 mod watch;
 
 use std::cell::{Cell, RefCell};
@@ -552,6 +553,12 @@ fn main_menu(mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
                 ("Changes", "1", Some(sel!(showChanges:))),
                 ("History", "2", Some(sel!(showHistory:))),
                 ("Refresh", "r", Some(sel!(refresh:))),
+                ("", "", None),
+                (
+                    "Customize Toolbar…",
+                    "",
+                    Some(sel!(runToolbarCustomizationPalette:)),
+                ),
             ][..],
         ),
         (

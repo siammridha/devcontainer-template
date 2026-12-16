@@ -282,6 +282,8 @@ Parts with no user yet carry `#[allow(dead_code)]` naming the milestone that fir
 
 **Dependencies.** V2-M2.
 
+**Built.** By the user's choice, the toolbar is the spike's native `NSToolbar` with macOS's own Customize Toolbar panel, in a see-through title bar. So the custom glass panel, its Tasks and Default sections, its own drag, the dashed outlines, the Separator item and the `customize.*` ids are not built. Layout and Show mode are saved per project in user defaults when the panel closes. Restart runs `docker restart`. Plain items have no accessibility id or value (AppKit draws them); task items have `toolbar.task.<name>` and their state, and a capsule's parts are named by their icons. A task in a capsule loses its status dot, since a segment can't hold one.
+
 ### V2-M4 · Arrange windows
 
 **Objective.** One click puts a project's windows in a set layout.

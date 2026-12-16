@@ -71,7 +71,7 @@ impl Toggle {
     pub fn symbol(self) -> &'static str {
         match self {
             Toggle::Start | Toggle::StartKiri => "play.fill",
-            Toggle::Stop => "stop.fill",
+            Toggle::Stop => "stop.circle",
         }
     }
 }
@@ -422,6 +422,10 @@ pub fn stop_cmd(id: &str) -> Cmd {
     Cmd::new("docker", &["stop", id])
 }
 
+pub fn restart_cmd(id: &str) -> Cmd {
+    Cmd::new("docker", &["restart", id])
+}
+
 pub fn start_kiri_cmd() -> Cmd {
     Cmd::new("kiri", &["start"])
 }
@@ -717,6 +721,7 @@ mod tests {
         );
         assert_eq!(start_cmd(ws).program, "devcontainer");
         assert_eq!(stop_cmd("abc"), Cmd::new("docker", &["stop", "abc"]));
+        assert_eq!(restart_cmd("abc"), Cmd::new("docker", &["restart", "abc"]));
         assert_eq!(start_kiri_cmd(), Cmd::new("kiri", &["start"]));
     }
 

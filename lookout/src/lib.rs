@@ -12,4 +12,5 @@ pub mod selection;
 pub mod sessions;
 pub mod syntax;
 pub mod tasks;
+pub mod toolbar;
 pub mod tree;
