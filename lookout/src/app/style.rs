@@ -28,6 +28,7 @@ use objc2_quartz_core::CAMediaTimingFunction;
 
 pub const WIN: u32 = 0x161618;
 pub const TB: u32 = 0x1c1c1f;
+#[allow(dead_code)] // V2-M6 terminal section
 pub const TERM: u32 = 0x0e0e10;
 #[allow(dead_code)] // V2-M6 terminal section
 pub const TERM_INK: u32 = 0xe6e6ea;
@@ -42,7 +43,6 @@ pub const RED: u32 = 0xff453a;
 pub const YELLOW: u32 = 0xffd60a;
 pub const WHITE: u32 = 0xffffff;
 pub const BADGE_DARK: u32 = 0x1d1d1f;
-#[allow(dead_code)] // V2-M2 rail badges
 pub const BADGE_GREEN_INK: u32 = 0x06210f;
 pub const GRAY: u32 = 0x787880;
 pub const BADGE_GRAY: Rgba = Rgba(GRAY, 0.6);
@@ -210,13 +210,13 @@ impl Badge {
         fill: impl Into<Rgba>,
         pad: f64,
     ) -> Self {
-        let pill = panel(mtm, Some(hex(fill)), 7.5);
+        let pill = panel(mtm, Some(hex(fill)), 8.0);
         let label = text(mtm, "", font, color);
         label.setAlignment(NSTextAlignment::Center);
         add(&pill, &label);
-        height_of(&pill, 15.0);
+        height_of(&pill, 16.0);
         pill.widthAnchor()
-            .constraintGreaterThanOrEqualToConstant(15.0)
+            .constraintGreaterThanOrEqualToConstant(16.0)
             .setActive(true);
         eq(&label.centerYAnchor(), &pill.centerYAnchor(), 0.0);
         // A label already insets its text by about 2 pt on each side.
@@ -519,13 +519,6 @@ impl FlatButton {
         self.set_hover(ivars.hover.get());
     }
 
-    pub fn set_symbol(&self, symbol: &str, tip: &str) {
-        if let Some(image) = &self.ivars().icon {
-            image.setImage(Some(&sized_icon(symbol, tip, BUTTON_ICON)));
-        }
-        self.setToolTip(Some(&NSString::from_str(tip)));
-    }
-
     pub fn set_enabled(&self, enabled: bool) {
         self.setEnabled(enabled);
         let dimmed = if let Kind::Icon(_) = self.ivars().kind {
@@ -540,7 +533,6 @@ impl FlatButton {
 
 pub struct RowIvars {
     hover: Cell<bool>,
-    selected: Cell<bool>,
     hover_alpha: f64,
     radius: f64,
     double: Option<Sel>,
@@ -563,14 +555,8 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             let ivars = self.ivars();
-            let fill = if ivars.selected.get() {
-                Some(hex(Rgba(ACC, 0.3)))
-            } else if ivars.hover.get() {
-                Some(hex(Rgba(WHITE, ivars.hover_alpha)))
-            } else {
-                None
-            };
-            if let Some(fill) = fill {
+            if ivars.hover.get() {
+                let fill = hex(Rgba(WHITE, ivars.hover_alpha));
                 rounded(self.bounds(), Some(&fill), None, ivars.radius);
             }
         }
@@ -694,7 +680,6 @@ impl RowControl {
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(RowIvars {
             hover: Cell::new(false),
-            selected: Cell::new(false),
             hover_alpha,
             radius,
             double,
@@ -716,11 +701,6 @@ impl RowControl {
             let target = self.target();
             unsafe { self.sendAction_to(action, target.as_deref()) };
         }
-    }
-
-    pub fn set_selected(&self, selected: bool) {
-        self.ivars().selected.set(selected);
-        redraw(self);
     }
 }
 
@@ -979,9 +959,9 @@ pub fn icon(symbol: &str, description: &str) -> Retained<NSImage> {
 }
 
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // V2-M6 Edit tasks.toml button
 pub enum Icon<'a> {
     Symbol(&'a str),
+    #[allow(dead_code)] // V2-M3 claude task item
     Claude,
 }
 
@@ -1059,7 +1039,6 @@ fn fit_icon(image: Retained<NSImage>, side: f64, name: &str) -> Retained<NSImage
     fitted
 }
 
-#[allow(dead_code)] // V2-M2 status dot
 pub fn glass(mtm: MainThreadMarker, radius: f64) -> (Retained<NSGlassEffectView>, Retained<Panel>) {
     let view = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::ZERO);
     view.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -1072,12 +1051,10 @@ pub fn glass(mtm: MainThreadMarker, radius: f64) -> (Retained<NSGlassEffectView>
     (view, content)
 }
 
-#[allow(dead_code)] // V2-M8 diff segment
 fn animator(view: &NSView) -> Retained<NSView> {
     unsafe { msg_send![view, animator] }
 }
 
-#[allow(dead_code)] // V2-M8 diff segment
 fn animate(duration: f64, curve: [f32; 4], changes: impl FnOnce()) {
     NSAnimationContext::beginGrouping();
     let context = NSAnimationContext::currentContext();
@@ -1089,7 +1066,6 @@ fn animate(duration: f64, curve: [f32; 4], changes: impl FnOnce()) {
     NSAnimationContext::endGrouping();
 }
 
-#[allow(dead_code)] // V2-M8 diff segment
 pub fn slide(view: &NSView, to: NSRect) {
     if NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() {
         view.setFrame(to);
@@ -1506,7 +1482,6 @@ pub fn glass_segment(
     this
 }
 
-#[allow(dead_code)] // V2-M2 status dot
 fn static_text(view: &NSView, id: &str, value: &str) {
     view.setAccessibilityElement(true);
     view.setAccessibilityRole(Some(unsafe { NSAccessibilityStaticTextRole }));
@@ -1515,7 +1490,6 @@ fn static_text(view: &NSView, id: &str, value: &str) {
 }
 
 // Tinted glass turns gray in an inactive window, so the color sits under clear glass instead.
-#[allow(dead_code)] // V2-M2 status dot
 fn under_glass(
     mtm: MainThreadMarker,
     parent: &NSView,
@@ -1530,7 +1504,6 @@ fn under_glass(
     content
 }
 
-#[allow(dead_code)] // V2-M2 status dot
 pub struct StatusDotIvars {
     color: Retained<Panel>,
 }
@@ -1550,7 +1523,6 @@ define_class!(
     }
 );
 
-#[allow(dead_code)] // V2-M2 status dot
 impl StatusDot {
     pub fn set(&self, color: u32, label: &str) {
         self.ivars().color.set_fill(color);
@@ -1558,7 +1530,6 @@ impl StatusDot {
     }
 }
 
-#[allow(dead_code)] // V2-M2 status dot
 pub fn status_dot(
     mtm: MainThreadMarker,
     diameter: f64,

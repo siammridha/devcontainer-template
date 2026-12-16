@@ -14,7 +14,6 @@ use super::style::{
     at_most, eq, fill_width, hex, panel, shrinks, size, symbol_view, text,
 };
 
-const BAR_HEIGHT: f64 = 40.0;
 const ROW_HEIGHT: f64 = 62.0;
 const ROW_MIDDLE: f64 = 30.5;
 
@@ -32,45 +31,24 @@ pub fn frame(
     add(&root, &bar);
     eq(&bar.topAnchor(), &root.topAnchor(), 0.0);
     fill_width(&bar, &root);
-    bar.heightAnchor()
-        .constraintEqualToConstant(BAR_HEIGHT)
-        .setActive(true);
     let name = text(
         mtm,
         title,
-        NSFont::systemFontOfSize_weight(14.0, unsafe { NSFontWeightSemibold }),
+        NSFont::systemFontOfSize_weight(15.0, unsafe { NSFontWeightSemibold }),
         INK,
     );
     add(&bar, &name);
-    let sidebar = FlatButton::new(
-        mtm,
-        Kind::Icon("sidebar.left"),
-        "Toggle sidebar",
-        sel!(toggleSidebar:),
-        0,
-        Some(target),
-    );
-    add(&bar, &sidebar);
-    eq(&sidebar.leadingAnchor(), &bar.leadingAnchor(), 10.0);
-    eq(&sidebar.centerYAnchor(), &bar.centerYAnchor(), 0.0);
-    eq(&name.leadingAnchor(), &sidebar.trailingAnchor(), 8.0);
-    eq(&name.centerYAnchor(), &bar.centerYAnchor(), 0.0);
+    eq(&name.leadingAnchor(), &bar.leadingAnchor(), 12.0);
+    eq(&name.topAnchor(), &bar.topAnchor(), 12.0);
+    eq(&bar.bottomAnchor(), &name.bottomAnchor(), 8.0);
     if let Some((label, action)) = button {
         let button = FlatButton::new(mtm, Kind::Plain, label, action, 0, Some(target));
         add(&bar, &button);
-        eq(&bar.trailingAnchor(), &button.trailingAnchor(), 10.0);
-        eq(&button.centerYAnchor(), &bar.centerYAnchor(), 0.0);
+        eq(&bar.trailingAnchor(), &button.trailingAnchor(), 12.0);
+        eq(&button.centerYAnchor(), &name.centerYAnchor(), 0.0);
         at_most(&name.trailingAnchor(), &button.leadingAnchor(), -8.0);
     }
-
-    let line = panel(mtm, Some(hex(LINE)), 0.0);
-    add(&root, &line);
-    eq(&line.topAnchor(), &bar.bottomAnchor(), 0.0);
-    fill_width(&line, &root);
-    line.heightAnchor()
-        .constraintEqualToConstant(1.0)
-        .setActive(true);
-    let top = line.bottomAnchor();
+    let top = bar.bottomAnchor();
     (root, top)
 }
 

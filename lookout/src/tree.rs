@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, HashSet};
 use crate::git::{Change, Repo, Status};
 use crate::icons::{Icon, Theme};
 use crate::sessions::Sessions;
-use crate::tasks::Task;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -191,25 +190,15 @@ impl Walk<'_> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Badges {
     pub changes: usize,
-    pub sessions: usize,
-    pub tasks: usize,
-    pub tasks_not_started: usize,
+    pub running: usize,
 }
 
-pub fn badges(changes: usize, sessions: Option<&Sessions>, tasks: &[Task]) -> Badges {
-    let list = match sessions {
-        Some(Sessions::List(list)) => list.as_slice(),
-        _ => &[],
+pub fn badges(changes: usize, sessions: Option<&Sessions>) -> Badges {
+    let running = match sessions {
+        Some(Sessions::List(list)) => list.iter().filter(|s| !s.exited).count(),
+        _ => 0,
     };
-    Badges {
-        changes,
-        sessions: list.len(),
-        tasks: tasks.len(),
-        tasks_not_started: tasks
-            .iter()
-            .filter(|t| !list.iter().any(|s| s.name == t.name))
-            .count(),
-    }
+    Badges { changes, running }
 }
 
 #[cfg(test)]
@@ -510,26 +499,19 @@ mod tests {
     }
 
     #[test]
-    fn badges_count_sessions_and_tasks_not_started() {
-        let task = |name: &str| Task {
+    fn badges_count_changes_and_running_terminals() {
+        let session = |name: &str, exited| Session {
             name: name.to_string(),
-            cmd: "x".to_string(),
-            icon: "terminal".to_string(),
+            exited,
         };
-        let sessions = Sessions::List(vec![Session {
-            name: "claude".to_string(),
-            exited: false,
-        }]);
-        let b = badges(2, Some(&sessions), &[task("claude"), task("server")]);
+        let sessions = Sessions::List(vec![session("claude", false), session("old", true)]);
         assert_eq!(
-            b,
+            badges(2, Some(&sessions)),
             Badges {
                 changes: 2,
-                sessions: 1,
-                tasks: 2,
-                tasks_not_started: 1
+                running: 1
             }
         );
-        assert_eq!(badges(0, None, &[]), Badges::default());
+        assert_eq!(badges(0, None), Badges::default());
     }
 }

@@ -4,16 +4,17 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBackingStoreType, NSControl, NSControlSize, NSFont, NSFontWeightBold, NSFontWeightSemibold,
-    NSImageView, NSLayoutConstraint, NSPasteboard, NSPasteboardTypeString, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSScreen, NSTableView, NSTextField, NSView, NSVisualEffectMaterial,
-    NSVisualEffectView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
+    NSAccessibility, NSAccessibilityRadioButtonRole, NSBackingStoreType, NSButton, NSControl,
+    NSControlSize, NSFont, NSFontWeightBold, NSFontWeightSemibold, NSGlassEffectView,
+    NSImageScaling, NSImageView, NSLayoutConstraint, NSPasteboard, NSPasteboardTypeString,
+    NSProgressIndicator, NSProgressIndicatorStyle, NSScreen, NSTableView, NSTextField, NSView,
+    NSVisualEffectMaterial, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
-    NSNotification, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL, ns_string,
+    NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL, ns_string,
 };
 
 use lookout::config;
@@ -25,8 +26,8 @@ use lookout::container::{
 use lookout::git::{self, Repo};
 use lookout::history;
 use lookout::lists::{
-    Body, Ports, Row, Tag, claude_running, is_claude, open_command, port_counts, ports_body,
-    sessions_body, shown_command, tasks_body,
+    Body, Ports, Row, Tag, is_claude, open_command, port_counts, ports_body, sessions_body,
+    shown_command, tasks_body,
 };
 use lookout::projects::Project;
 use lookout::refresh::Throttle;
@@ -39,91 +40,68 @@ use super::file_window::View;
 use super::history_view::{self, HistoryView};
 use super::list_view::Button;
 use super::style::{
-    ACC, AMBER, BADGE_DARK, BADGE_GRAY, BUTTON_FILL, Badge, DIM, FlatButton, GREEN, INK, Kind,
-    Panel, RED, Rgba, RowControl, TERM, WHITE, WIN, add, at_most, dot, eq, fill, fill_width,
-    frosted, height_of, hex, line, panel, shrinks, size, symbol_view, text,
+    ACC, AMBER, BADGE_DARK, BADGE_GRAY, BADGE_GREEN_INK, Badge, DIM, FlatButton, GRAY, GREEN, INK,
+    Icon, Kind, Panel, RED, StatusDot, WIN, add, at_most, eq, fill, fill_width, frosted, glass,
+    height_of, hex, icon_image, line, panel, shrinks, size, slide, status_dot, symbol_view, text,
 };
 use super::watch::Watcher;
 use super::{
     file_windows_changed, in_background, list_view, open_file, open_terminal, terminal_open,
 };
 
-// Sidebar items and rail buttons are this far apart, so the icons line up either way.
-const NAV_PITCH: f64 = 40.0;
 // Must stay longer than the watcher's latency, or one burst still runs git twice.
 const QUIET: f64 = 0.5;
 // Files that never stop changing, such as a log, would otherwise hold git status back forever.
 const BURST_MAX: f64 = 2.0;
 const TASKS_FILE: &str = ".devcontainer/tasks.toml";
-const TASKS_NOTE: &str =
+const TERMINAL_NOTE: &str =
     "Started tasks run detached in abduco. Open one to attach a terminal window.";
 const PORTS_NOTE: &str = "Ports come from appPort in devcontainer.json. When another open project already publishes the same port, Lookout maps this one to the next free port on your Mac. The dev container CLI publishes them; it doesn't auto-forward like VS Code.";
 
-const VIEWS: [(&str, &str); 6] = [
-    ("Files", "folder"),
-    ("Changes", "arrow.triangle.branch"),
-    ("History", "clock"),
-    ("Sessions", "terminal"),
-    ("Tasks", "play"),
-    ("Ports", "globe"),
+const VIEWS: [(&str, &str, &str); 4] = [
+    ("Files", "folder", "rail.files"),
+    ("Changes", "arrow.triangle.branch", "rail.changes"),
+    ("Terminal", "terminal.fill", "rail.terminal"),
+    ("Ports", "globe", "rail.ports"),
 ];
 const FILES: usize = 0;
 const CHANGES: usize = 1;
-const HISTORY: usize = 2;
-const SESSIONS: usize = 3;
-const TASKS: usize = 4;
-const PORTS: usize = 5;
-const SIDEBAR_WIDTH: f64 = 196.0;
-// Keep the order: `syncAction:` reads a button's index as Pull, Push, Fetch.
-const SYNC_BUTTONS: [(&str, &str); 3] = [
-    ("arrow.down", "0"),
-    ("arrow.up", "0"),
-    ("arrow.triangle.2.circlepath", ""),
+const TERMINAL: usize = 2;
+const PORTS: usize = 3;
+// Not on the rail: ⌘2 opens it until V2-M5 joins it to Changes.
+const HISTORY: usize = 4;
+const WIDTH: f64 = 500.0;
+const RAIL_BUTTON: f64 = 45.0;
+const RAIL_ICON: f64 = 25.0;
+const RAIL_GAP: f64 = 8.0;
+// Keep the order: `syncAction:` reads a button's index as Pull, Push.
+const SYNC_BUTTONS: [(&str, &str, &str); 2] = [
+    ("arrow.down", "0", "footer.pull"),
+    ("arrow.up", "0", "footer.push"),
 ];
-const RAIL_WIDTH: f64 = 46.0;
-
-struct NavItem {
-    row: Retained<RowControl>,
-    icon: Retained<NSImageView>,
-    badge: Option<Badge>,
-}
 
 struct Footer {
+    branch_icon: Retained<NSImageView>,
     branch: Retained<NSTextField>,
-    sync: [Retained<FlatButton>; 3],
+    sync: [Retained<FlatButton>; 2],
     spinner: Retained<NSProgressIndicator>,
-    claude_dot: Retained<Panel>,
-    claude: Retained<NSTextField>,
 }
 
 struct RailItem {
-    button: Retained<RowControl>,
-    icon: Retained<NSImageView>,
+    button: Retained<NSButton>,
     badge: Option<Badge>,
 }
 
 pub struct Ivars {
     project: Project,
     window: Retained<NSWindow>,
-    dot: Retained<Panel>,
-    line: Retained<NSTextField>,
+    status: Retained<StatusDot>,
     error_label: Retained<NSTextField>,
     error_strip: Retained<Panel>,
     error_shown: Retained<NSLayoutConstraint>,
     error_hidden: Retained<NSLayoutConstraint>,
-    toggle: Retained<FlatButton>,
-    rebuild: Retained<FlatButton>,
-    nav: Vec<NavItem>,
-    sidebar: Retained<NSVisualEffectView>,
-    rail: Retained<NSVisualEffectView>,
-    sidebar_shown: Retained<NSLayoutConstraint>,
-    sidebar_hidden: Retained<NSLayoutConstraint>,
-    rail_container: Retained<RowControl>,
-    rail_dot: Retained<Panel>,
+    rail_mark: Retained<NSGlassEffectView>,
     rail_views: Vec<RailItem>,
-    rail_new: Retained<RowControl>,
-    rail_new_shown: Retained<NSLayoutConstraint>,
-    rail_new_hidden: Retained<NSLayoutConstraint>,
     selected: Cell<usize>,
     detail_box: Retained<Panel>,
     footer: Footer,
@@ -230,12 +208,6 @@ define_class!(
             }
         }
 
-        #[unsafe(method(rebuildContainer:))]
-        fn rebuild_container(&self, _sender: Option<&AnyObject>) {
-            let path = self.ivars().project.path.clone();
-            self.run_action("rebuilding…", move || up(&path, true));
-        }
-
         #[unsafe(method(copyURL:))]
         fn copy_url(&self, sender: Option<&NSControl>) {
             let Some(url) = sender.map(|s| port_url(s.tag())) else {
@@ -339,8 +311,7 @@ define_class!(
         fn sync_action(&self, sender: Option<&NSControl>) {
             let what = match sender.map(|s| s.tag()) {
                 Some(0) => history::Sync::Pull,
-                Some(1) => history::Sync::Push,
-                _ => history::Sync::Fetch,
+                _ => history::Sync::Push,
             };
             self.sync(what);
         }
@@ -348,15 +319,6 @@ define_class!(
         #[unsafe(method(editTasks:))]
         fn edit_tasks(&self, _sender: Option<&AnyObject>) {
             self.open_file(TASKS_FILE, View::File, None);
-        }
-
-        #[unsafe(method(toggleSidebar:))]
-        fn toggle_sidebar(&self, _sender: Option<&AnyObject>) {
-            let ivars = self.ivars();
-            let show = ivars.sidebar.isHidden();
-            ivars.sidebar.setHidden(!show);
-            ivars.rail.setHidden(show);
-            swap(&ivars.sidebar_shown, &ivars.sidebar_hidden, show);
         }
 
         #[unsafe(method(stopRow:))]
@@ -375,7 +337,7 @@ impl ProjectWindow {
         let screen = NSScreen::mainScreen(mtm).map_or(f64::MAX, |s| s.visibleFrame().size.height);
         let frame = NSRect::new(
             NSPoint::new(0.0, 0.0),
-            NSSize::new(660.0, 780.0_f64.min(screen - 28.0)),
+            NSSize::new(WIDTH, 780.0_f64.min(screen - 28.0)),
         );
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
@@ -416,237 +378,108 @@ impl ProjectWindow {
         eq(&body.topAnchor(), &titlebar_line.bottomAnchor(), 0.0);
         eq(&body.bottomAnchor(), &root.bottomAnchor(), 0.0);
 
-        let sidebar = frosted(mtm, NSVisualEffectMaterial::Sidebar);
-        add(&body, &sidebar);
-        eq(&sidebar.leadingAnchor(), &body.leadingAnchor(), 0.0);
-        eq(&sidebar.topAnchor(), &body.topAnchor(), 0.0);
-        eq(&sidebar.bottomAnchor(), &body.bottomAnchor(), 0.0);
-        sidebar
-            .widthAnchor()
-            .constraintEqualToConstant(SIDEBAR_WIDTH)
-            .setActive(true);
-        let rail = frosted(mtm, NSVisualEffectMaterial::Sidebar);
-        add(&body, &rail);
-        eq(&rail.leadingAnchor(), &body.leadingAnchor(), 0.0);
-        eq(&rail.topAnchor(), &body.topAnchor(), 0.0);
-        eq(&rail.bottomAnchor(), &body.bottomAnchor(), 0.0);
-        rail.widthAnchor()
-            .constraintEqualToConstant(RAIL_WIDTH)
-            .setActive(true);
-        rail.setHidden(true);
-        let divider = panel(mtm, Some(hex(Rgba(WHITE, 0.1))), 0.0);
-        add(&body, &divider);
-        let sidebar_shown = divider
-            .leadingAnchor()
-            .constraintEqualToAnchor(&sidebar.trailingAnchor());
-        let sidebar_hidden = divider
-            .leadingAnchor()
-            .constraintEqualToAnchor(&rail.trailingAnchor());
-        sidebar_shown.setActive(true);
-        eq(&divider.topAnchor(), &body.topAnchor(), 0.0);
-        eq(&divider.bottomAnchor(), &body.bottomAnchor(), 0.0);
-        divider
-            .widthAnchor()
-            .constraintEqualToConstant(1.0)
-            .setActive(true);
         let pane = panel(mtm, Some(hex(WIN)), 0.0);
         add(&body, &pane);
-        eq(&pane.leadingAnchor(), &divider.trailingAnchor(), 0.0);
-        eq(&pane.trailingAnchor(), &body.trailingAnchor(), 0.0);
-        eq(&pane.topAnchor(), &body.topAnchor(), 0.0);
-        eq(&pane.bottomAnchor(), &body.bottomAnchor(), 0.0);
+        fill(&pane, &body);
 
-        let status = dot(mtm, DIM, 8.0);
-        add(&sidebar, &status);
-        eq(&status.leadingAnchor(), &sidebar.leadingAnchor(), 14.0);
-        let toggle = FlatButton::new(
-            mtm,
-            Kind::Icon(Toggle::Start.symbol()),
-            Toggle::Start.tip(),
-            sel!(toggleContainer:),
-            0,
-            None,
-        );
-        add(&sidebar, &toggle);
-        eq(&sidebar.trailingAnchor(), &toggle.trailingAnchor(), 8.0);
-        eq(&toggle.topAnchor(), &sidebar.topAnchor(), 12.0);
-        let rebuild = FlatButton::new(
-            mtm,
-            Kind::Icon("arrow.triangle.2.circlepath"),
-            "Rebuild container",
-            sel!(rebuildContainer:),
-            0,
-            None,
-        );
-        add(&sidebar, &rebuild);
-        eq(&toggle.leadingAnchor(), &rebuild.trailingAnchor(), 6.0);
-        eq(&rebuild.centerYAnchor(), &toggle.centerYAnchor(), 0.0);
-        eq(&status.centerYAnchor(), &toggle.centerYAnchor(), 0.0);
-        let name = text(
-            mtm,
-            &project.name(),
-            NSFont::boldSystemFontOfSize(14.0),
-            INK,
-        );
-        shrinks(&name);
-        add(&sidebar, &name);
-        eq(&name.leadingAnchor(), &status.trailingAnchor(), 6.0);
-        eq(&name.centerYAnchor(), &toggle.centerYAnchor(), 0.0);
-        at_most(&name.trailingAnchor(), &rebuild.leadingAnchor(), -6.0);
-        let state_line = text(
-            mtm,
-            "reading…",
-            NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0),
-            DIM,
-        );
-        shrinks(&state_line);
-        add(&sidebar, &state_line);
-        eq(&state_line.leadingAnchor(), &status.leadingAnchor(), 0.0);
-        eq(&state_line.topAnchor(), &toggle.bottomAnchor(), 1.0);
-        at_most(
-            &state_line.trailingAnchor(),
-            &sidebar.trailingAnchor(),
-            -8.0,
-        );
-
-        let nav_line = line(mtm);
-        sidebar.addSubview(&nav_line);
-        eq(&nav_line.topAnchor(), &state_line.bottomAnchor(), 10.0);
-        eq(&nav_line.leadingAnchor(), &sidebar.leadingAnchor(), 6.0);
-        eq(&sidebar.trailingAnchor(), &nav_line.trailingAnchor(), 6.0);
-        height_of(&nav_line, 1.0);
-        let mut top = nav_line.bottomAnchor();
-        let mut gap = 8.0;
-        let nav: Vec<NavItem> = VIEWS
+        let (rail, rail_content) = glass(mtm, 16.0);
+        add(&pane, &rail);
+        eq(&rail.leadingAnchor(), &pane.leadingAnchor(), 8.0);
+        eq(&rail.topAnchor(), &pane.topAnchor(), 8.0);
+        eq(&pane.bottomAnchor(), &rail.bottomAnchor(), 8.0);
+        rail.widthAnchor()
+            .constraintEqualToConstant(RAIL_BUTTON + 2.0 * RAIL_GAP)
+            .setActive(true);
+        let (rail_mark, _) = glass(mtm, 8.0);
+        rail_mark.setTranslatesAutoresizingMaskIntoConstraints(true);
+        rail_content.addSubview(&rail_mark);
+        let rail_views: Vec<RailItem> = VIEWS
             .iter()
             .enumerate()
-            .map(|(i, (title, symbol))| {
-                let row =
-                    RowControl::new(mtm, 0.07, 6.0, Some(sel!(selectView:)), None, None, i, None);
-                add(&sidebar, &row);
-                eq(&row.topAnchor(), &top, gap);
-                eq(&row.leadingAnchor(), &sidebar.leadingAnchor(), 6.0);
-                eq(&sidebar.trailingAnchor(), &row.trailingAnchor(), 6.0);
-                height_of(&row, 28.0);
-                let icon = symbol_view(mtm, symbol, DIM, 18.0, 20.0);
-                add(&row, &icon);
-                eq(&icon.leadingAnchor(), &row.leadingAnchor(), 8.0);
-                eq(&icon.centerYAnchor(), &row.centerYAnchor(), 0.0);
-                let font = NSFont::boldSystemFontOfSize(13.0);
-                let name = text(mtm, title, font, INK);
-                shrinks(&name);
-                add(&row, &name);
-                eq(&name.leadingAnchor(), &icon.trailingAnchor(), 7.0);
-                eq(&name.centerYAnchor(), &row.centerYAnchor(), 0.0);
-                let badge = matches!(i, CHANGES | SESSIONS | TASKS | PORTS).then(|| {
-                    let font = NSFont::monospacedSystemFontOfSize_weight(11.0, unsafe {
-                        NSFontWeightSemibold
-                    });
-                    let color = if i == PORTS { DIM } else { INK.into() };
-                    Badge::new(mtm, font, color, BUTTON_FILL, 6.0)
-                });
-                match &badge {
-                    Some(badge) => {
-                        add(&row, &badge.pill);
-                        eq(&row.trailingAnchor(), &badge.pill.trailingAnchor(), 6.0);
-                        eq(&badge.pill.centerYAnchor(), &row.centerYAnchor(), 0.0);
-                        at_most(&name.trailingAnchor(), &badge.pill.leadingAnchor(), -7.0);
-                    }
-                    None if i == HISTORY => {
-                        let hint = text(mtm, "⌘2", NSFont::systemFontOfSize(11.0), DIM);
-                        add(&row, &hint);
-                        eq(&row.trailingAnchor(), &hint.trailingAnchor(), 6.0);
-                        eq(&hint.centerYAnchor(), &row.centerYAnchor(), 0.0);
-                        at_most(&name.trailingAnchor(), &hint.leadingAnchor(), -7.0);
-                    }
-                    None => at_most(&name.trailingAnchor(), &row.trailingAnchor(), -6.0),
-                }
-                top = row.bottomAnchor();
-                gap = NAV_PITCH - 28.0;
-                NavItem { row, icon, badge }
-            })
-            .collect();
-
-        let rail_button = |click: Sel, tag: usize, symbol: &str, tip: &str| {
-            let button = RowControl::new(mtm, 0.08, 8.0, Some(click), None, None, tag, None);
-            add(&rail, &button);
-            size(&button, 34.0, 34.0);
-            eq(&button.centerXAnchor(), &rail.centerXAnchor(), 0.0);
-            button.setToolTip(Some(&NSString::from_str(tip)));
-            let icon = symbol_view(mtm, symbol, DIM, 18.0, 34.0);
-            add(&button, &icon);
-            eq(&icon.centerXAnchor(), &button.centerXAnchor(), 0.0);
-            eq(&icon.centerYAnchor(), &button.centerYAnchor(), 0.0);
-            (button, icon)
-        };
-        let (rail_container, _) = rail_button(sel!(toggleSidebar:), 0, "shippingbox", "");
-        eq(&rail_container.topAnchor(), &rail.topAnchor(), 6.0);
-        let ring = panel(mtm, Some(hex(TERM)), 5.5);
-        add(&rail_container, &ring);
-        size(&ring, 11.0, 11.0);
-        eq(
-            &rail_container.trailingAnchor(),
-            &ring.trailingAnchor(),
-            3.0,
-        );
-        eq(&rail_container.bottomAnchor(), &ring.bottomAnchor(), 3.0);
-        let rail_dot = dot(mtm, DIM, 7.0);
-        add(&ring, &rail_dot);
-        eq(&rail_dot.centerXAnchor(), &ring.centerXAnchor(), 0.0);
-        eq(&rail_dot.centerYAnchor(), &ring.centerYAnchor(), 0.0);
-        let rail_line = line(mtm);
-        rail.addSubview(&rail_line);
-        size(&rail_line, 22.0, 1.0);
-        eq(&rail_line.centerXAnchor(), &rail.centerXAnchor(), 0.0);
-        eq(&rail_line.topAnchor(), &rail_container.bottomAnchor(), 7.0);
-        let (rail_new, _) = rail_button(sel!(newTerminal:), 0, "plus", "New terminal");
-        rail_new.setHidden(true);
-        let mut top = rail_line.bottomAnchor();
-        let mut gap = 7.0;
-        let rail_views: Vec<_> = VIEWS
-            .iter()
-            .enumerate()
-            .map(|(i, (title, symbol))| {
-                let (button, icon) = rail_button(sel!(selectView:), i, symbol, title);
-                if i != TASKS {
-                    eq(&button.topAnchor(), &top, gap);
-                }
-                top = button.bottomAnchor();
-                gap = NAV_PITCH - 34.0;
-                let badge = matches!(i, CHANGES | SESSIONS | TASKS | PORTS).then(|| {
+            .map(|(i, &(title, symbol, id))| {
+                let button = unsafe {
+                    NSButton::buttonWithImage_target_action(
+                        &icon_image(Icon::Symbol(symbol), None, RAIL_ICON),
+                        None,
+                        Some(sel!(selectView:)),
+                        mtm,
+                    )
+                };
+                button.setBordered(false);
+                button.setImageScaling(NSImageScaling::ScaleNone);
+                button.setTag(i as isize);
+                button.setFrame(rail_frame(i));
+                let title = NSString::from_str(title);
+                button.setToolTip(Some(&title));
+                button.setAccessibilityLabel(Some(&title));
+                button.setAccessibilityIdentifier(Some(&NSString::from_str(id)));
+                button.setAccessibilityRole(Some(unsafe { NSAccessibilityRadioButtonRole }));
+                rail_content.addSubview(&button);
+                let badge = (i != FILES).then(|| {
                     let font = NSFont::monospacedSystemFontOfSize_weight(10.0, unsafe {
                         NSFontWeightBold
                     });
                     let badge = match i {
-                        CHANGES => Badge::new(mtm, font, BADGE_DARK, AMBER, 3.0),
-                        PORTS => Badge::new(mtm, font, WHITE, GREEN, 3.0),
-                        _ => Badge::new(mtm, font, INK, BADGE_GRAY, 3.0),
+                        CHANGES => Badge::new(mtm, font, BADGE_DARK, AMBER, 4.0),
+                        _ => Badge::new(mtm, font, INK, BADGE_GRAY, 4.0),
                     };
-                    add(&button, &badge.pill);
-                    eq(&badge.pill.topAnchor(), &button.topAnchor(), 1.0);
-                    eq(&button.trailingAnchor(), &badge.pill.trailingAnchor(), 0.0);
+                    add(&rail_content, &badge.pill);
+                    eq(&badge.pill.topAnchor(), &button.topAnchor(), 0.0);
+                    eq(&badge.pill.trailingAnchor(), &button.trailingAnchor(), 2.0);
                     badge
                 });
-                RailItem {
-                    button,
-                    icon,
-                    badge,
-                }
+                RailItem { button, badge }
             })
             .collect();
-        let after_sessions = rail_views[SESSIONS].button.bottomAnchor();
-        let tasks_top = rail_views[TASKS].button.topAnchor();
-        eq(&rail_new.topAnchor(), &after_sessions, NAV_PITCH - 34.0);
-        let rail_new_shown =
-            tasks_top.constraintEqualToAnchor_constant(&rail_new.bottomAnchor(), NAV_PITCH - 34.0);
-        let rail_new_hidden =
-            tasks_top.constraintEqualToAnchor_constant(&after_sessions, NAV_PITCH - 34.0);
-        rail_new_hidden.setActive(true);
+
+        let content = panel(mtm, None, 0.0);
+        add(&pane, &content);
+        eq(&content.leadingAnchor(), &rail.trailingAnchor(), 8.0);
+        eq(&content.trailingAnchor(), &pane.trailingAnchor(), 0.0);
+        eq(&content.topAnchor(), &rail.topAnchor(), 0.0);
+        eq(&content.bottomAnchor(), &pane.bottomAnchor(), 0.0);
+
+        let head = panel(mtm, None, 0.0);
+        add(&content, &head);
+        eq(&head.leadingAnchor(), &content.leadingAnchor(), 12.0);
+        eq(&content.trailingAnchor(), &head.trailingAnchor(), 12.0);
+        eq(&head.topAnchor(), &content.topAnchor(), 0.0);
+        let name = text(
+            mtm,
+            &project.name(),
+            NSFont::boldSystemFontOfSize(16.0),
+            INK,
+        );
+        shrinks(&name);
+        add(&head, &name);
+        eq(&name.leadingAnchor(), &head.leadingAnchor(), 0.0);
+        eq(&name.topAnchor(), &head.topAnchor(), 0.0);
+        height_of(&name, 20.0);
+        at_most(&name.trailingAnchor(), &head.trailingAnchor(), 0.0);
+        name.widthAnchor()
+            .constraintLessThanOrEqualToConstant(292.0)
+            .setActive(true);
+        let head_line = line(mtm);
+        head.addSubview(&head_line);
+        fill_width(&head_line, &head);
+        eq(&head_line.topAnchor(), &name.bottomAnchor(), 10.0);
+        eq(&head_line.bottomAnchor(), &head.bottomAnchor(), 0.0);
+        height_of(&head_line, 1.0);
+        // The ring keeps the dot apart from the name's first letter.
+        let ring = panel(mtm, Some(hex(WIN)), 6.0);
+        add(&head, &ring);
+        size(&ring, 12.0, 12.0);
+        eq(&ring.leadingAnchor(), &name.leadingAnchor(), -12.0);
+        eq(&ring.topAnchor(), &name.topAnchor(), -2.0);
+        let status = status_dot(mtm, 8.0, GRAY, "reading", "window.containerStatus");
+        add(&ring, &status);
+        eq(&status.centerXAnchor(), &ring.centerXAnchor(), 0.0);
+        eq(&status.centerYAnchor(), &ring.centerYAnchor(), 0.0);
 
         let error_strip = panel(mtm, Some(hex(WIN)), 0.0);
-        add(&pane, &error_strip);
-        fill_width(&error_strip, &pane);
-        eq(&error_strip.topAnchor(), &pane.topAnchor(), 0.0);
+        add(&content, &error_strip);
+        fill_width(&error_strip, &content);
+        eq(&error_strip.topAnchor(), &head.bottomAnchor(), 0.0);
         let error_label = NSTextField::wrappingLabelWithString(ns_string!(""), mtm);
         error_label.setFont(Some(&NSFont::systemFontOfSize(12.0)));
         error_label.setTextColor(Some(&hex(RED)));
@@ -656,12 +489,12 @@ impl ProjectWindow {
         eq(
             &error_label.leadingAnchor(),
             &error_strip.leadingAnchor(),
-            14.0,
+            12.0,
         );
         eq(
             &error_strip.trailingAnchor(),
             &error_label.trailingAnchor(),
-            14.0,
+            12.0,
         );
         let error_line = line(mtm);
         error_strip.addSubview(&error_line);
@@ -672,95 +505,81 @@ impl ProjectWindow {
         error_strip.setHidden(true);
 
         let foot = panel(mtm, None, 0.0);
-        add(&pane, &foot);
-        fill_width(&foot, &pane);
-        eq(&foot.bottomAnchor(), &pane.bottomAnchor(), 0.0);
+        add(&content, &foot);
+        fill_width(&foot, &content);
+        eq(&foot.bottomAnchor(), &content.bottomAnchor(), 0.0);
         let foot_line = line(mtm);
         foot.addSubview(&foot_line);
         fill_width(&foot_line, &foot);
         eq(&foot_line.topAnchor(), &foot.topAnchor(), 0.0);
         height_of(&foot_line, 1.0);
+        let branch_icon = symbol_view(mtm, "arrow.triangle.branch", DIM, 11.0, 14.0);
+        add(&foot, &branch_icon);
+        eq(&branch_icon.leadingAnchor(), &foot.leadingAnchor(), 12.0);
         let branch = text(
             mtm,
             "",
-            NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightSemibold }),
+            NSFont::systemFontOfSize_weight(11.0, unsafe { NSFontWeightSemibold }),
             INK,
         );
+        shrinks(&branch);
         add(&foot, &branch);
-        eq(&branch.leadingAnchor(), &foot.leadingAnchor(), 10.0);
+        eq(&branch.leadingAnchor(), &branch_icon.trailingAnchor(), 4.0);
         let sync = std::array::from_fn(|i| {
-            let (symbol, count) = SYNC_BUTTONS[i];
+            let (symbol, count, id) = SYNC_BUTTONS[i];
             let button =
                 FlatButton::new(mtm, Kind::Sync(symbol), count, sel!(syncAction:), i, None);
+            button.setAccessibilityIdentifier(Some(&NSString::from_str(id)));
             add(&foot, &button);
             button
         });
-        let [pull, push, fetch]: &[Retained<FlatButton>; 3] = &sync;
-        eq(&pull.topAnchor(), &foot_line.bottomAnchor(), 5.0);
-        eq(&foot.bottomAnchor(), &pull.bottomAnchor(), 5.0);
+        let [pull, push]: &[Retained<FlatButton>; 2] = &sync;
+        eq(&pull.topAnchor(), &foot_line.bottomAnchor(), 6.0);
+        eq(&foot.bottomAnchor(), &pull.bottomAnchor(), 6.0);
         eq(&pull.leadingAnchor(), &branch.trailingAnchor(), 8.0);
-        eq(&push.leadingAnchor(), &pull.trailingAnchor(), 2.0);
-        eq(&fetch.leadingAnchor(), &push.trailingAnchor(), 2.0);
+        eq(&push.leadingAnchor(), &pull.trailingAnchor(), 6.0);
         let spinner = NSProgressIndicator::new(mtm);
         spinner.setStyle(NSProgressIndicatorStyle::Spinning);
         spinner.setControlSize(NSControlSize::Small);
         spinner.setDisplayedWhenStopped(false);
         add(&foot, &spinner);
-        eq(&spinner.leadingAnchor(), &fetch.trailingAnchor(), 8.0);
-        let claude = text(mtm, "", NSFont::systemFontOfSize(12.0), DIM);
-        add(&foot, &claude);
-        eq(&foot.trailingAnchor(), &claude.trailingAnchor(), 10.0);
-        let claude_dot = dot(mtm, DIM, 8.0);
-        add(&foot, &claude_dot);
-        eq(&claude.leadingAnchor(), &claude_dot.trailingAnchor(), 5.0);
+        eq(&spinner.leadingAnchor(), &push.trailingAnchor(), 8.0);
+        at_most(&spinner.trailingAnchor(), &foot.trailingAnchor(), -12.0);
         let middle = pull.centerYAnchor();
-        let views: [&NSView; 6] = [&branch, push, fetch, &spinner, &claude, &claude_dot];
+        let views: [&NSView; 4] = [&branch_icon, &branch, push, &spinner];
         for view in views {
             eq(&view.centerYAnchor(), &middle, 0.0);
         }
         let footer = Footer {
+            branch_icon,
             branch,
             sync,
             spinner,
-            claude_dot,
-            claude,
         };
 
         let detail_box = panel(mtm, None, 0.0);
-        add(&pane, &detail_box);
-        fill_width(&detail_box, &pane);
+        add(&content, &detail_box);
+        fill_width(&detail_box, &content);
         eq(&detail_box.bottomAnchor(), &foot.topAnchor(), 0.0);
         let error_shown = detail_box
             .topAnchor()
             .constraintEqualToAnchor(&error_strip.bottomAnchor());
         let error_hidden = detail_box
             .topAnchor()
-            .constraintEqualToAnchor(&pane.topAnchor());
+            .constraintEqualToAnchor(&head.bottomAnchor());
         error_hidden.setActive(true);
 
         let this = Self::alloc(mtm).set_ivars(Ivars {
             project,
             window,
-            dot: status,
-            line: state_line,
+            status,
             error_label,
             error_strip,
             error_shown,
             error_hidden,
-            toggle,
-            rebuild,
-            nav,
-            sidebar,
-            rail,
-            sidebar_shown,
-            sidebar_hidden,
-            rail_container,
-            rail_dot,
+            rail_mark,
             rail_views,
-            rail_new,
-            rail_new_shown,
-            rail_new_hidden,
-            selected: Cell::new(SESSIONS),
+            selected: Cell::new(TERMINAL),
             detail_box,
             footer,
             syncing: Cell::new(false),
@@ -793,11 +612,10 @@ impl ProjectWindow {
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         let ivars = this.ivars();
-        let controls = [&**ivars.toggle, &**ivars.rebuild]
-            .into_iter()
-            .chain(ivars.nav.iter().map(|item| -> &NSControl { &item.row }))
-            .chain(ivars.rail_views.iter().map(|r| -> &NSControl { &r.button }))
-            .chain([&**ivars.rail_container, &**ivars.rail_new])
+        let controls = ivars
+            .rail_views
+            .iter()
+            .map(|r| -> &NSControl { &r.button })
             .chain(ivars.footer.sync.iter().map(|b| -> &NSControl { b }));
         for control in controls {
             unsafe { control.setTarget(Some(&this)) };
@@ -806,28 +624,34 @@ impl ProjectWindow {
             .window
             .setDelegate(Some(ProtocolObject::from_ref(&*this)));
         this.watch(None);
-        this.select(SESSIONS);
+        this.select(TERMINAL);
         this.apply_state();
         this.apply_badges();
         this.apply_footer();
-        ivars.window.setContentMinSize(NSSize::new(660.0, 360.0));
-        ivars.window.setContentMaxSize(NSSize::new(660.0, f64::MAX));
+        ivars.window.setContentMinSize(NSSize::new(WIDTH, 360.0));
+        ivars.window.setContentMaxSize(NSSize::new(WIDTH, f64::MAX));
         this
     }
 
     fn select(&self, index: usize) {
         let ivars = self.ivars();
-        ivars.selected.set(index);
-        for (i, item) in ivars.nav.iter().enumerate() {
-            let on = i == index;
-            item.row.set_selected(on);
-            let color = hex(if on { ACC.into() } else { DIM });
-            item.icon.setContentTintColor(Some(&color));
-        }
+        let animate = ivars.selected.replace(index) != index && !ivars.rail_mark.isHidden();
         for (i, item) in ivars.rail_views.iter().enumerate() {
-            item.button.set_selected(i == index);
-            item.icon
-                .setContentTintColor(Some(&hex(if i == index { ACC.into() } else { DIM })));
+            let on = i == index;
+            item.button
+                .setContentTintColor(Some(&hex(if on { ACC.into() } else { DIM })));
+            unsafe {
+                item.button
+                    .setAccessibilityValue(Some(&NSNumber::new_i32(i32::from(on))))
+            };
+        }
+        ivars.rail_mark.setHidden(index == HISTORY);
+        if index != HISTORY {
+            if animate {
+                slide(&ivars.rail_mark, rail_frame(index));
+            } else {
+                ivars.rail_mark.setFrame(rail_frame(index));
+            }
         }
         self.show_selected_view();
         let repo_read = matches!(*ivars.repo.borrow(), Some(Some(_)));
@@ -1062,37 +886,14 @@ impl ProjectWindow {
             Some(Some(repo)) => repo.changes.len(),
             _ => 0,
         };
-        let tasks = ivars.tasks.borrow();
-        let counts = tree::badges(
-            changes,
-            ivars.sessions.borrow().as_ref(),
-            tasks.as_deref().unwrap_or_default(),
-        );
+        let counts = tree::badges(changes, ivars.sessions.borrow().as_ref());
         let above_zero = |n: usize| (n > 0).then_some(n);
-        let sidebar = [
+        for (i, count) in [
             (CHANGES, above_zero(counts.changes)),
-            (SESSIONS, above_zero(counts.sessions)),
-            (TASKS, above_zero(counts.tasks)),
-        ];
-        let rail = [
-            (CHANGES, above_zero(counts.changes)),
-            (SESSIONS, above_zero(counts.sessions)),
-            (TASKS, above_zero(counts.tasks_not_started)),
-        ];
-        for (i, count) in sidebar {
-            if let Some(badge) = &ivars.nav[i].badge {
-                badge.set(count);
-            }
+            (TERMINAL, above_zero(counts.running)),
+        ] {
+            set_badge(&ivars.rail_views[i], count);
         }
-        for (i, count) in rail {
-            if let Some(badge) = &ivars.rail_views[i].badge {
-                badge.set(count);
-            }
-        }
-        let tip = format!("Sessions ({})", counts.sessions);
-        ivars.rail_views[SESSIONS]
-            .button
-            .setToolTip(Some(&NSString::from_str(&tip)));
         self.apply_port_badges();
     }
 
@@ -1100,32 +901,22 @@ impl ProjectWindow {
         let ivars = self.ivars();
         let body = ports_body(ivars.ports.borrow().as_ref(), &ivars.project.path);
         let counts = port_counts(&body).filter(|&(_, total)| total > 0);
-        let any = counts.is_some_and(|(listening, _)| listening > 0);
-        if let Some(badge) = &ivars.nav[PORTS].badge {
-            let (color, fill) = if any {
-                (Rgba::from(GREEN), hex(Rgba(GREEN, 0.22)))
+        let item = &ivars.rail_views[PORTS];
+        if let Some(badge) = &item.badge {
+            if counts.is_some_and(|(listening, _)| listening > 0) {
+                badge.set_colors(BADGE_GREEN_INK, hex(GREEN));
             } else {
-                (DIM, hex(BUTTON_FILL))
-            };
-            badge.set_colors(color, fill);
-            badge.set_text(counts.map(|(l, t)| format!("{l}/{t}")).as_deref());
+                badge.set_colors(INK, hex(BADGE_GRAY));
+            }
         }
-        if let Some(badge) = &ivars.rail_views[PORTS].badge {
-            let (color, fill) = if any {
-                (WHITE, hex(GREEN))
-            } else {
-                (INK, hex(BADGE_GRAY))
-            };
-            badge.set_colors(color, fill);
-            badge.set(counts.map(|(listening, _)| listening));
-        }
-        let tip = match counts {
+        set_badge(item, counts.map(|(listening, _)| listening));
+        let label = match counts {
             Some((listening, total)) => format!("Ports: {listening} of {total} listening"),
             None => "Ports".to_string(),
         };
-        ivars.rail_views[PORTS]
-            .button
-            .setToolTip(Some(&NSString::from_str(&tip)));
+        let label = NSString::from_str(&label);
+        item.button.setToolTip(Some(&label));
+        item.button.setAccessibilityLabel(Some(&label));
     }
 
     fn apply_footer(&self) {
@@ -1137,40 +928,27 @@ impl ProjectWindow {
             _ => None,
         };
         let label = branch.and_then(|b| b.name.as_ref().or(b.head.as_ref()));
-        let label = label.map_or(String::new(), |name| format!("⎇ {name}"));
-        footer.branch.setStringValue(&NSString::from_str(&label));
+        footer
+            .branch
+            .setStringValue(&NSString::from_str(label.map_or("", String::as_str)));
         footer.branch.setHidden(branch.is_none());
+        footer.branch_icon.setHidden(branch.is_none());
         let syncing = ivars.syncing.get();
         let tracking = branch.is_some_and(|b| b.name.is_some() && b.upstream.is_some());
         if let Some(branch) = branch {
-            let [pull, push, fetch] = branch.tips();
+            let [pull, push] = branch.tips();
             footer.sync[0].set_count(branch.behind, &pull);
             footer.sync[1].set_count(branch.ahead, &push);
-            footer.sync[2].set_count(0, &fetch);
         }
-        for (i, button) in footer.sync.iter().enumerate() {
+        for button in &footer.sync {
             button.setHidden(branch.is_none());
-            button.set_enabled(!syncing && (i == 2 || tracking));
+            button.set_enabled(!syncing && tracking);
         }
         if syncing {
             unsafe { footer.spinner.startAnimation(None) };
         } else {
             unsafe { footer.spinner.stopAnimation(None) };
         }
-        let tasks = ivars.tasks.borrow();
-        let running = claude_running(
-            ivars.sessions.borrow().as_ref(),
-            tasks.as_deref().unwrap_or_default(),
-        );
-        footer
-            .claude_dot
-            .set_fill(if running { GREEN.into() } else { DIM });
-        let word = if running {
-            "claude running"
-        } else {
-            "claude not running"
-        };
-        footer.claude.setStringValue(&NSString::from_str(word));
     }
 
     // The only place Lookout talks to a remote, and only after a click.
@@ -1227,35 +1005,13 @@ impl ProjectWindow {
 
     fn apply_state(&self) {
         let ivars = self.ivars();
-        let state = ivars.state.borrow();
-        let doing = ivars.doing.get();
-        let (color, line) = match (doing, state.as_ref()) {
-            (Some(doing), _) => (Rgba::from(AMBER), doing.to_string()),
-            (None, Some(s @ State::Running { .. })) => (GREEN.into(), s.line()),
-            (None, Some(s)) => (RED.into(), s.line()),
-            (None, None) => (DIM, "reading…".to_string()),
+        let (color, label) = match (ivars.doing.get(), ivars.state.borrow().as_ref()) {
+            (Some(doing), _) => (AMBER, doing.trim_end_matches('…').to_string()),
+            (None, Some(State::Running { .. })) => (GREEN, "running".to_string()),
+            (None, Some(_)) => (RED, "stopped".to_string()),
+            (None, None) => (GRAY, "reading".to_string()),
         };
-        ivars.dot.set_fill(color);
-        ivars.rail_dot.set_fill(color);
-        let up = matches!(state.as_ref(), Some(State::Running { .. }));
-        let tip = if up {
-            "Container running · open sidebar"
-        } else {
-            "Container stopped · open sidebar"
-        };
-        ivars
-            .rail_container
-            .setToolTip(Some(&NSString::from_str(tip)));
-        ivars.line.setStringValue(&NSString::from_str(&line));
-        let idle = doing.is_none();
-        if let Some(state) = state.as_ref() {
-            let toggle = state.toggle();
-            ivars.toggle.set_symbol(toggle.symbol(), toggle.tip());
-        }
-        ivars.toggle.set_enabled(idle && state.is_some());
-        ivars
-            .rebuild
-            .set_enabled(idle && state.as_ref().is_some_and(State::can_rebuild));
+        ivars.status.set(color, &label);
     }
 
     fn show_error(&self, text: Option<&str>) {
@@ -1321,41 +1077,47 @@ impl ProjectWindow {
     fn show_selected_view(&self) {
         let ivars = self.ivars();
         let index = ivars.selected.get();
-        let (name, _) = VIEWS[index];
         let running = matches!(*ivars.state.borrow(), Some(State::Running { .. }));
         let sessions = ivars.sessions.borrow();
         let tasks = ivars.tasks.borrow();
         let path = &ivars.project.path;
-        let new_terminal =
-            name == "Sessions" && running && matches!(&*sessions, Some(Sessions::List(_)));
-        if ivars.rail_new.isHidden() == new_terminal {
-            ivars.rail_new.setHidden(!new_terminal);
-            swap(&ivars.rail_new_shown, &ivars.rail_new_hidden, new_terminal);
-        }
-        if index == FILES || index == CHANGES {
-            return self.show_files(index == CHANGES);
-        }
-        if index == HISTORY {
-            return self.show_history();
-        }
-        let button = match name {
-            "Sessions" if new_terminal => Some(("+ New terminal", sel!(newTerminal:))),
-            "Tasks" if path.join(TASKS_FILE).is_file() => {
-                Some(("Edit tasks.toml", sel!(editTasks:)))
+        match index {
+            FILES | CHANGES => return self.show_files(index == CHANGES),
+            HISTORY => return self.show_history(),
+            PORTS => {
+                let body = ports_body(ivars.ports.borrow().as_ref(), path);
+                return self.show_list("Ports", None, body);
             }
-            _ => None,
+            _ => {}
+        }
+        let new_terminal = running && matches!(&*sessions, Some(Sessions::List(_)));
+        let button = if new_terminal {
+            Some(("+ New terminal", sel!(newTerminal:)))
+        } else {
+            path.join(TASKS_FILE)
+                .is_file()
+                .then_some(("Edit tasks.toml", sel!(editTasks:)))
         };
-        let body = match name {
-            "Sessions" => sessions_body(
-                running,
-                sessions.as_ref(),
-                tasks.as_deref().unwrap_or_default(),
-                |name| terminal_open(path, name),
-            ),
-            "Tasks" => tasks_body(running, sessions.as_ref(), &tasks),
-            _ => ports_body(ivars.ports.borrow().as_ref(), path),
+        let task_rows = tasks_body(running, sessions.as_ref(), &tasks);
+        let session_rows = sessions_body(
+            running,
+            sessions.as_ref(),
+            tasks.as_deref().unwrap_or_default(),
+            |name| terminal_open(path, name),
+        );
+        // Until V2-M6 splits them, a task's session is listed only once, as its task.
+        let body = match (task_rows, session_rows) {
+            (Body::Rows(mut rows), Body::Rows(more)) => {
+                let more: Vec<_> = more
+                    .into_iter()
+                    .filter(|s| !rows.iter().any(|t| t.name == s.name))
+                    .collect();
+                rows.extend(more);
+                Body::Rows(rows)
+            }
+            (rows @ Body::Rows(_), _) | (_, rows) => rows,
         };
-        self.show_list(name, button, body);
+        self.show_list("Terminal", button, body);
     }
 
     fn show_list(&self, name: &'static str, button: Option<Button>, body: Body) {
@@ -1370,7 +1132,7 @@ impl ProjectWindow {
         ivars.file_list.take();
         ivars.history.take();
         let note = match (name, &body) {
-            ("Tasks", Body::Rows(_)) => Some(TASKS_NOTE),
+            ("Terminal", Body::Rows(_)) => Some(TERMINAL_NOTE),
             ("Ports", Body::Ports(_)) => Some(PORTS_NOTE),
             _ => None,
         };
@@ -1493,6 +1255,22 @@ impl ProjectWindow {
         fill(&list, &ivars.detail_box);
         *ivars.list.borrow_mut() = Some(list);
     }
+}
+
+fn rail_frame(index: usize) -> NSRect {
+    let top = RAIL_GAP + index as f64 * (RAIL_BUTTON + RAIL_GAP);
+    NSRect::new(
+        NSPoint::new(RAIL_GAP, top),
+        NSSize::new(RAIL_BUTTON, RAIL_BUTTON),
+    )
+}
+
+fn set_badge(item: &RailItem, count: Option<usize>) {
+    if let Some(badge) = &item.badge {
+        badge.set(count);
+    }
+    let text = NSString::from_str(&count.map_or(String::new(), |n| n.to_string()));
+    item.button.setAccessibilityValueDescription(Some(&text));
 }
 
 fn port_url(port: isize) -> String {
