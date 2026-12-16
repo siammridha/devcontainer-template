@@ -94,25 +94,17 @@ pub fn parse_branch(out: &str) -> Branch {
 }
 
 impl Branch {
-    /// Tooltips for Pull, Push and Fetch, in that order.
-    pub fn tips(&self) -> [String; 3] {
+    /// Tooltips for Pull and Push, in that order.
+    pub fn tips(&self) -> [String; 2] {
         let plural = |n: u32| if n == 1 { "commit" } else { "commits" };
-        let remote = self
-            .upstream
-            .as_deref()
-            .and_then(|u| u.split_once('/'))
-            .map_or("origin", |(remote, _)| remote);
-        let fetch = format!("Fetch from {remote}");
         match (&self.name, &self.upstream) {
             (Some(_), Some(up)) => [
                 format!("Pull {} {} from {up}", self.behind, plural(self.behind)),
                 format!("Push {} {} to {up}", self.ahead, plural(self.ahead)),
-                fetch,
             ],
             _ => [
                 "No upstream branch".to_string(),
                 "No upstream branch".to_string(),
-                fetch,
             ],
         }
     }
@@ -691,7 +683,6 @@ mod tests {
             [
                 "Pull 3 commits from origin/main".to_string(),
                 "Push 1 commit to origin/main".to_string(),
-                "Fetch from origin".to_string(),
             ]
         );
         let alone = Branch {
@@ -703,7 +694,6 @@ mod tests {
             [
                 "No upstream branch".to_string(),
                 "No upstream branch".to_string(),
-                "Fetch from origin".to_string(),
             ]
         );
         let detached = Branch {
@@ -711,7 +701,6 @@ mod tests {
             ..Branch::default()
         };
         assert_eq!(detached.tips()[0], "No upstream branch");
-        assert_eq!(detached.tips()[2], "Fetch from upstream");
     }
 
     #[test]

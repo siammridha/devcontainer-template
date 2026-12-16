@@ -199,7 +199,6 @@ pub fn first_parent(project: &Path, hash: &str) -> Result<Option<String>, String
 pub enum Sync {
     Pull,
     Push,
-    Fetch,
 }
 
 /// The only place Lookout contacts a remote, and only from a click.
@@ -207,7 +206,6 @@ pub fn sync(project: &Path, what: Sync) -> Result<(), String> {
     let command = match what {
         Sync::Pull => "pull",
         Sync::Push => "push",
-        Sync::Fetch => "fetch",
     };
     let out = git(project, &[command]).run();
     if out.ok {
@@ -630,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_pulls_pushes_and_fetches_with_a_local_origin() {
+    fn sync_pulls_and_pushes_with_a_local_origin() {
         let root = tempfile::tempdir().unwrap();
         let (mine, theirs) = (root.path().join("mine"), root.path().join("theirs"));
         let origin = root.path().join("origin.git");
@@ -653,7 +651,7 @@ mod tests {
 
         let branch = |dir: &Path| git::read(dir, false).unwrap().unwrap().branch;
         assert_eq!(branch(&mine).behind, 0);
-        sync(&mine, Sync::Fetch).unwrap();
+        run(&mine, &["fetch", "-q"]);
         assert_eq!(branch(&mine).behind, 1);
         sync(&mine, Sync::Pull).unwrap();
         assert_eq!(branch(&mine).behind, 0);

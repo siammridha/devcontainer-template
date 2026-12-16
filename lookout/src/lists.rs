@@ -88,13 +88,6 @@ pub fn shown_command<'a>(name: &str, tasks: &'a [Task]) -> &'a str {
     task(name, tasks).map_or("$SHELL -l", |t| t.cmd.as_str())
 }
 
-pub fn claude_running(sessions: Option<&Sessions>, tasks: &[Task]) -> bool {
-    let Some(Sessions::List(list)) = sessions else {
-        return false;
-    };
-    list.iter().any(|s| !s.exited && is_claude(&s.name, tasks))
-}
-
 pub fn is_claude(name: &str, tasks: &[Task]) -> bool {
     name == "claude" || shown_command(name, tasks).split_whitespace().next() == Some("claude")
 }
@@ -397,14 +390,11 @@ mod tests {
     }
 
     #[test]
-    fn claude_runs_in_a_live_session_named_claude_or_started_by_a_claude_task() {
-        assert!(claude_running(Some(&live(&[("claude", false)])), &[]));
-        assert!(!claude_running(Some(&live(&[("claude", true)])), &[]));
-        assert!(!claude_running(Some(&live(&[("shell-1", false)])), &[]));
+    fn claude_is_a_session_named_claude_or_started_by_a_claude_task() {
+        assert!(is_claude("claude", &[]));
+        assert!(!is_claude("shell-1", &[]));
         let ai = [task("ai", "claude --resume", "sparkle")];
-        assert!(claude_running(Some(&live(&[("ai", false)])), &ai));
-        assert!(!claude_running(Some(&Sessions::NoAbduco), &ai));
-        assert!(!claude_running(None, &ai));
+        assert!(is_claude("ai", &ai));
     }
 
     #[test]

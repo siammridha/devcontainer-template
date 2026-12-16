@@ -222,7 +222,7 @@ Parts with no user yet carry `#[allow(dead_code)]` naming the milestone that fir
 
 **Dependencies.** V2-M0.
 
-### V2-M2 · Project window shell
+### V2-M2 · Project window shell (done)
 
 **Objective.** The new project window frame: no sidebar, a glass rail, the name and status in the content area, a fixed width and a short footer.
 
@@ -251,6 +251,8 @@ Parts with no user yet carry `#[allow(dead_code)]` naming the milestone that fir
 **Ownership.** The project window owns the rail and its badge counts; the selected section's view is owned by the window and dropped when another is picked.
 
 **Dependencies.** V2-M1.
+
+**Built.** The Terminal icon is the spike's `terminal.fill`. History has no rail button; View > History (⌘2) shows it until V2-M5. Until V2-M6 the Terminal section lists the tasks, then the other sessions. Fetch is gone from the footer and from `history.rs`. The Ports badge hides only when there is no `appPort`.
 
 ### V2-M3 · Toolbar and Customize Toolbar
 

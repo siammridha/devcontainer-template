@@ -34,6 +34,8 @@ use projects_window::ProjectsWindow;
 use terminal_window::{Key, TerminalWindow};
 
 const LIST_FOLDER_KEY: &str = "ProjectListFolder";
+// Tags the Window menu's separator that the window list follows.
+const WINDOW_LIST: isize = 1;
 
 #[derive(Default)]
 struct State {
@@ -459,11 +461,10 @@ pub fn choose_folder(mtm: MainThreadMarker, prompt: &str) -> Option<PathBuf> {
 
 fn list_windows(mtm: MainThreadMarker, menu: &NSMenu) {
     // AppKit adds a hidden "Close All" item, so the list's start can't be a fixed count.
-    let projects = unsafe { menu.indexOfItemWithTarget_andAction(None, Some(sel!(showProjects:))) };
-    if projects < 0 {
+    let Some(anchor) = menu.itemWithTag(WINDOW_LIST) else {
         return;
-    }
-    let list_start = projects + 1;
+    };
+    let list_start = menu.indexOfItem(&anchor) + 1;
     while menu.numberOfItems() > list_start {
         menu.removeItemAtIndex(list_start);
     }
@@ -486,11 +487,8 @@ fn list_windows(mtm: MainThreadMarker, menu: &NSMenu) {
             )
             .collect()
     });
-    if windows.is_empty() {
-        return;
-    }
+    anchor.setHidden(windows.is_empty());
     windows.sort_by_key(|(_, w)| w.title().to_string());
-    menu.addItem(&NSMenuItem::separatorItem(mtm));
     for (path, window) in windows {
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -513,7 +511,6 @@ fn list_windows(mtm: MainThreadMarker, menu: &NSMenu) {
 fn main_menu(mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
     let bar = NSMenu::new(mtm);
     let mut window_menu = None;
-    let projects = ("Projects…", "⇧0", Some(sel!(showProjects:)));
     for (title, items) in [
         (
             "Lookout",
@@ -524,7 +521,6 @@ fn main_menu(mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
                     Some(sel!(orderFrontStandardAboutPanel:)),
                 ),
                 ("", "", None),
-                projects,
                 (
                     "Change Project List Location…",
                     "",
@@ -538,7 +534,7 @@ fn main_menu(mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
             "File",
             &[
                 ("Open Project…", "o", Some(sel!(openProjectFolder:))),
-                projects,
+                ("Projects…", "⇧0", Some(sel!(showProjects:))),
             ][..],
         ),
         (
@@ -564,7 +560,6 @@ fn main_menu(mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
                 ("Minimize", "m", Some(sel!(performMiniaturize:))),
                 ("Close", "w", Some(sel!(performClose:))),
                 ("", "", None),
-                projects,
             ][..],
         ),
     ] {
@@ -596,6 +591,9 @@ fn main_menu(mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
         holder.setSubmenu(Some(&menu));
         bar.addItem(&holder);
         if title == "Window" {
+            if let Some(last) = menu.itemArray().lastObject() {
+                last.setTag(WINDOW_LIST);
+            }
             window_menu = Some(menu);
         }
     }

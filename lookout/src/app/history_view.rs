@@ -1049,7 +1049,7 @@ fn scroll_view(mtm: MainThreadMarker, top: f64, bottom: f64) -> Retained<NSScrol
     scroll
 }
 
-/// `target` gets `clickCommitFile:` from the details and the sidebar button's action.
+/// `target` gets `clickCommitFile:` from the details.
 pub fn build(
     mtm: MainThreadMarker,
     project: &Path,
