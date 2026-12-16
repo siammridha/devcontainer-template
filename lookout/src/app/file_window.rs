@@ -35,8 +35,8 @@ use super::in_background;
 use super::list_view::empty_view;
 use super::style::{
     ACC, ADD_BG, CODE_BG, CODE_SEL, DEL_BG, DIM, FlatButton, GREEN, HATCH, INK, Kind, LINE,
-    LINE_NO, Panel, RED, SEG_SELECTED, SEG_TRACK, WIN, add, at_most, dress, eq, fill, fill_width,
-    height_of, hex, hex_alpha, panel, shrinks, text, track_hover,
+    LINE_NO, Panel, RED, Rgba, SEG_SELECTED, SEG_TRACK, WIN, add, at_most, dress, eq, fill,
+    fill_width, height_of, hex, panel, shrinks, text, track_hover,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -350,7 +350,7 @@ fn text_top() -> f64 {
     (ROW_HEIGHT - (font.ascender() - font.descender() + font.leading())) / 2.0
 }
 
-fn fill_rect(x: f64, width: f64, color: u32) {
+fn fill_rect(x: f64, width: f64, color: impl Into<Rgba>) {
     hex(color).setFill();
     NSBezierPath::fillRect(NSRect::new(
         NSPoint::new(x, 0.0),
@@ -368,7 +368,7 @@ fn centered(value: &NSAttributedString, x: f64, width: f64) {
     value.drawAtPoint(NSPoint::new(x + (width - w) / 2.0, text_top()));
 }
 
-fn line_fill(kind: LineKind) -> Option<u32> {
+fn line_fill(kind: LineKind) -> Option<Rgba> {
     match kind {
         LineKind::Same => None,
         LineKind::Add => Some(ADD_BG),
@@ -697,7 +697,7 @@ define_class!(
             let shadow = NSShadow::new();
             shadow.setShadowOffset(NSSize::new(0.0, -1.0));
             shadow.setShadowBlurRadius(2.0);
-            shadow.setShadowColor(Some(&hex_alpha(0x000000, 0.2)));
+            shadow.setShadowColor(Some(&hex(Rgba(0x000000, 0.2))));
             shadow.set();
             hex(SEG_SELECTED).setFill();
             let b = self.bounds();

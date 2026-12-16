@@ -29,8 +29,8 @@ use lookout::tree::{FileRow, Kind};
 
 use super::style::{
     DIM, GIT_ADDED, GIT_CONFLICT, GIT_DELETED, GIT_IGNORED, GIT_MODIFIED, GIT_UNTRACKED, GREEN,
-    RED, SEL, VS_FOREGROUND, WHITE, add, at_most, dot, eq, fill_width, hex, hex_alpha, shrinks,
-    text, track_hover,
+    RED, Rgba, SEL, VS_FOREGROUND, WHITE, add, at_most, dot, eq, fill_width, hex, shrinks, text,
+    track_hover,
 };
 use super::{in_background, list_view};
 
@@ -122,7 +122,7 @@ define_class!(
             let fill = if self.ivars().selected {
                 hex(SEL)
             } else if self.ivars().hover.get() {
-                hex_alpha(WHITE, 0.06)
+                hex(Rgba(WHITE, 0.06))
             } else {
                 return;
             };

@@ -1,48 +1,67 @@
 use std::cell::{Cell, RefCell};
 
+use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObjectProtocol, Sel};
+use objc2::runtime::{AnyObject, Bool, NSObjectProtocol, Sel};
 use objc2::{
     AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
     msg_send, sel,
 };
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSControl, NSEvent, NSFont,
-    NSFontWeightSemibold, NSGradient, NSImage, NSImageScaling, NSImageSymbolConfiguration,
+    NSAccessibility, NSAccessibilityGroupRole, NSAccessibilityRadioButtonRole,
+    NSAccessibilityRadioGroupRole, NSAccessibilityStaticTextRole, NSAnimationContext,
+    NSAutoresizingMaskOptions, NSBezelStyle, NSBezierPath, NSButton, NSCellImagePosition, NSColor,
+    NSControl, NSControlBorderShape, NSControlSize, NSEvent, NSFont, NSFontAttributeName,
+    NSFontWeightBold, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGlassEffectView,
+    NSGlassEffectViewStyle, NSGradient, NSImage, NSImageScaling, NSImageSymbolConfiguration,
     NSImageView, NSLayoutAnchor, NSLayoutConstraintOrientation, NSLineBreakMode, NSLineCapStyle,
     NSLineJoinStyle, NSMenuItem, NSTextAlignment, NSTextField, NSTrackingArea,
     NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowDidBecomeKeyNotification,
+    NSWindowDidResignKeyNotification, NSWorkspace,
 };
-use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSArray, NSAttributedString, NSCopying, NSData, NSDictionary, NSNotification,
+    NSNotificationCenter, NSNumber, NSPoint, NSRect, NSSize, NSString,
+};
+use objc2_quartz_core::CAMediaTimingFunction;
 
-pub const WIN: u32 = 0x0c0c0d;
-pub const TB: u32 = 0x18181a;
-pub const GLASS: u32 = 0x0e0e10;
-pub const LINE: u32 = 0x2a2a2e;
-pub const INK: u32 = 0xececf0;
-pub const DIM: u32 = 0x9a9aa0;
-pub const ACC: u32 = 0x0a7cff;
-pub const AMBER: u32 = 0xf0b429;
-pub const GREEN: u32 = 0x5fd07a;
-pub const RED: u32 = 0xff6b6b;
+pub const WIN: u32 = 0x161618;
+pub const TB: u32 = 0x1c1c1f;
+pub const TERM: u32 = 0x0e0e10;
+#[allow(dead_code)] // V2-M6 terminal section
+pub const TERM_INK: u32 = 0xe6e6ea;
+pub const INK: u32 = 0xf2f2f7;
+pub const SOFT: u32 = 0xebebf5;
+pub const DIM: Rgba = Rgba(SOFT, 0.62);
+pub const ACC: u32 = 0x0a84ff;
+pub const AMBER: u32 = 0xff9f0a;
+pub const GREEN: u32 = 0x30d158;
+pub const RED: u32 = 0xff453a;
+#[allow(dead_code)] // V2-M9 toasts
+pub const YELLOW: u32 = 0xffd60a;
+pub const WHITE: u32 = 0xffffff;
+pub const BADGE_DARK: u32 = 0x1d1d1f;
+#[allow(dead_code)] // V2-M2 rail badges
+pub const BADGE_GREEN_INK: u32 = 0x06210f;
+pub const GRAY: u32 = 0x787880;
+pub const BADGE_GRAY: Rgba = Rgba(GRAY, 0.6);
+pub const LINE: Rgba = Rgba(WHITE, 0.08);
+pub const HOVER: Rgba = Rgba(WHITE, 0.08);
+pub const SEL: Rgba = Rgba(WHITE, 0.14);
+pub const CODE_BG: u32 = 0x111113;
+pub const HATCH: u32 = 0x19191c;
+pub const ADD_BG: Rgba = Rgba(GREEN, 0.12);
+pub const DEL_BG: Rgba = Rgba(RED, 0.13);
+pub const CHIP: Rgba = Rgba(ACC, 0.18);
 pub const TAG_GRAY: u32 = 0x38383c;
 pub const BUTTON_FILL: u32 = 0x3a3a3e;
 pub const TILE: u32 = 0x1c1c1f;
-pub const WHITE: u32 = 0xffffff;
-pub const SEL: u32 = 0x13304f;
-pub const BADGE_GRAY: u32 = 0x4a4a4e;
-pub const BADGE_INK: u32 = 0x1d1d1f;
-pub const CODE_BG: u32 = 0x050506;
-pub const ADD_BG: u32 = 0x0f2617;
-pub const DEL_BG: u32 = 0x2c1214;
-pub const HATCH: u32 = 0x141416;
 pub const LINE_NO: u32 = 0x7a7a82;
 pub const SEG_TRACK: u32 = 0x3a3a3e;
 pub const SEG_SELECTED: u32 = 0x636366;
 pub const CODE_SEL: u32 = 0x264f78;
 pub const SIDE: u32 = 0x121214;
-pub const CHIP: u32 = 0x22324a;
 pub const LANES: [u32; 6] = [0x0a7cff, 0xe8590c, 0x2b9a4a, 0xae3ec9, 0xd6336c, 0x1098ad];
 // VS Code's dark theme gitDecoration colors.
 pub const GIT_MODIFIED: u32 = 0xe2c08d;
@@ -56,11 +75,17 @@ pub const VS_FOREGROUND: u32 = 0xcccccc;
 
 const BUTTON_ICON: f64 = 16.0;
 
-pub fn hex(rgb: u32) -> Retained<NSColor> {
-    hex_alpha(rgb, 1.0)
+#[derive(Clone, Copy, PartialEq)]
+pub struct Rgba(pub u32, pub f64);
+
+impl From<u32> for Rgba {
+    fn from(rgb: u32) -> Self {
+        Rgba(rgb, 1.0)
+    }
 }
 
-pub fn hex_alpha(rgb: u32, alpha: f64) -> Retained<NSColor> {
+pub fn hex(color: impl Into<Rgba>) -> Retained<NSColor> {
+    let Rgba(rgb, alpha) = color.into();
     let part = |shift: u32| f64::from((rgb >> shift) & 0xff) / 255.0;
     NSColor::colorWithSRGBRed_green_blue_alpha(part(16), part(8), part(0), alpha)
 }
@@ -162,7 +187,7 @@ pub fn panel(
 }
 
 impl Panel {
-    pub fn set_fill(&self, color: u32) {
+    pub fn set_fill(&self, color: impl Into<Rgba>) {
         self.set_fill_color(hex(color));
     }
 
@@ -181,8 +206,8 @@ impl Badge {
     pub fn new(
         mtm: MainThreadMarker,
         font: Retained<NSFont>,
-        color: u32,
-        fill: u32,
+        color: impl Into<Rgba>,
+        fill: impl Into<Rgba>,
         pad: f64,
     ) -> Self {
         let pill = panel(mtm, Some(hex(fill)), 7.5);
@@ -212,13 +237,13 @@ impl Badge {
         self.pill.setHidden(text.is_none());
     }
 
-    pub fn set_colors(&self, color: u32, fill: Retained<NSColor>) {
+    pub fn set_colors(&self, color: impl Into<Rgba>, fill: Retained<NSColor>) {
         self.label.setTextColor(Some(&hex(color)));
         self.pill.set_fill_color(fill);
     }
 }
 
-pub fn dot(mtm: MainThreadMarker, color: u32, diameter: f64) -> Retained<Panel> {
+pub fn dot(mtm: MainThreadMarker, color: impl Into<Rgba>, diameter: f64) -> Retained<Panel> {
     let view = panel(mtm, Some(hex(color)), diameter / 2.0);
     size(&view, diameter, diameter);
     view
@@ -256,12 +281,12 @@ define_class!(
             let bounds = self.bounds();
             match ivars.kind {
                 Kind::Plain => {
-                    let border = hex(if hover { ACC } else { LINE });
+                    let border = hex(if hover { ACC.into() } else { LINE });
                     rounded(bounds, Some(&hex(BUTTON_FILL)), Some(&border), 6.0);
                 }
                 Kind::Primary => rounded(bounds, Some(&hex(ACC)), Some(&hex(ACC)), 6.0),
                 Kind::Icon(_) if hover => {
-                    rounded(bounds, Some(&hex_alpha(WHITE, 0.1)), None, 6.0);
+                    rounded(bounds, Some(&hex(Rgba(WHITE, 0.1))), None, 6.0);
                 }
                 Kind::Icon(_) => {}
                 Kind::Chip => rounded(bounds, Some(&hex(CHIP)), None, 4.0),
@@ -465,12 +490,12 @@ impl FlatButton {
         let lit = hover && self.isEnabled();
         match (ivars.kind, &ivars.icon) {
             (Kind::Icon(_), Some(icon)) => {
-                icon.setContentTintColor(Some(&hex(if lit { INK } else { DIM })));
+                icon.setContentTintColor(Some(&hex(if lit { INK.into() } else { DIM })));
             }
             (Kind::Sync(_), Some(icon)) => {
                 let color = hex(match (ivars.hot.get(), lit) {
-                    (true, _) => ACC,
-                    (false, true) => INK,
+                    (true, _) => ACC.into(),
+                    (false, true) => INK.into(),
                     (false, false) => DIM,
                 });
                 icon.setContentTintColor(Some(&color));
@@ -519,6 +544,7 @@ pub struct RowIvars {
     hover_alpha: f64,
     radius: f64,
     double: Option<Sel>,
+    menu: Option<Sel>,
 }
 
 define_class!(
@@ -538,9 +564,9 @@ define_class!(
         fn draw_rect(&self, _dirty: NSRect) {
             let ivars = self.ivars();
             let fill = if ivars.selected.get() {
-                Some(hex_alpha(ACC, 0.3))
+                Some(hex(Rgba(ACC, 0.3)))
             } else if ivars.hover.get() {
-                Some(hex_alpha(WHITE, ivars.hover_alpha))
+                Some(hex(Rgba(WHITE, ivars.hover_alpha)))
             } else {
                 None
             };
@@ -553,7 +579,8 @@ define_class!(
         fn hit_test(&self, point: NSPoint) -> *mut NSView {
             let hit: *mut NSView = unsafe { msg_send![super(self), hitTest: point] };
             if let Some(view) = unsafe { hit.as_ref() }
-                && view.isKindOfClass(FlatButton::class())
+                && (view.isKindOfClass(FlatButton::class())
+                    || view.isKindOfClass(GlassButton::class()))
             {
                 return hit;
             }
@@ -586,6 +613,11 @@ define_class!(
             self.send(action);
         }
 
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, _event: &NSEvent) {
+            self.send(self.ivars().menu);
+        }
+
         #[unsafe(method(lookoutPress))]
         fn lookout_press(&self) {
             self.send(self.ivars().double.or(self.action()));
@@ -616,7 +648,9 @@ define_class!(
 
         #[unsafe(method_id(accessibilityLabel))]
         fn accessibility_label(&self) -> Option<Retained<NSString>> {
-            ax_label(self)
+            let own: Option<Retained<NSString>> =
+                unsafe { msg_send![super(self), accessibilityLabel] };
+            own.or_else(|| ax_label(self))
         }
 
         #[unsafe(method_id(accessibilityValue))]
@@ -654,6 +688,7 @@ impl RowControl {
         radius: f64,
         click: Option<Sel>,
         double: Option<Sel>,
+        menu: Option<Sel>,
         tag: usize,
         target: Option<&AnyObject>,
     ) -> Retained<Self> {
@@ -663,6 +698,7 @@ impl RowControl {
             hover_alpha,
             radius,
             double,
+            menu,
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         unsafe {
@@ -865,7 +901,7 @@ pub fn text(
     mtm: MainThreadMarker,
     value: &str,
     font: Retained<NSFont>,
-    color: u32,
+    color: impl Into<Rgba>,
 ) -> Retained<NSTextField> {
     let label = NSTextField::labelWithString(&NSString::from_str(value), mtm);
     label.setFont(Some(&font));
@@ -906,7 +942,7 @@ fn ax_badge(view: &NSView) -> Option<Retained<NSString>> {
 pub fn symbol_view(
     mtm: MainThreadMarker,
     symbol: &str,
-    color: u32,
+    color: impl Into<Rgba>,
     point: f64,
     side: f64,
 ) -> Retained<NSImageView> {
@@ -940,4 +976,688 @@ pub fn icon(symbol: &str, description: &str) -> Retained<NSImage> {
         Some(&NSString::from_str(description)),
     )
     .unwrap_or_default()
+}
+
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // V2-M6 Edit tasks.toml button
+pub enum Icon<'a> {
+    Symbol(&'a str),
+    Claude,
+}
+
+// claude.svg is the Claude mark from Bootstrap Icons (MIT), filled with the Claude color.
+fn claude_logo() -> Retained<NSImage> {
+    let data = NSData::with_bytes(include_bytes!("claude.svg"));
+    NSImage::initWithData(NSImage::alloc(), &data).expect("claude.svg is a valid SVG")
+}
+
+// Glass bezels ignore contentTintColor, so a color goes into the symbol itself; without one it is a template.
+fn icon_source(source: Icon, color: Option<u32>) -> Retained<NSImage> {
+    let Icon::Symbol(name) = source else {
+        let logo = claude_logo();
+        logo.setTemplate(color.is_none());
+        return logo;
+    };
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str(name),
+        None,
+    )
+    .unwrap_or_else(|| icon("questionmark.square.dashed", name));
+    let mut config = NSImageSymbolConfiguration::configurationWithPointSize_weight(
+        NSFont::systemFontSize(),
+        unsafe { NSFontWeightBold },
+    );
+    // A palette set on its own drops the bold weight, so the two are merged.
+    if let Some(color) = color {
+        let palette =
+            NSImageSymbolConfiguration::configurationWithPaletteColors(&NSArray::from_slice(&[
+                &*hex(color),
+            ]));
+        config = config.configurationByApplyingConfiguration(&palette);
+    }
+    let image = image.imageWithSymbolConfiguration(&config).unwrap_or(image);
+    image.setTemplate(color.is_none());
+    image
+}
+
+pub fn icon_image(icon: Icon, color: Option<u32>, side: f64) -> Retained<NSImage> {
+    let name = match icon {
+        Icon::Symbol(name) => name,
+        Icon::Claude => "Claude logo",
+    };
+    fit_icon(icon_source(icon, color), side, name)
+}
+
+// AppKit draws a symbol at its own point size and ignores setSize, so the symbol is redrawn into a plain image whose shorter side is `side`.
+fn fit_icon(image: Retained<NSImage>, side: f64, name: &str) -> Retained<NSImage> {
+    let template = image.isTemplate();
+    let native = image.size();
+    let point = NSFont::systemFontSize() * side / native.width.min(native.height);
+    let config = image
+        .symbolConfiguration()
+        .configurationByApplyingConfiguration(
+            &NSImageSymbolConfiguration::configurationWithPointSize_weight(point, unsafe {
+                NSFontWeightBold
+            }),
+        );
+    let image = image.imageWithSymbolConfiguration(&config).unwrap_or(image);
+    let own = image.size();
+    let scale = side / own.width.min(own.height);
+    let size = NSSize::new((own.width * scale).round(), (own.height * scale).round());
+    let draw = RcBlock::new(move |to: NSRect| {
+        let fit = (to.size.width / own.width).min(to.size.height / own.height);
+        let (w, h) = (own.width * fit, own.height * fit);
+        image.drawInRect(NSRect::new(
+            NSPoint::new((to.size.width - w) / 2.0, (to.size.height - h) / 2.0),
+            NSSize::new(w, h),
+        ));
+        Bool::YES
+    });
+    let fitted = NSImage::imageWithSize_flipped_drawingHandler(size, false, &draw);
+    fitted.setTemplate(template);
+    fitted.setAccessibilityDescription(Some(&NSString::from_str(name)));
+    fitted
+}
+
+#[allow(dead_code)] // V2-M2 status dot
+pub fn glass(mtm: MainThreadMarker, radius: f64) -> (Retained<NSGlassEffectView>, Retained<Panel>) {
+    let view = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::ZERO);
+    view.setTranslatesAutoresizingMaskIntoConstraints(false);
+    view.setStyle(NSGlassEffectViewStyle::Clear);
+    view.setCornerRadius(radius);
+    let content = panel(mtm, None, 0.0);
+    content.setTranslatesAutoresizingMaskIntoConstraints(false);
+    view.setContentView(Some(&content));
+    fill(&content, &view);
+    (view, content)
+}
+
+#[allow(dead_code)] // V2-M8 diff segment
+fn animator(view: &NSView) -> Retained<NSView> {
+    unsafe { msg_send![view, animator] }
+}
+
+#[allow(dead_code)] // V2-M8 diff segment
+fn animate(duration: f64, curve: [f32; 4], changes: impl FnOnce()) {
+    NSAnimationContext::beginGrouping();
+    let context = NSAnimationContext::currentContext();
+    context.setDuration(duration);
+    context.setTimingFunction(Some(&CAMediaTimingFunction::functionWithControlPoints(
+        curve[0], curve[1], curve[2], curve[3],
+    )));
+    changes();
+    NSAnimationContext::endGrouping();
+}
+
+#[allow(dead_code)] // V2-M8 diff segment
+pub fn slide(view: &NSView, to: NSRect) {
+    if NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() {
+        view.setFrame(to);
+        return;
+    }
+    animate(0.38, [0.34, 1.3, 0.64, 1.0], || animator(view).setFrame(to));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ButtonStyle {
+    Plain,
+    Primary,
+}
+
+pub struct GlassButtonSpec<'a> {
+    pub title: Option<&'a str>,
+    pub icon: Option<(Icon<'a>, Option<u32>, f64)>,
+    pub style: ButtonStyle,
+    pub id: &'a str,
+    pub label: &'a str,
+}
+
+pub struct GlassButtonIvars {
+    active: Option<Retained<NSImage>>,
+    inactive: Option<Retained<NSImage>>,
+    title: String,
+    white: bool,
+}
+
+define_class!(
+    #[unsafe(super(NSButton, NSControl, NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LookoutGlassButton"]
+    #[ivars = GlassButtonIvars]
+    pub struct GlassButton;
+
+    impl GlassButton {
+        #[unsafe(method(viewWillMoveToWindow:))]
+        fn view_will_move_to_window(&self, window: Option<&NSWindow>) {
+            unsafe {
+                NSNotificationCenter::defaultCenter().removeObserver(self);
+                let _: () = msg_send![super(self), viewWillMoveToWindow: window];
+            }
+        }
+
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn view_did_move_to_window(&self) {
+            unsafe {
+                let _: () = msg_send![super(self), viewDidMoveToWindow];
+            }
+            let ivars = self.ivars();
+            let Some(window) = self.window().filter(|_| ivars.inactive.is_some() || ivars.white)
+            else {
+                return;
+            };
+            let center = NSNotificationCenter::defaultCenter();
+            for name in unsafe { [NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification] } {
+                unsafe {
+                    center.addObserver_selector_name_object(
+                        self,
+                        sel!(keyChanged:),
+                        Some(name),
+                        Some(&window),
+                    );
+                }
+            }
+            self.show_active(window.isKeyWindow());
+        }
+
+        #[unsafe(method(keyChanged:))]
+        fn key_changed(&self, _note: &NSNotification) {
+            if let Some(window) = self.window() {
+                self.show_active(window.isKeyWindow());
+            }
+        }
+    }
+);
+
+impl GlassButton {
+    // Colored glass and colored symbols turn gray in an inactive window, like the system's own.
+    fn show_active(&self, active: bool) {
+        let ivars = self.ivars();
+        if let (Some(color), Some(gray)) = (&ivars.active, &ivars.inactive) {
+            self.setImage(Some(if active { color } else { gray }));
+        }
+        if ivars.white {
+            white_title(self, &ivars.title, active);
+        }
+    }
+}
+
+fn white_title(button: &NSButton, title: &str, white: bool) {
+    let Some(font) = button.font().filter(|_| white) else {
+        button.setTitle(&NSString::from_str(title));
+        return;
+    };
+    let color = hex(WHITE);
+    let keys = unsafe { [NSForegroundColorAttributeName, NSFontAttributeName] };
+    let values: [&AnyObject; 2] = [&color, &font];
+    let attrs = NSDictionary::from_slices(&keys, &values);
+    let text = unsafe {
+        NSAttributedString::initWithString_attributes(
+            NSAttributedString::alloc(),
+            &NSString::from_str(title),
+            Some(&attrs),
+        )
+    };
+    button.setAttributedTitle(&text);
+}
+
+fn glass_button(
+    mtm: MainThreadMarker,
+    spec: GlassButtonSpec,
+    action: Sel,
+    tag: isize,
+    target: Option<&AnyObject>,
+) -> Retained<GlassButton> {
+    let primary = spec.style == ButtonStyle::Primary;
+    let active = spec.icon.map(|(icon, color, side)| {
+        let color = if primary { Some(WHITE) } else { color };
+        icon_image(icon, color, side)
+    });
+    let inactive = active
+        .as_ref()
+        .filter(|image| !image.isTemplate())
+        .map(|image| {
+            let gray = image.copy();
+            gray.setTemplate(true);
+            gray
+        });
+    let title = match spec.title {
+        Some(title) if primary => format!(" {title}"),
+        title => title.unwrap_or_default().to_string(),
+    };
+    let this = GlassButton::alloc(mtm).set_ivars(GlassButtonIvars {
+        active: active.clone(),
+        inactive,
+        title: title.clone(),
+        white: primary && spec.title.is_some(),
+    });
+    let button: Retained<GlassButton> =
+        unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+    button.setTranslatesAutoresizingMaskIntoConstraints(false);
+    button.setBezelStyle(NSBezelStyle::Glass);
+    button.setBorderShape(NSControlBorderShape::Capsule);
+    button.setTitle(&NSString::from_str(&title));
+    if let Some(image) = &active {
+        button.setImage(Some(image));
+        button.setImagePosition(if spec.title.is_some() {
+            NSCellImagePosition::ImageLeading
+        } else {
+            NSCellImagePosition::ImageOnly
+        });
+        button.setImageScaling(NSImageScaling::ScaleNone);
+    }
+    if primary {
+        button.setBezelColor(Some(&hex(ACC)));
+        white_title(&button, &title, true);
+    }
+    unsafe {
+        button.setTarget(target);
+        button.setAction(Some(action));
+    }
+    button.setTag(tag);
+    button.setAccessibilityIdentifier(Some(&NSString::from_str(spec.id)));
+    button.setAccessibilityLabel(Some(&NSString::from_str(spec.label)));
+    button
+}
+
+pub fn glass_text_button(
+    mtm: MainThreadMarker,
+    spec: GlassButtonSpec,
+    action: Sel,
+    tag: isize,
+    target: Option<&AnyObject>,
+) -> Retained<GlassButton> {
+    let button = glass_button(mtm, spec, action, tag, target);
+    button.setControlSize(NSControlSize::Large);
+    button.sizeToFit();
+    size(&button, button.frame().size.width, 36.0);
+    button
+}
+
+#[allow(dead_code)] // V2-M6 Edit tasks.toml button
+pub fn glass_icon_button(
+    mtm: MainThreadMarker,
+    spec: GlassButtonSpec,
+    action: Sel,
+    tag: isize,
+    target: Option<&AnyObject>,
+) -> Retained<GlassButton> {
+    let tip = NSString::from_str(spec.label);
+    let button = glass_button(mtm, spec, action, tag, target);
+    button.setControlSize(NSControlSize::ExtraLarge);
+    button.setToolTip(Some(&tip));
+    size(&button, 36.0, 36.0);
+    button
+}
+
+#[allow(dead_code)] // V2-M7 Files bar
+pub struct GroupItem<'a> {
+    pub icon: Icon<'a>,
+    pub side: f64,
+    pub label: &'a str,
+    pub id: &'a str,
+    pub tag: isize,
+}
+
+#[allow(dead_code)] // V2-M7 Files bar
+pub fn glass_icon_group(
+    mtm: MainThreadMarker,
+    items: &[GroupItem],
+    action: Sel,
+    target: Option<&AnyObject>,
+) -> Retained<NSGlassEffectView> {
+    let (group, content) = glass(mtm, 18.0);
+    size(&group, 36.0 * items.len() as f64, 36.0);
+    let mut x = 0.0;
+    for item in items {
+        let button = unsafe {
+            NSButton::buttonWithImage_target_action(
+                &icon_image(item.icon, None, item.side),
+                target,
+                Some(action),
+                mtm,
+            )
+        };
+        button.setBordered(false);
+        button.setImageScaling(NSImageScaling::ScaleNone);
+        button.setContentTintColor(Some(&hex(DIM)));
+        button.setTag(item.tag);
+        let label = NSString::from_str(item.label);
+        button.setToolTip(Some(&label));
+        button.setAccessibilityLabel(Some(&label));
+        button.setAccessibilityIdentifier(Some(&NSString::from_str(item.id)));
+        add(&content, &button);
+        size(&button, 36.0, 36.0);
+        eq(&button.leadingAnchor(), &content.leadingAnchor(), x);
+        eq(&button.topAnchor(), &content.topAnchor(), 0.0);
+        x += 36.0;
+    }
+    group.setAccessibilityElement(true);
+    group.setAccessibilityRole(Some(unsafe { NSAccessibilityGroupRole }));
+    group
+}
+
+#[allow(dead_code)] // V2-M8 diff segment
+pub struct MarkIvars {
+    fill: Retained<NSColor>,
+    border: Retained<NSColor>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LookoutSegmentMark"]
+    #[ivars = MarkIvars]
+    pub struct SegmentMark;
+
+    impl SegmentMark {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *mut NSView {
+            std::ptr::null_mut()
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let ivars = self.ivars();
+            let b = self.bounds();
+            let inner = NSRect::new(
+                NSPoint::new(b.origin.x + 0.25, b.origin.y + 0.25),
+                NSSize::new(b.size.width - 0.5, b.size.height - 0.5),
+            );
+            let r = inner.size.width.min(inner.size.height) / 2.0;
+            let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inner, r, r);
+            ivars.fill.setFill();
+            path.fill();
+            ivars.border.setStroke();
+            path.setLineWidth(0.5);
+            path.stroke();
+        }
+    }
+);
+
+#[allow(dead_code)] // V2-M8 diff segment
+pub struct SegmentIvars {
+    buttons: Vec<Retained<NSButton>>,
+    mark: Retained<SegmentMark>,
+    selected: Cell<usize>,
+}
+
+define_class!(
+    #[unsafe(super(NSControl, NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LookoutGlassSegment"]
+    #[ivars = SegmentIvars]
+    pub struct GlassSegment;
+
+    impl GlassSegment {
+        #[unsafe(method(pick:))]
+        fn pick(&self, sender: &NSButton) {
+            self.select(sender.tag() as usize, true);
+            unsafe { self.sendAction_to(self.action(), self.target().as_deref()) };
+        }
+    }
+);
+
+#[allow(dead_code)] // V2-M8 diff segment
+impl GlassSegment {
+    pub fn selected(&self) -> usize {
+        self.ivars().selected.get()
+    }
+
+    pub fn select(&self, index: usize, animate: bool) {
+        let ivars = self.ivars();
+        ivars.selected.set(index);
+        for (i, button) in ivars.buttons.iter().enumerate() {
+            let on = i == index;
+            let font = if on {
+                NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightSemibold })
+            } else {
+                NSFont::systemFontOfSize(12.0)
+            };
+            button.setFont(Some(&font));
+            button.setContentTintColor(Some(&hex(if on { INK.into() } else { DIM })));
+            unsafe { button.setAccessibilityValue(Some(&NSNumber::new_i32(i32::from(on)))) };
+        }
+        let to = ivars.buttons[index].frame();
+        if animate {
+            slide(&ivars.mark, to);
+        } else {
+            ivars.mark.setFrame(to);
+        }
+    }
+}
+
+#[allow(dead_code)] // V2-M8 diff segment
+pub fn glass_segment(
+    mtm: MainThreadMarker,
+    id: &str,
+    items: &[(&str, &str)],
+    selected: usize,
+    action: Sel,
+    target: Option<&AnyObject>,
+) -> Retained<GlassSegment> {
+    let height = 36.0;
+    let mut x = 3.0;
+    let buttons: Vec<_> = items
+        .iter()
+        .enumerate()
+        .map(|(i, &(title, button_id))| {
+            let button = unsafe {
+                NSButton::buttonWithTitle_target_action(
+                    &NSString::from_str(title),
+                    None,
+                    Some(sel!(pick:)),
+                    mtm,
+                )
+            };
+            button.setBordered(false);
+            button.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, unsafe {
+                NSFontWeightSemibold
+            })));
+            button.sizeToFit();
+            let width = button.frame().size.width + 24.0;
+            button.setFrame(NSRect::new(
+                NSPoint::new(x, 3.0),
+                NSSize::new(width, height),
+            ));
+            button.setTag(i as isize);
+            button.setAccessibilityIdentifier(Some(&NSString::from_str(button_id)));
+            button.setAccessibilityRole(Some(unsafe { NSAccessibilityRadioButtonRole }));
+            x += width;
+            button
+        })
+        .collect();
+    let mark = SegmentMark::alloc(mtm).set_ivars(MarkIvars {
+        fill: hex(Rgba(WHITE, 0.14)),
+        border: hex(Rgba(WHITE, 0.18)),
+    });
+    let mark: Retained<SegmentMark> =
+        unsafe { msg_send![super(mark), initWithFrame: NSRect::ZERO] };
+    let this = GlassSegment::alloc(mtm).set_ivars(SegmentIvars {
+        buttons,
+        mark,
+        selected: Cell::new(selected),
+    });
+    let this: Retained<GlassSegment> =
+        unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+    this.setTranslatesAutoresizingMaskIntoConstraints(false);
+    let (glass_view, content) = glass(mtm, height / 2.0 + 3.0);
+    add(&this, &glass_view);
+    fill(&glass_view, &this);
+    size(&this, x + 3.0, height + 6.0);
+    let ivars = this.ivars();
+    content.addSubview(&ivars.mark);
+    for button in &ivars.buttons {
+        unsafe { button.setTarget(Some(&this)) };
+        content.addSubview(button);
+    }
+    unsafe {
+        this.setTarget(target);
+        this.setAction(Some(action));
+    }
+    this.setAccessibilityElement(true);
+    this.setAccessibilityRole(Some(unsafe { NSAccessibilityRadioGroupRole }));
+    this.setAccessibilityIdentifier(Some(&NSString::from_str(id)));
+    this.select(selected, false);
+    this
+}
+
+#[allow(dead_code)] // V2-M2 status dot
+fn static_text(view: &NSView, id: &str, value: &str) {
+    view.setAccessibilityElement(true);
+    view.setAccessibilityRole(Some(unsafe { NSAccessibilityStaticTextRole }));
+    view.setAccessibilityIdentifier(Some(&NSString::from_str(id)));
+    unsafe { view.setAccessibilityValue(Some(&NSString::from_str(value))) };
+}
+
+// Tinted glass turns gray in an inactive window, so the color sits under clear glass instead.
+#[allow(dead_code)] // V2-M2 status dot
+fn under_glass(
+    mtm: MainThreadMarker,
+    parent: &NSView,
+    color: &Panel,
+    radius: f64,
+) -> Retained<Panel> {
+    add(parent, color);
+    fill(color, parent);
+    let (glass_view, content) = glass(mtm, radius);
+    add(parent, &glass_view);
+    fill(&glass_view, parent);
+    content
+}
+
+#[allow(dead_code)] // V2-M2 status dot
+pub struct StatusDotIvars {
+    color: Retained<Panel>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LookoutStatusDot"]
+    #[ivars = StatusDotIvars]
+    pub struct StatusDot;
+
+    impl StatusDot {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+    }
+);
+
+#[allow(dead_code)] // V2-M2 status dot
+impl StatusDot {
+    pub fn set(&self, color: u32, label: &str) {
+        self.ivars().color.set_fill(color);
+        unsafe { self.setAccessibilityValue(Some(&NSString::from_str(label))) };
+    }
+}
+
+#[allow(dead_code)] // V2-M2 status dot
+pub fn status_dot(
+    mtm: MainThreadMarker,
+    diameter: f64,
+    color: u32,
+    label: &str,
+    id: &str,
+) -> Retained<StatusDot> {
+    let radius = diameter / 2.0;
+    let this = StatusDot::alloc(mtm).set_ivars(StatusDotIvars {
+        color: panel(mtm, Some(hex(color)), radius),
+    });
+    let this: Retained<StatusDot> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+    this.setTranslatesAutoresizingMaskIntoConstraints(false);
+    under_glass(mtm, &this, &this.ivars().color, radius);
+    size(&this, diameter, diameter);
+    static_text(&this, id, label);
+    this
+}
+
+#[allow(dead_code)] // V2-M6 terminal rows
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PillKind {
+    Attached,
+    Working,
+    Exited,
+    Plain,
+}
+
+#[allow(dead_code)] // V2-M6 terminal rows
+impl PillKind {
+    fn colors(self) -> (Option<Rgba>, Rgba) {
+        match self {
+            PillKind::Attached => (Some(Rgba(GREEN, 0.25)), GREEN.into()),
+            PillKind::Working => (Some(Rgba(AMBER, 0.25)), AMBER.into()),
+            PillKind::Exited => (Some(Rgba(RED, 0.25)), RED.into()),
+            PillKind::Plain => (None, DIM),
+        }
+    }
+}
+
+#[allow(dead_code)] // V2-M6 terminal rows
+pub struct PillIvars {
+    tint: Retained<Panel>,
+    label: Retained<NSTextField>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LookoutPill"]
+    #[ivars = PillIvars]
+    pub struct Pill;
+
+    impl Pill {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+    }
+);
+
+#[allow(dead_code)] // V2-M6 terminal rows
+impl Pill {
+    pub fn set(&self, kind: PillKind, text: &str) {
+        let ivars = self.ivars();
+        let (tint, ink) = kind.colors();
+        ivars
+            .tint
+            .set_fill_color(tint.map_or_else(NSColor::clearColor, hex));
+        ivars.label.setTextColor(Some(&hex(ink)));
+        let text = NSString::from_str(text);
+        ivars.label.setStringValue(&text);
+        unsafe { self.setAccessibilityValue(Some(&text)) };
+    }
+}
+
+#[allow(dead_code)] // V2-M6 terminal rows
+pub fn pill(mtm: MainThreadMarker, kind: PillKind, value: &str, id: &str) -> Retained<Pill> {
+    let label = text(mtm, value, NSFont::systemFontOfSize(11.0), DIM);
+    let height = label.fittingSize().height + 6.0;
+    let radius = height / 2.0;
+    let this = Pill::alloc(mtm).set_ivars(PillIvars {
+        tint: panel(mtm, None, radius),
+        label,
+    });
+    let this: Retained<Pill> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+    this.setTranslatesAutoresizingMaskIntoConstraints(false);
+    let ivars = this.ivars();
+    let content = under_glass(mtm, &this, &ivars.tint, radius);
+    add(&content, &ivars.label);
+    eq(&ivars.label.leadingAnchor(), &content.leadingAnchor(), 8.0);
+    eq(
+        &content.trailingAnchor(),
+        &ivars.label.trailingAnchor(),
+        8.0,
+    );
+    eq(&ivars.label.centerYAnchor(), &content.centerYAnchor(), 0.0);
+    height_of(&this, height);
+    static_text(&this, id, value);
+    this.set(kind, value);
+    this
 }

@@ -194,7 +194,7 @@ Every color, font, size, radius, glass effect and motion comes from the spike, a
 
 **Dependencies.** None.
 
-### V2-M1 · Colors and shared components
+### V2-M1 · Colors and shared components (done)
 
 **Objective.** One set of styles that every later milestone uses, so the whole app looks the same.
 
@@ -206,6 +206,17 @@ Every color, font, size, radius, glass effect and motion comes from the spike, a
 - New components, each built from the spike's code (see "Built from the spike"): `GlassTextButton` (plain and primary), `GlassIconGroup` with `GlassIconButton`, `GlassSegment` (sliding), `StatusDot`, `Pill` (attached, working, exited and plain).
 - Each component reports a role, label, value and press action for accessibility.
 - The Projects window (`.pw`) gets the new style: a header with the icon and title, rows with a color dot, and a footer with the Open Project… glass text button.
+
+**Decisions.**
+
+1. Colors the spike lacks take the demo's value. The few with neither keep their old value until the milestone that rebuilds that view (M2, M5, M6, M8).
+2. `GlassIconGroup` is one clear glass capsule with borderless 36 × 36 icon buttons inside. `GlassIconButton` is the spike's round glass icon button (later Edit tasks.toml and Open file).
+3. A Projects row is one button (id `projects.open.<name>`, label `Open <name>`); a single click opens the project. The "…" button is gone; Remove is in the row's right-click menu.
+4. The Projects window title bar is transparent with no line under it.
+5. Icon sizes are passed per use. Defaults: text-button icons 16, icon buttons 20.
+6. The `test-on-mac.sh` Projects checks that use "More" fail after this milestone; V2-M10 rewrites them.
+
+Parts with no user yet carry `#[allow(dead_code)]` naming the milestone that first uses them (StatusDot M2, icon button and Pill M6, icon group M7, segment M8).
 
 **Ownership.** Components own only their own layers and text. A color is made when it is needed (`hex(...)`), not kept in a static table of `NSColor`s.
 

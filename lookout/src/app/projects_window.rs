@@ -5,20 +5,22 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBackingStoreType, NSControl, NSFont, NSLayoutConstraint, NSMenu, NSMenuItem, NSScreen,
-    NSScrollView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSAccessibility, NSBackingStoreType, NSControl, NSFont, NSLayoutConstraint, NSMenu, NSMenuItem,
+    NSScreen, NSScrollView, NSTitlebarSeparatorStyle, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask,
 };
-use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize, ns_string};
+use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize, NSString, ns_string};
 
 use lookout::projects::{self, PROJECT_COLORS, Project};
 
 use super::style::{
-    DIM, FlatButton, INK, Kind, Panel, RowControl, add, app_icon, at_most, dot, dress, eq,
-    fill_width, height_of, icon, line, panel, show_menu_image, shrinks, size, text,
+    ButtonStyle, DIM, GlassButtonSpec, HOVER, INK, LINE, Panel, RowControl, WIN, add, app_icon,
+    at_most, dot, eq, fill_width, glass_text_button, height_of, hex, icon, panel, show_menu_image,
+    shrinks, size, text,
 };
 use super::{add_project, open_project, project_list, update_project_list};
 
-const ROW_HEIGHT: f64 = 56.0;
+const ROW_HEIGHT: f64 = 52.0;
 
 pub struct Ivars {
     window: Retained<NSWindow>,
@@ -57,9 +59,10 @@ define_class!(
             add_project(self.mtm());
         }
 
-        #[unsafe(method(showMore:))]
-        fn show_more(&self, sender: Option<&NSControl>) {
-            let Some(button) = sender else { return };
+        #[unsafe(method(showRowMenu:))]
+        fn show_row_menu(&self, sender: Option<&NSControl>) {
+            let Some(row) = sender else { return };
+            let Some(window) = row.window() else { return };
             let mtm = self.mtm();
             let menu = NSMenu::new(mtm);
             let item = unsafe {
@@ -72,14 +75,11 @@ define_class!(
             };
             item.setImage(Some(&icon("trash", "Remove")));
             show_menu_image(&item);
-            item.setTag(button.tag());
+            item.setTag(row.tag());
             unsafe { item.setTarget(Some(self)) };
             menu.addItem(&item);
-            menu.popUpMenuPositioningItem_atLocation_inView(
-                None,
-                NSPoint::new(0.0, 0.0),
-                Some(button),
-            );
+            let at = row.convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
+            menu.popUpMenuPositioningItem_atLocation_inView(None, at, Some(row));
         }
 
         #[unsafe(method(removeProject:))]
@@ -113,7 +113,11 @@ impl ProjectsWindow {
         };
         unsafe { window.setReleasedWhenClosed(false) };
         window.setTitle(ns_string!("Projects"));
-        let body = dress(mtm, &window, super::style::WIN);
+        window.setTitlebarAppearsTransparent(true);
+        window.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
+        window.setBackgroundColor(Some(&hex(WIN)));
+        let body = panel(mtm, Some(hex(WIN)), 0.0);
+        window.setContentView(Some(&body));
 
         let logo = app_icon(mtm, 52.0);
         add(&body, &logo);
@@ -140,12 +144,11 @@ impl ProjectsWindow {
         add(&body, &footer);
         fill_width(&footer, &body);
         eq(&footer.bottomAnchor(), &body.bottomAnchor(), 0.0);
-        height_of(&footer, 46.0);
-        let border = line(mtm);
-        footer.addSubview(&border);
+        let border = panel(mtm, Some(hex(LINE)), 0.0);
+        add(&footer, &border);
         fill_width(&border, &footer);
         eq(&border.topAnchor(), &footer.topAnchor(), 0.0);
-        height_of(&border, 1.0);
+        height_of(&border, 0.5);
 
         let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::ZERO);
         scroll.setDrawsBackground(false);
@@ -170,17 +173,23 @@ impl ProjectsWindow {
             home,
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
-        let open = FlatButton::new(
+        let open = glass_text_button(
             mtm,
-            Kind::Plain,
-            "Open Project…",
+            GlassButtonSpec {
+                title: Some("Open Project…"),
+                icon: None,
+                style: ButtonStyle::Plain,
+                id: "projects.openProject",
+                label: "Open Project…",
+            },
             sel!(addProject:),
             0,
             Some(&this),
         );
         add(&footer, &open);
         eq(&footer.trailingAnchor(), &open.trailingAnchor(), 16.0);
-        eq(&open.topAnchor(), &border.bottomAnchor(), 10.0);
+        eq(&open.topAnchor(), &footer.topAnchor(), 10.0);
+        eq(&footer.bottomAnchor(), &open.bottomAnchor(), 14.0);
 
         let ivars = this.ivars();
         ivars
@@ -222,57 +231,51 @@ impl ProjectsWindow {
     }
 
     fn row(&self, mtm: MainThreadMarker, project: &Project, index: usize) -> Retained<RowControl> {
+        let name = project.name();
         let row = RowControl::new(
             mtm,
-            0.06,
+            HOVER.1,
             8.0,
-            None,
             Some(sel!(openProject:)),
+            None,
+            Some(sel!(showRowMenu:)),
             index,
             Some(self),
         );
+        row.setAccessibilityIdentifier(Some(&NSString::from_str(&format!("projects.open.{name}"))));
+        row.setAccessibilityLabel(Some(&NSString::from_str(&format!("Open {name}"))));
 
         let color = dot(mtm, PROJECT_COLORS[project.color_index()], 10.0);
         add(&row, &color);
         eq(&color.leadingAnchor(), &row.leadingAnchor(), 10.0);
         eq(&color.centerYAnchor(), &row.centerYAnchor(), 0.0);
 
-        let more = FlatButton::new(
+        let open = glass_text_button(
             mtm,
-            Kind::Icon("ellipsis"),
-            "More",
-            sel!(showMore:),
-            index,
-            Some(self),
-        );
-        add(&row, &more);
-        eq(&row.trailingAnchor(), &more.trailingAnchor(), 10.0);
-        eq(&more.centerYAnchor(), &row.centerYAnchor(), 0.0);
-        let open = FlatButton::new(
-            mtm,
-            Kind::Plain,
-            "Open",
+            GlassButtonSpec {
+                title: Some("Open"),
+                icon: None,
+                style: ButtonStyle::Plain,
+                id: "",
+                label: "Open",
+            },
             sel!(openProject:),
-            index,
+            index as isize,
             Some(self),
         );
+        open.setAccessibilityElement(false);
         add(&row, &open);
-        eq(&more.leadingAnchor(), &open.trailingAnchor(), 4.0);
+        eq(&row.trailingAnchor(), &open.trailingAnchor(), 10.0);
         eq(&open.centerYAnchor(), &row.centerYAnchor(), 0.0);
 
-        let name = text(
-            mtm,
-            &project.name(),
-            NSFont::boldSystemFontOfSize(13.0),
-            INK,
-        );
+        let name = text(mtm, &name, NSFont::boldSystemFontOfSize(13.0), INK);
         let path = text(
             mtm,
             &project.short_path(&self.ivars().home),
             NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0),
             DIM,
         );
-        for (label, middle) in [(&name, 19.5), (&path, 37.5)] {
+        for (label, middle) in [(&name, 17.5), (&path, 34.5)] {
             shrinks(label);
             add(&row, label);
             eq(&label.leadingAnchor(), &color.trailingAnchor(), 10.0);
