@@ -9,15 +9,16 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityGroupRole, NSAccessibilityRadioButtonRole,
-    NSAccessibilityRadioGroupRole, NSAnimationContext, NSAutoresizingMaskOptions, NSBezelStyle,
-    NSBezierPath, NSButton, NSCellImagePosition, NSColor, NSControl, NSControlBorderShape,
-    NSControlSize, NSEvent, NSFont, NSFontAttributeName, NSFontWeightBold, NSFontWeightSemibold,
-    NSForegroundColorAttributeName, NSGlassEffectView, NSGlassEffectViewStyle, NSGradient, NSImage,
-    NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLayoutAnchor,
-    NSLayoutConstraintOrientation, NSLineBreakMode, NSLineCapStyle, NSLineJoinStyle, NSMenuItem,
-    NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindow, NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification, NSWorkspace,
+    NSAccessibilityRadioGroupRole, NSAccessibilityStaticTextRole, NSAnimationContext,
+    NSAutoresizingMaskOptions, NSBezelStyle, NSBezierPath, NSButton, NSCellImagePosition, NSColor,
+    NSControl, NSControlBorderShape, NSControlSize, NSEvent, NSFont, NSFontAttributeName,
+    NSFontWeightBold, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGlassEffectView,
+    NSGlassEffectViewStyle, NSGradient, NSImage, NSImageScaling, NSImageSymbolConfiguration,
+    NSImageView, NSLayoutAnchor, NSLayoutConstraintOrientation, NSLineBreakMode, NSLineCapStyle,
+    NSLineJoinStyle, NSMenuItem, NSTextAlignment, NSTextField, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowDidBecomeKeyNotification,
+    NSWindowDidResignKeyNotification, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSCopying, NSData, NSDictionary, NSNotification,
@@ -1480,5 +1481,151 @@ pub fn glass_segment(
     this.setAccessibilityRole(Some(unsafe { NSAccessibilityRadioGroupRole }));
     this.setAccessibilityIdentifier(Some(&NSString::from_str(id)));
     this.select(selected, false);
+    this
+}
+
+fn static_text(view: &NSView, id: &str, value: &str) {
+    view.setAccessibilityElement(true);
+    view.setAccessibilityRole(Some(unsafe { NSAccessibilityStaticTextRole }));
+    view.setAccessibilityIdentifier(Some(&NSString::from_str(id)));
+    unsafe { view.setAccessibilityValue(Some(&NSString::from_str(value))) };
+}
+
+// Tinted glass turns gray in an inactive window, so the color sits under clear glass instead.
+fn under_glass(
+    mtm: MainThreadMarker,
+    parent: &NSView,
+    color: &Panel,
+    radius: f64,
+) -> Retained<Panel> {
+    add(parent, color);
+    fill(color, parent);
+    let (glass_view, content) = glass(mtm, radius);
+    add(parent, &glass_view);
+    fill(&glass_view, parent);
+    content
+}
+
+pub struct StatusDotIvars {
+    color: Retained<Panel>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LookoutStatusDot"]
+    #[ivars = StatusDotIvars]
+    pub struct StatusDot;
+
+    impl StatusDot {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+    }
+);
+
+impl StatusDot {
+    pub fn set(&self, color: u32, label: &str) {
+        self.ivars().color.set_fill(color);
+        unsafe { self.setAccessibilityValue(Some(&NSString::from_str(label))) };
+    }
+}
+
+pub fn status_dot(
+    mtm: MainThreadMarker,
+    diameter: f64,
+    color: u32,
+    label: &str,
+    id: &str,
+) -> Retained<StatusDot> {
+    let radius = diameter / 2.0;
+    let this = StatusDot::alloc(mtm).set_ivars(StatusDotIvars {
+        color: panel(mtm, Some(hex(color)), radius),
+    });
+    let this: Retained<StatusDot> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+    this.setTranslatesAutoresizingMaskIntoConstraints(false);
+    under_glass(mtm, &this, &this.ivars().color, radius);
+    size(&this, diameter, diameter);
+    static_text(&this, id, label);
+    this
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PillKind {
+    Attached,
+    Working,
+    Exited,
+    Plain,
+}
+
+impl PillKind {
+    fn colors(self) -> (Option<Rgba>, Rgba) {
+        match self {
+            PillKind::Attached => (Some(Rgba(GREEN, 0.25)), GREEN.into()),
+            PillKind::Working => (Some(Rgba(AMBER, 0.25)), AMBER.into()),
+            PillKind::Exited => (Some(Rgba(RED, 0.25)), RED.into()),
+            PillKind::Plain => (None, DIM),
+        }
+    }
+}
+
+pub struct PillIvars {
+    tint: Retained<Panel>,
+    label: Retained<NSTextField>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LookoutPill"]
+    #[ivars = PillIvars]
+    pub struct Pill;
+
+    impl Pill {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+    }
+);
+
+impl Pill {
+    pub fn set(&self, kind: PillKind, text: &str) {
+        let ivars = self.ivars();
+        let (tint, ink) = kind.colors();
+        ivars
+            .tint
+            .set_fill_color(tint.map_or_else(NSColor::clearColor, hex));
+        ivars.label.setTextColor(Some(&hex(ink)));
+        let text = NSString::from_str(text);
+        ivars.label.setStringValue(&text);
+        unsafe { self.setAccessibilityValue(Some(&text)) };
+    }
+}
+
+pub fn pill(mtm: MainThreadMarker, kind: PillKind, value: &str, id: &str) -> Retained<Pill> {
+    let label = text(mtm, value, NSFont::systemFontOfSize(11.0), DIM);
+    let height = label.fittingSize().height + 6.0;
+    let radius = height / 2.0;
+    let this = Pill::alloc(mtm).set_ivars(PillIvars {
+        tint: panel(mtm, None, radius),
+        label,
+    });
+    let this: Retained<Pill> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+    this.setTranslatesAutoresizingMaskIntoConstraints(false);
+    let ivars = this.ivars();
+    let content = under_glass(mtm, &this, &ivars.tint, radius);
+    add(&content, &ivars.label);
+    eq(&ivars.label.leadingAnchor(), &content.leadingAnchor(), 8.0);
+    eq(
+        &content.trailingAnchor(),
+        &ivars.label.trailingAnchor(),
+        8.0,
+    );
+    eq(&ivars.label.centerYAnchor(), &content.centerYAnchor(), 0.0);
+    height_of(&this, height);
+    static_text(&this, id, value);
+    this.set(kind, value);
     this
 }
