@@ -11,6 +11,7 @@ pub mod projects;
 pub mod refresh;
 pub mod selection;
 pub mod sessions;
+pub mod split;
 pub mod syntax;
 pub mod tasks;
 pub mod toolbar;

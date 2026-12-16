@@ -45,7 +45,7 @@ use super::list_view::Button;
 use super::style::{
     ACC, AMBER, BADGE_DARK, BADGE_GRAY, BADGE_GREEN_INK, Badge, DIM, FlatButton, GRAY, GREEN, INK,
     Icon, Kind, Panel, RED, StatusDot, WIN, add, at_most, eq, fill, fill_width, glass, height_of,
-    hex, icon_image, line, panel, shrinks, size, slide, status_dot, symbol_view, text,
+    hex, icon_image, line, panel, pressed_row, shrinks, size, slide, status_dot, symbol_view, text,
 };
 use super::toolbar::{Bar, Look, TaskLook, TaskStatus};
 use super::watch::Watcher;
@@ -72,8 +72,6 @@ const FILES: usize = 0;
 const CHANGES: usize = 1;
 const TERMINAL: usize = 2;
 const PORTS: usize = 3;
-// Not on the rail: ⌘2 opens it until V2-M5 joins it to Changes.
-const HISTORY: usize = 4;
 const WIDTH: f64 = 500.0;
 const RAIL_BUTTON: f64 = 45.0;
 const RAIL_ICON: f64 = 25.0;
@@ -259,15 +257,10 @@ define_class!(
             self.select(CHANGES);
         }
 
-        #[unsafe(method(showHistory:))]
-        fn show_history_action(&self, _sender: Option<&AnyObject>) {
-            self.select(HISTORY);
-        }
-
         #[unsafe(method(clickCommitFile:))]
         fn click_commit_file(&self, sender: Option<&NSTableView>) {
             let file = sender.and_then(|table| {
-                self.ivars().history.borrow().as_ref()?.file_at(table.clickedRow())
+                self.ivars().history.borrow().as_ref()?.file_at(pressed_row(table))
             });
             if let Some((path, view, status)) = file {
                 self.open_file(&path, view, status);
@@ -278,7 +271,7 @@ define_class!(
         fn click_file(&self, sender: Option<&NSTableView>) {
             let ivars = self.ivars();
             let row = sender.and_then(|table| {
-                ivars.file_list.borrow().as_ref()?.row(table.clickedRow())
+                ivars.file_list.borrow().as_ref()?.row(pressed_row(table))
             });
             let Some(row) = row else { return };
             match row.kind {
@@ -631,17 +624,14 @@ impl ProjectWindow {
                     .setAccessibilityValue(Some(&NSNumber::new_i32(i32::from(on))))
             };
         }
-        ivars.rail_mark.setHidden(index == HISTORY);
-        if index != HISTORY {
-            if animate {
-                slide(&ivars.rail_mark, rail_frame(index));
-            } else {
-                ivars.rail_mark.setFrame(rail_frame(index));
-            }
+        if animate {
+            slide(&ivars.rail_mark, rail_frame(index));
+        } else {
+            ivars.rail_mark.setFrame(rail_frame(index));
         }
         self.show_selected_view();
         let repo_read = matches!(*ivars.repo.borrow(), Some(Some(_)));
-        if matches!(index, CHANGES | HISTORY) && repo_read && !ivars.counted.get() {
+        if index == CHANGES && repo_read && !ivars.counted.get() {
             self.read_git();
         }
     }
@@ -761,7 +751,7 @@ impl ProjectWindow {
         ivars.git_reading.set(true);
         ivars.stale.set(false);
         let path = ivars.project.path.clone();
-        let with_counts = matches!(ivars.selected.get(), CHANGES | HISTORY);
+        let with_counts = ivars.selected.get() == CHANGES;
         in_background(
             self,
             self.mtm(),
@@ -1248,8 +1238,8 @@ impl ProjectWindow {
         let tasks = ivars.tasks.borrow();
         let path = &ivars.project.path;
         match index {
-            FILES | CHANGES => return self.show_files(index == CHANGES),
-            HISTORY => return self.show_history(),
+            FILES => return self.show_files(),
+            CHANGES => return self.show_changes_view(),
             PORTS => {
                 let body = ports_body(ivars.ports.borrow().as_ref(), path);
                 return self.show_list("Ports", None, body);
@@ -1310,97 +1300,94 @@ impl ProjectWindow {
         };
     }
 
-    fn show_files(&self, flat: bool) {
+    fn show_files(&self) {
         let ivars = self.ivars();
-        let name = if flat { "Changes" } else { "Files" };
-        let git_error = ivars.git_error.borrow();
         let rows = match &*ivars.repo.borrow() {
-            None if git_error.is_some() => Err(("Could not read git", "The error is shown above.")),
+            None if ivars.git_error.borrow().is_some() => {
+                Err(("Could not read git", "The error is shown above."))
+            }
             None => Err(("Loading…", "")),
             Some(None) => Err((
                 "Not a git repository",
                 "Lookout shows changes for folders under git.",
             )),
             Some(Some(repo)) => {
-                let rows = if flat {
-                    change_rows(&repo.changes, file_list::theme())
+                let read_dir = |path: &str| list_dir(&ivars.project.path.join(path));
+                let rows = tree_rows(
+                    repo,
+                    &ivars.expanded.borrow(),
+                    file_list::theme(),
+                    &read_dir,
+                );
+                if rows.is_empty() {
+                    Err(("No files", ""))
                 } else {
-                    let read_dir = |path: &str| list_dir(&ivars.project.path.join(path));
-                    tree_rows(
-                        repo,
-                        &ivars.expanded.borrow(),
-                        file_list::theme(),
-                        &read_dir,
-                    )
-                };
-                match (rows.is_empty(), flat) {
-                    (false, _) => Ok(rows),
-                    (true, true) => Err(("No changes", "Working tree matches HEAD.")),
-                    (true, false) => Err(("No files", "")),
+                    Ok(rows)
                 }
             }
         };
         let rows = match rows {
             Ok(rows) => rows,
-            Err((title, detail)) => return self.show_empty(name, title, detail),
+            Err((title, detail)) => return self.show_empty("Files", title, detail),
         };
         let selected = ivars.selected_path.borrow().clone();
-        if let Some(list) = &*ivars.file_list.borrow()
-            && list.flat() == flat
+        if ivars.history.borrow().is_none()
+            && let Some(list) = &*ivars.file_list.borrow()
         {
             return list.set(rows, selected);
         }
         ivars.shown.replace(None);
         ivars.rows.borrow_mut().clear();
         ivars.history.take();
-        let (view, list) = file_list::build(
-            self.mtm(),
-            name,
-            &ivars.project.path,
-            flat,
-            rows,
-            selected,
-            self,
-        );
+        let (view, list) = file_list::build(self.mtm(), &ivars.project.path, rows, selected, self);
         self.replace_list(view);
         ivars.file_list.replace(Some(list));
     }
 
-    fn show_history(&self) {
+    /// The working tree's changes and the history together.
+    fn show_changes_view(&self) {
         let ivars = self.ivars();
         let repo = ivars.repo.borrow();
         let repo = match &*repo {
             Some(Some(repo)) => repo,
             None if ivars.git_error.borrow().is_some() => {
                 return self.show_empty(
-                    "History",
+                    "Changes",
                     "Could not read git",
                     "The error is shown above.",
                 );
             }
-            None => return self.show_empty("History", "Loading…", ""),
+            None => return self.show_empty("Changes", "Loading…", ""),
             Some(None) => {
                 return self.show_empty(
-                    "History",
+                    "Changes",
                     "Not a git repository",
-                    "Lookout shows history for folders under git.",
+                    "Lookout shows changes for folders under git.",
                 );
             }
         };
-        if let Some(history) = &*ivars.history.borrow() {
-            return history.set_changes(repo.changes.clone());
+        let rows = change_rows(&repo.changes, file_list::theme());
+        let clean = rows.is_empty();
+        let selected = ivars.selected_path.borrow().clone();
+        if let (Some(history), Some(list)) = (&*ivars.history.borrow(), &*ivars.file_list.borrow())
+        {
+            list.set(rows, selected);
+            return history.set_clean(clean);
         }
         ivars.shown.replace(None);
         ivars.rows.borrow_mut().clear();
-        ivars.file_list.take();
+        let mtm = self.mtm();
+        let (scroll, list) = file_list::table(mtm, &ivars.project.path, true, rows, selected, self);
         let (view, history) = history_view::build(
-            self.mtm(),
+            mtm,
             &ivars.project.path,
             repo.git_dir.clone(),
-            repo.changes.clone(),
+            scroll,
+            clean,
             self,
         );
         self.replace_list(view);
+        ivars.file_list.replace(Some(list));
         ivars.history.replace(Some(history));
     }
 

@@ -7,33 +7,33 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBezierPath, NSColor, NSControl, NSControlTextEditingDelegate, NSEvent, NSFocusRingType,
-    NSFont, NSFontWeightSemibold, NSRectFill, NSScrollView, NSSplitView, NSSplitViewDividerStyle,
-    NSTableColumn, NSTableColumnResizingOptions, NSTableView, NSTableViewDataSource,
-    NSTableViewDelegate, NSTableViewGridLineStyle, NSTableViewSelectionHighlightStyle,
-    NSTableViewStyle, NSTextField, NSView,
+    NSAccessibility, NSBezierPath, NSColor, NSControl, NSControlTextEditingDelegate, NSEvent,
+    NSFocusRingType, NSFont, NSFontWeightSemibold, NSRectFill, NSScrollView, NSTableColumn,
+    NSTableColumnResizingOptions, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
+    NSTableViewGridLineStyle, NSTableViewSelectionHighlightStyle, NSTableViewStyle, NSTextField,
+    NSView,
 };
 use objc2_foundation::{
-    NSDate, NSDateFormatter, NSDateFormatterStyle, NSEdgeInsets, NSPoint, NSRect, NSSize, NSString,
-    ns_string,
+    NSDate, NSDateFormatter, NSDateFormatterStyle, NSEdgeInsets, NSNumber, NSPoint, NSRect, NSSize,
+    NSString, ns_string,
 };
 
-use lookout::git::{Change, Status};
+use lookout::git::Status;
 use lookout::history::{self, Commit, End, GraphRow, PAGE, Ref, Segment};
 use lookout::tree::{FileRow, Kind as TreeKind, change_rows};
 
 use super::file_list;
 use super::file_window::{View, git_stamp};
+use super::splitter;
 use super::style::{
-    ACC, AMBER, DIM, FlatButton, INK, Kind, LANES, LINE, Panel, Rgba, SEL, SIDE, WHITE, add,
-    at_most, eq, fill_width, height_of, hex, panel, shrinks, text, track_hover,
+    ACC, AMBER, DIM, FlatButton, INK, Kind, LANES, Panel, Rgba, SEL, SIDE, WHITE, add, at_most, eq,
+    fill, fill_width, height_of, hex, panel, press_row, pressed_row, shrinks, text, track_hover,
 };
 use super::{in_background, list_view};
 
 const ROW_HEIGHT: f64 = 50.0;
 const MORE_HEIGHT: f64 = 32.0;
 const FILE_HEIGHT: f64 = 26.0;
-const CLEAN_HEIGHT: f64 = 72.0;
 const LEFT: f64 = 4.0;
 const DOT_RADIUS: f64 = 5.0;
 const PILL_HEIGHT: f64 = 19.0;
@@ -41,8 +41,6 @@ const TITLE_LINE: f64 = 20.0;
 const META_LINE: f64 = 16.0;
 const PAR_LINE: f64 = 20.0;
 const GAP: f64 = 10.0;
-const MIN_LIST: f64 = 100.0;
-const MIN_DETAILS: f64 = 120.0;
 
 fn lane_x(i: usize) -> f64 {
     LEFT + 12.0 + 16.0 * i as f64
@@ -74,21 +72,13 @@ fn dashed(path: &NSBezierPath, pattern: &[f64]) {
     unsafe { path.setLineDash_count_phase(pattern.as_ptr(), pattern.len() as isize, 0.0) };
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Pick {
-    Wip,
-    Commit(String),
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dot {
     Solid,
     Hollow,
-    Wip,
 }
 
 enum Item {
-    Wip,
     Commit(usize),
     More,
 }
@@ -98,6 +88,8 @@ pub struct CellIvars {
     dot: Option<(usize, Dot)>,
     hover: Cell<bool>,
     selected: bool,
+    /// `None` for the "Load more" row.
+    label: Option<String>,
 }
 
 define_class!(
@@ -127,10 +119,8 @@ define_class!(
                 fill.setFill();
                 NSRectFill(self.bounds());
             }
-            let wip = matches!(ivars.dot, Some((_, Dot::Wip)));
             for s in &ivars.segments {
-                let color = if wip { AMBER } else { lane_color(s.color) };
-                stroke(point(s.from), point(s.to), color, wip);
+                stroke(point(s.from), point(s.to), lane_color(s.color));
             }
             if let Some((col, dot)) = ivars.dot {
                 draw_dot(col, dot);
@@ -164,6 +154,49 @@ define_class!(
             self.ivars().hover.set(false);
             self.setNeedsDisplay(true);
         }
+
+        #[unsafe(method(isAccessibilityElement))]
+        fn is_accessibility_element(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method_id(accessibilityRole))]
+        fn accessibility_role(&self) -> Option<Retained<NSString>> {
+            let role = match self.ivars().label {
+                Some(_) => "AXRadioButton",
+                None => "AXButton",
+            };
+            Some(NSString::from_str(role))
+        }
+
+        #[unsafe(method_id(accessibilityLabel))]
+        fn accessibility_label(&self) -> Option<Retained<NSString>> {
+            let label = self.ivars().label.as_deref().unwrap_or("Load more");
+            Some(NSString::from_str(label))
+        }
+
+        #[unsafe(method_id(accessibilityValue))]
+        fn accessibility_value(&self) -> Option<Retained<NSNumber>> {
+            let ivars = self.ivars();
+            ivars
+                .label
+                .as_ref()
+                .map(|_| NSNumber::new_i32(i32::from(ivars.selected)))
+        }
+
+        // The press reloads the table, which would remove this cell during its own call.
+        #[unsafe(method(accessibilityPerformPress))]
+        fn accessibility_perform_press(&self) -> bool {
+            let _: () = unsafe {
+                msg_send![self, performSelector: sel!(lookoutPress), withObject: None::<&AnyObject>, afterDelay: 0.0f64]
+            };
+            true
+        }
+
+        #[unsafe(method(lookoutPress))]
+        fn lookout_press(&self) {
+            press_row(self, self.mtm());
+        }
     }
 );
 
@@ -176,7 +209,7 @@ fn point((lane, end): (usize, End)) -> NSPoint {
     NSPoint::new(lane_x(lane), y)
 }
 
-fn stroke(from: NSPoint, to: NSPoint, color: u32, dash: bool) {
+fn stroke(from: NSPoint, to: NSPoint, color: u32) {
     let path = NSBezierPath::bezierPath();
     path.moveToPoint(from);
     if from.x == to.x {
@@ -190,9 +223,6 @@ fn stroke(from: NSPoint, to: NSPoint, color: u32, dash: bool) {
         );
     }
     path.setLineWidth(2.0);
-    if dash {
-        dashed(&path, &[3.0, 3.0]);
-    }
     hex(color).setStroke();
     path.stroke();
 }
@@ -205,18 +235,11 @@ fn draw_dot(col: usize, dot: Dot) {
         NSSize::new(DOT_RADIUS * 2.0, DOT_RADIUS * 2.0),
     );
     let path = NSBezierPath::bezierPathWithOvalInRect(rect);
-    let ring = if dot == Dot::Wip {
-        AMBER
-    } else {
-        lane_color(col)
-    };
-    let fill = if dot == Dot::Solid { ring } else { SIDE };
-    hex(fill).setFill();
+    let ring = lane_color(col);
+    let inside = if dot == Dot::Solid { ring } else { SIDE };
+    hex(inside).setFill();
     path.fill();
     path.setLineWidth(2.5);
-    if dot == Dot::Wip {
-        dashed(&path, &[3.0, 2.0]);
-    }
     hex(ring).setStroke();
     path.stroke();
 }
@@ -226,12 +249,14 @@ fn commit_cell(
     segments: Vec<Segment>,
     dot: Option<(usize, Dot)>,
     selected: bool,
+    label: Option<String>,
 ) -> Retained<CommitCell> {
     let this = CommitCell::alloc(mtm).set_ivars(CellIvars {
         segments,
         dot,
         hover: Cell::new(false),
         selected,
+        label,
     });
     let view: Retained<CommitCell> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
     track_hover(&view);
@@ -355,11 +380,10 @@ fn row_text(
 }
 
 fn header_height(commit: Option<&Commit>) -> f64 {
-    let top = TITLE_LINE + 2.0 + META_LINE + GAP;
+    let top = TITLE_LINE + 2.0 + META_LINE + GAP + PAR_LINE + GAP;
     match commit {
-        None => top,
-        Some(c) if c.parents.len() > 1 => top + PAR_LINE + GAP + META_LINE + GAP,
-        Some(_) => top + PAR_LINE + GAP,
+        Some(c) if c.parents.len() > 1 => top + META_LINE + GAP,
+        _ => top,
     }
 }
 
@@ -372,20 +396,22 @@ pub struct Ivars {
     git_dir: PathBuf,
     list: Retained<NSTableView>,
     details: Retained<NSTableView>,
-    split: Retained<Split>,
+    changes_scroll: Retained<NSScrollView>,
+    empty: Retained<Panel>,
     details_scroll: Retained<NSScrollView>,
     note: Retained<NSTextField>,
+    /// No working tree changes, so the top part shows "No changes".
+    clean: Cell<bool>,
     commits: RefCell<Vec<Commit>>,
     graph: RefCell<Vec<GraphRow>>,
     lanes: Cell<usize>,
-    head: RefCell<Option<String>>,
     /// Commits to read: a page more on each "Load more".
     count: Cell<usize>,
     /// For the selected commit.
     unpushed: Cell<bool>,
     more: Cell<bool>,
-    changes: RefCell<Vec<Change>>,
-    selected: RefCell<Option<Pick>>,
+    /// The hash of the commit whose files the top part shows.
+    selected: RefCell<Option<String>>,
     files: RefCell<Vec<FileRow>>,
     /// A hash chip's commit, read page by page until it is found.
     wanted: RefCell<Option<String>>,
@@ -394,20 +420,6 @@ pub struct Ivars {
     again: Cell<Option<bool>>,
     generation: Cell<u32>,
 }
-
-define_class!(
-    #[unsafe(super(NSSplitView))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "LookoutHistorySplit"]
-    pub struct Split;
-
-    impl Split {
-        #[unsafe(method_id(dividerColor))]
-        fn divider_color(&self) -> Retained<NSColor> {
-            hex(LINE)
-        }
-    }
-);
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -421,17 +433,16 @@ define_class!(
     impl HistoryView {
         #[unsafe(method(clickCommit:))]
         fn click_commit(&self, sender: Option<&NSTableView>) {
-            let Some(index) = sender.map(|t| t.clickedRow()) else {
+            let Some(index) = sender.map(pressed_row) else {
                 return;
             };
-            let pick = match self.item(index) {
-                Some(Item::Wip) => Pick::Wip,
-                Some(Item::Commit(i)) => Pick::Commit(self.ivars().commits.borrow()[i].hash.clone()),
+            let hash = match self.item(index) {
+                Some(Item::Commit(i)) => self.ivars().commits.borrow()[i].hash.clone(),
                 Some(Item::More) => return self.load_more(),
                 None => return,
             };
-            let again = self.ivars().selected.borrow().as_ref() == Some(&pick);
-            self.select((!again).then_some(pick));
+            let again = self.ivars().selected.borrow().as_ref() == Some(&hash);
+            self.select((!again).then_some(hash));
         }
 
         #[unsafe(method(goToCommit:))]
@@ -472,7 +483,6 @@ define_class!(
             }
             match index {
                 0 => header_height(self.selected_commit().as_ref()),
-                _ if self.ivars().files.borrow().is_empty() => CLEAN_HEIGHT,
                 _ => FILE_HEIGHT,
             }
         }
@@ -498,47 +508,33 @@ impl HistoryView {
         std::ptr::eq(table, &*self.ivars().list)
     }
 
-    fn wip(&self) -> bool {
-        let ivars = self.ivars();
-        ivars.graph.borrow().len() > ivars.commits.borrow().len()
-    }
-
     fn list_len(&self) -> usize {
         let ivars = self.ivars();
-        self.wip() as usize + ivars.commits.borrow().len() + ivars.more.get() as usize
+        ivars.commits.borrow().len() + ivars.more.get() as usize
     }
 
     fn item(&self, index: isize) -> Option<Item> {
         let index = usize::try_from(index).ok()?;
-        let wip = self.wip() as usize;
         let commits = self.ivars().commits.borrow().len();
         match index {
-            0 if wip == 1 => Some(Item::Wip),
-            i if i - wip < commits => Some(Item::Commit(i - wip)),
-            i if i - wip == commits && self.ivars().more.get() => Some(Item::More),
+            i if i < commits => Some(Item::Commit(i)),
+            i if i == commits && self.ivars().more.get() => Some(Item::More),
             _ => None,
         }
     }
 
-    fn index_of(&self, pick: &Pick) -> Option<usize> {
-        let wip = self.wip() as usize;
-        match pick {
-            Pick::Wip => (wip == 1).then_some(0),
-            Pick::Commit(hash) => self
-                .ivars()
-                .commits
-                .borrow()
-                .iter()
-                .position(|c| &c.hash == hash)
-                .map(|i| i + wip),
-        }
+    fn index_of(&self, hash: &str) -> Option<usize> {
+        self.ivars()
+            .commits
+            .borrow()
+            .iter()
+            .position(|c| c.hash == hash)
     }
 
     fn selected_commit(&self) -> Option<Commit> {
         let ivars = self.ivars();
-        let Some(Pick::Commit(hash)) = &*ivars.selected.borrow() else {
-            return None;
-        };
+        let selected = ivars.selected.borrow();
+        let hash = selected.as_ref()?;
         ivars
             .commits
             .borrow()
@@ -555,28 +551,6 @@ impl HistoryView {
         let selected = ivars.selected.borrow();
         let row = usize::try_from(index).ok()?;
         let cell = match item {
-            Item::Wip => {
-                let segments = ivars.graph.borrow()[0].segments("", &[]);
-                let cell = commit_cell(
-                    mtm,
-                    segments,
-                    Some((0, Dot::Wip)),
-                    *selected == Some(Pick::Wip),
-                );
-                let n = ivars.changes.borrow().len();
-                let files = if n == 1 { "file" } else { "files" };
-                let meta = format!("{n} {files} · working tree");
-                row_text(
-                    mtm,
-                    &cell,
-                    left,
-                    Vec::new(),
-                    "Uncommitted changes",
-                    None,
-                    &meta,
-                );
-                cell
-            }
             Item::Commit(i) => {
                 let commits = ivars.commits.borrow();
                 let c = &commits[i];
@@ -586,13 +560,16 @@ impl HistoryView {
                 } else {
                     Dot::Solid
                 };
-                let on = matches!(&*selected, Some(Pick::Commit(h)) if *h == c.hash);
+                let on = selected.as_ref() == Some(&c.hash);
                 let cell = commit_cell(
                     mtm,
                     graph.segments(&c.hash, &c.parents),
                     Some((graph.col, dot)),
                     on,
+                    Some(format!("{}, {}", c.subject, c.short())),
                 );
+                let id = format!("history.commit.{}", c.short());
+                cell.setAccessibilityIdentifier(Some(&NSString::from_str(&id)));
                 let color = lane_color(graph.col);
                 let pills = c.refs.iter().map(|r| pill(mtm, r, color)).collect();
                 let meta = format!(" · {} · {}", c.author, history::ago(now(), c.time));
@@ -600,7 +577,7 @@ impl HistoryView {
                 cell
             }
             Item::More => {
-                let cell = commit_cell(mtm, Vec::new(), None, false);
+                let cell = commit_cell(mtm, Vec::new(), None, false, None);
                 let label = text(mtm, "Load more", NSFont::systemFontOfSize(12.0), ACC);
                 add(&cell, &label);
                 eq(&label.centerXAnchor(), &cell.centerXAnchor(), 0.0);
@@ -615,7 +592,6 @@ impl HistoryView {
         let ivars = self.ivars();
         match &*ivars.selected.borrow() {
             None => 0,
-            Some(Pick::Wip) if ivars.files.borrow().is_empty() => 2,
             Some(_) => 1 + ivars.files.borrow().len(),
         }
     }
@@ -628,31 +604,19 @@ impl HistoryView {
             return Some(Retained::into_super(self.header()));
         }
         let files = ivars.files.borrow();
-        match files.get(index - 1) {
-            Some(row) => Some(Retained::into_super(file_list::cell(mtm, row, true, false))),
-            None => {
-                let view = panel(mtm, None, 0.0);
-                let label = text(
-                    mtm,
-                    "Working tree clean.",
-                    NSFont::systemFontOfSize(13.0),
-                    DIM,
-                );
-                add(&view, &label);
-                eq(&label.centerXAnchor(), &view.centerXAnchor(), 0.0);
-                eq(&label.centerYAnchor(), &view.centerYAnchor(), 0.0);
-                Some(Retained::into_super(view))
-            }
-        }
+        let row = files.get(index - 1)?;
+        Some(Retained::into_super(file_list::cell(
+            mtm, row, "history", true, false,
+        )))
     }
 
     fn header(&self) -> Retained<Panel> {
         let mtm = self.mtm();
         let view = panel(mtm, None, 0.0);
-        let commit = self.selected_commit();
-        let title = commit
-            .as_ref()
-            .map_or("Uncommitted changes", |c| c.subject.as_str());
+        let Some(c) = self.selected_commit() else {
+            return view;
+        };
+        let title = c.subject.as_str();
         let h3 = text(mtm, title, semibold(15.0), INK);
         shrinks(&h3);
         h3.setToolTip(Some(&NSString::from_str(title)));
@@ -661,26 +625,6 @@ impl HistoryView {
         at_most(&h3.trailingAnchor(), &view.trailingAnchor(), -12.0);
         line_at(&view, &h3, 0.0, TITLE_LINE);
         let meta_top = TITLE_LINE + 2.0;
-
-        let Some(c) = commit else {
-            let head = self
-                .ivars()
-                .head
-                .borrow()
-                .as_deref()
-                .map_or("HEAD", history::short)
-                .to_string();
-            let meta = text(
-                mtm,
-                &format!("Compared with HEAD ({head})"),
-                NSFont::systemFontOfSize(12.0),
-                DIM,
-            );
-            add(&view, &meta);
-            eq(&meta.leadingAnchor(), &view.leadingAnchor(), 12.0);
-            line_at(&view, &meta, meta_top, META_LINE);
-            return view;
-        };
 
         let code = text(mtm, c.short(), mono(12.0, 0.0), ACC);
         add(&view, &code);
@@ -760,94 +704,53 @@ impl HistoryView {
             TreeKind::File { change } => change.as_ref().map(|c| c.status),
             TreeKind::Folder { .. } => None,
         };
-        let view = match &*ivars.selected.borrow() {
-            Some(Pick::Wip) => View::Diff,
-            Some(Pick::Commit(hash)) => View::Commit(hash.clone()),
-            None => return None,
-        };
+        let view = View::Commit(ivars.selected.borrow().clone()?);
         Some((row.path, view, status))
     }
 
-    /// The working tree's changes, from the project window's git read.
-    pub fn set_changes(&self, changes: Vec<Change>) {
+    /// Whether the working tree has changes, from the project window's git read.
+    pub fn set_clean(&self, clean: bool) {
+        self.ivars().clean.set(clean);
+        self.show_top();
+    }
+
+    fn show_top(&self) {
         let ivars = self.ivars();
-        if *ivars.changes.borrow() == changes {
-            return;
-        }
-        ivars.changes.replace(changes);
-        self.regraph();
-        let pick = ivars.selected.borrow().clone();
-        if pick == Some(Pick::Wip) || pick.is_none() || !self.still_there(pick.as_ref()) {
-            self.select(self.valid(pick));
-        } else {
-            ivars.list.reloadData();
-        }
+        let commit = ivars.selected.borrow().is_some();
+        let clean = ivars.clean.get();
+        ivars.details_scroll.setHidden(!commit);
+        ivars.changes_scroll.setHidden(commit || clean);
+        ivars.empty.setHidden(commit || !clean);
     }
 
     fn regraph(&self) {
         let ivars = self.ivars();
-        let head = ivars.head.borrow();
-        let wip = head
-            .as_deref()
-            .filter(|_| !ivars.changes.borrow().is_empty());
-        let graph = history::graph(&ivars.commits.borrow(), wip);
+        let graph = history::graph(&ivars.commits.borrow());
         let lanes = graph.iter().map(GraphRow::width).max().unwrap_or(1);
         ivars.lanes.set(lanes);
         ivars.graph.replace(graph);
     }
 
-    fn still_there(&self, pick: Option<&Pick>) -> bool {
-        pick.is_some_and(|p| self.index_of(p).is_some())
+    fn valid(&self, hash: Option<String>) -> Option<String> {
+        hash.filter(|h| self.index_of(h).is_some())
     }
 
-    fn valid(&self, pick: Option<Pick>) -> Option<Pick> {
-        pick.filter(|p| self.index_of(p).is_some())
-    }
-
-    fn select(&self, pick: Option<Pick>) {
+    fn select(&self, hash: Option<String>) {
         let ivars = self.ivars();
-        let same = *ivars.selected.borrow() == pick;
-        if !same {
+        if *ivars.selected.borrow() != hash {
             ivars.generation.set(ivars.generation.get().wrapping_add(1));
             ivars.unpushed.set(false);
-        }
-        ivars.selected.replace(pick.clone());
-        match &pick {
-            Some(Pick::Wip) => {
-                let rows = change_rows(&ivars.changes.borrow(), file_list::theme());
-                ivars.files.replace(rows);
-            }
-            Some(Pick::Commit(_)) if same => {}
-            Some(Pick::Commit(_)) => {
-                ivars.files.borrow_mut().clear();
+            ivars.files.borrow_mut().clear();
+            ivars.selected.replace(hash.clone());
+            if hash.is_some() {
                 self.read_details();
             }
-            None => ivars.files.borrow_mut().clear(),
         }
         ivars.list.reloadData();
         ivars.details.reloadData();
-        self.show_details(pick.is_some());
-        if let Some(index) = pick.as_ref().and_then(|p| self.index_of(p)) {
+        self.show_top();
+        if let Some(index) = hash.as_deref().and_then(|h| self.index_of(h)) {
             ivars.list.scrollRowToVisible(index as isize);
-        }
-    }
-
-    fn show_details(&self, show: bool) {
-        let ivars = self.ivars();
-        if ivars.details_scroll.isHidden() != show {
-            return;
-        }
-        ivars.details_scroll.setHidden(!show);
-        if !show {
-            return;
-        }
-        ivars.split.layoutSubtreeIfNeeded();
-        // At its minimum it was never sized by a drag or the saved height, so start it at 1 : 1.25.
-        if ivars.details_scroll.frame().size.height <= MIN_DETAILS + 1.0 {
-            let total = ivars.split.frame().size.height;
-            ivars
-                .split
-                .setPosition_ofDividerAtIndex(total * 1.25 / 2.25, 0);
         }
     }
 
@@ -887,9 +790,8 @@ impl HistoryView {
     }
 
     fn go_to(&self, hash: String) {
-        let pick = Pick::Commit(hash.clone());
-        if self.index_of(&pick).is_some() {
-            return self.select(Some(pick));
+        if self.index_of(&hash).is_some() {
+            return self.select(Some(hash));
         }
         if self.ivars().more.get() || self.ivars().reading.get() {
             self.ivars().wanted.replace(Some(hash));
@@ -919,16 +821,15 @@ impl HistoryView {
                 if known == Some(stamp) {
                     return (stamp, count, None);
                 }
-                (stamp, count, Some(read_log(&project, count)))
+                (stamp, count, Some(history::log(&project, count)))
             },
             |this, (stamp, count, result)| {
                 let ivars = this.ivars();
                 ivars.reading.set(false);
                 match result {
-                    Some(Ok((commits, head))) => {
+                    Some(Ok(commits)) => {
                         ivars.stamp.set(Some(stamp));
                         ivars.more.set(commits.len() == count);
-                        ivars.head.replace(head);
                         this.show_commits(commits);
                         if let Some(hash) = ivars.wanted.take() {
                             this.go_to(hash);
@@ -962,13 +863,13 @@ impl HistoryView {
         ivars.commits.replace(commits);
         self.regraph();
         self.show_note(empty.then_some("No commits yet"));
-        let pick = ivars.selected.borrow().clone();
-        let valid = self.valid(pick.clone());
-        if valid == pick {
+        let selected = ivars.selected.borrow().clone();
+        let valid = self.valid(selected.clone());
+        if valid == selected {
             ivars.list.reloadData();
             ivars.details.reloadData();
             // A push or fetch moves the remote branch, so the selected commit's "not pushed" is read again.
-            if matches!(pick, Some(Pick::Commit(_))) {
+            if selected.is_some() {
                 self.read_details();
             }
         } else {
@@ -982,10 +883,6 @@ impl HistoryView {
         label.setToolTip(note.map(NSString::from_str).as_deref());
         label.setHidden(note.is_none());
     }
-}
-
-fn read_log(project: &Path, count: usize) -> Result<(Vec<Commit>, Option<String>), String> {
-    Ok((history::log(project, count)?, history::head(project)?))
 }
 
 /// `git_stamp` plus the loose refs, which sit below the git folder's own entries.
@@ -1049,43 +946,54 @@ fn scroll_view(mtm: MainThreadMarker, top: f64, bottom: f64) -> Retained<NSScrol
     scroll
 }
 
-/// `target` gets `clickCommitFile:` from the details.
+/// The Changes view: `changes` (the working tree's list) or a commit's files on top, the graph below.
+/// `target` gets `clickCommitFile:` from a commit's files.
 pub fn build(
     mtm: MainThreadMarker,
     project: &Path,
     git_dir: PathBuf,
-    changes: Vec<Change>,
+    changes: Retained<NSScrollView>,
+    clean: bool,
     target: &AnyObject,
 ) -> (Retained<NSView>, Retained<HistoryView>) {
-    let (root, top) = list_view::frame(mtm, "History", None, target);
+    let (root, top) = list_view::frame(mtm, "Changes", None, target);
+    let body = panel(mtm, None, 0.0);
+    add(&root, &body);
+    eq(&body.topAnchor(), &top, 0.0);
+    eq(&body.bottomAnchor(), &root.bottomAnchor(), 0.0);
+    fill_width(&body, &root);
 
-    let split: Retained<Split> =
-        unsafe { msg_send![Split::alloc(mtm), initWithFrame: NSRect::ZERO] };
-    split.setVertical(false);
-    split.setDividerStyle(NSSplitViewDividerStyle::Thin);
-    add(&root, &split);
-    eq(&split.topAnchor(), &top, 0.0);
-    eq(&split.bottomAnchor(), &root.bottomAnchor(), 0.0);
-    fill_width(&split, &root);
-    let list_scroll = scroll_view(mtm, 0.0, 0.0);
+    let upper = panel(mtm, None, 0.0);
+    add(&body, &upper);
+    eq(&upper.topAnchor(), &body.topAnchor(), 0.0);
+    fill_width(&upper, &body);
     let details_scroll = scroll_view(mtm, 12.0, 12.0);
-    split.addArrangedSubview(&list_scroll);
-    split.addArrangedSubview(&details_scroll);
-    for (view, min) in [(&list_scroll, MIN_LIST), (&details_scroll, MIN_DETAILS)] {
-        view.heightAnchor()
-            .constraintGreaterThanOrEqualToConstant(min)
-            .setActive(true);
+    for view in [&*changes, &*details_scroll] {
+        add(&upper, view);
+        fill(view, &upper);
     }
-    split.setHoldingPriority_forSubviewAtIndex(250.0, 0);
-    split.setHoldingPriority_forSubviewAtIndex(260.0, 1);
-    split.setAutosaveName(Some(ns_string!("LookoutHistoryDetails")));
-    // The saved state also restores the details as shown, so hide them after it loads.
-    details_scroll.setHidden(true);
+    let empty = panel(mtm, None, 0.0);
+    list_view::empty_view(mtm, &empty, "No changes", "Working tree matches HEAD.");
+    add(&upper, &empty);
+    fill_width(&empty, &upper);
+    eq(&empty.centerYAnchor(), &upper.centerYAnchor(), 0.0);
+
+    let line = splitter::new(mtm, &upper, &body);
+    add(&body, &line);
+    eq(&line.topAnchor(), &upper.bottomAnchor(), 0.0);
+    height_of(&line, splitter::HEIGHT);
+    fill_width(&line, &body);
+
+    let list_scroll = scroll_view(mtm, 0.0, 0.0);
+    add(&body, &list_scroll);
+    eq(&list_scroll.topAnchor(), &line.bottomAnchor(), 0.0);
+    eq(&list_scroll.bottomAnchor(), &body.bottomAnchor(), 0.0);
+    fill_width(&list_scroll, &body);
 
     let note = text(mtm, "", NSFont::systemFontOfSize(13.0), DIM);
     shrinks(&note);
     note.setHidden(true);
-    add(&root, &note);
+    add(&body, &note);
     eq(&note.centerXAnchor(), &list_scroll.centerXAnchor(), 0.0);
     eq(&note.centerYAnchor(), &list_scroll.centerYAnchor(), 0.0);
     at_most(&note.widthAnchor(), &list_scroll.widthAnchor(), -28.0);
@@ -1097,17 +1005,17 @@ pub fn build(
         git_dir,
         list: list.clone(),
         details: details.clone(),
-        split,
+        changes_scroll: changes,
+        empty,
         details_scroll,
         note,
+        clean: Cell::new(clean),
         commits: RefCell::new(Vec::new()),
         graph: RefCell::new(Vec::new()),
         lanes: Cell::new(1),
-        head: RefCell::new(None),
         count: Cell::new(PAGE),
         unpushed: Cell::new(false),
         more: Cell::new(false),
-        changes: RefCell::new(changes),
         selected: RefCell::new(None),
         files: RefCell::new(Vec::new()),
         wanted: RefCell::new(None),
@@ -1127,6 +1035,7 @@ pub fn build(
         details.setTarget(Some(target));
         details.setAction(Some(sel!(clickCommitFile:)));
     }
+    this.show_top();
     this.reread(true);
     (Retained::into_super(root), this)
 }

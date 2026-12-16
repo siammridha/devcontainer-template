@@ -328,6 +328,8 @@ Parts with no user yet carry `#[allow(dead_code)]` naming the milestone that fir
 
 **Dependencies.** V2-M2.
 
+**Built.** As in the demo, the graph has no Uncommitted changes row; the changes are the top part when no commit is selected, so `history::head` and the graph's uncommitted lane are gone. The drag line is a custom view (`splitter.rs`), not an `NSSplitView`: 7 pt tall, a 0.5 pt line and a 36×5 handle, saved in the `changes split` default. The commit id uses the short hash, as shown in the row. Files view rows also report `files.file.<path>` and `files.folder.<path>` (the demo's ids), since the row view is shared. An accessibility press on any of these rows runs the same action as a click. View > History (⌘2) is gone.
+
 ### V2-M6 · Terminal section
 
 **Objective.** Tasks and other terminals in one section, with clear states.
