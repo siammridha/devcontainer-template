@@ -27,10 +27,6 @@ use objc2_quartz_core::CAMediaTimingFunction;
 
 pub const WIN: u32 = 0x161618;
 pub const TB: u32 = 0x1c1c1f;
-#[allow(dead_code)] // V2-M6 terminal section
-pub const TERM: u32 = 0x0e0e10;
-#[allow(dead_code)] // V2-M6 terminal section
-pub const TERM_INK: u32 = 0xe6e6ea;
 pub const INK: u32 = 0xf2f2f7;
 pub const SOFT: u32 = 0xebebf5;
 pub const DIM: Rgba = Rgba(SOFT, 0.62);
@@ -89,7 +85,7 @@ pub fn hex(color: impl Into<Rgba>) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(part(16), part(8), part(0), alpha)
 }
 
-fn rounded(bounds: NSRect, fill: Option<&NSColor>, border: Option<&NSColor>, radius: f64) {
+pub fn rounded(bounds: NSRect, fill: Option<&NSColor>, border: Option<&NSColor>, radius: f64) {
     let rect = match border {
         Some(_) => NSRect::new(
             NSPoint::new(bounds.origin.x + 0.5, bounds.origin.y + 0.5),
@@ -1270,7 +1266,6 @@ pub fn glass_text_button(
     button
 }
 
-#[allow(dead_code)] // V2-M6 Edit tasks.toml button
 pub fn glass_icon_button(
     mtm: MainThreadMarker,
     spec: GlassButtonSpec,
@@ -1570,28 +1565,23 @@ pub fn status_dot(
     this
 }
 
-#[allow(dead_code)] // V2-M6 terminal rows
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PillKind {
     Attached,
-    Working,
     Exited,
     Plain,
 }
 
-#[allow(dead_code)] // V2-M6 terminal rows
 impl PillKind {
     fn colors(self) -> (Option<Rgba>, Rgba) {
         match self {
             PillKind::Attached => (Some(Rgba(GREEN, 0.25)), GREEN.into()),
-            PillKind::Working => (Some(Rgba(AMBER, 0.25)), AMBER.into()),
             PillKind::Exited => (Some(Rgba(RED, 0.25)), RED.into()),
             PillKind::Plain => (None, DIM),
         }
     }
 }
 
-#[allow(dead_code)] // V2-M6 terminal rows
 pub struct PillIvars {
     tint: Retained<Panel>,
     label: Retained<NSTextField>,
@@ -1612,7 +1602,6 @@ define_class!(
     }
 );
 
-#[allow(dead_code)] // V2-M6 terminal rows
 impl Pill {
     pub fn set(&self, kind: PillKind, text: &str) {
         let ivars = self.ivars();
@@ -1627,7 +1616,6 @@ impl Pill {
     }
 }
 
-#[allow(dead_code)] // V2-M6 terminal rows
 pub fn pill(mtm: MainThreadMarker, kind: PillKind, value: &str, id: &str) -> Retained<Pill> {
     let label = text(mtm, value, NSFont::systemFontOfSize(11.0), DIM);
     let height = label.fittingSize().height + 6.0;

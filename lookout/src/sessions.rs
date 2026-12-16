@@ -74,11 +74,6 @@ fn server_pattern(name: &str) -> String {
     format!("^abduco -[nA] {}( |$)", name.replace('.', r"\."))
 }
 
-pub fn stop_cmd(workspace: &Path, name: &str) -> Result<Cmd, String> {
-    checked(name)?;
-    Ok(exec(workspace, &["pkill", "-f", &server_pattern(name)]))
-}
-
 const RESTART: &str = r#"pkill -f "$1"; i=0; while pgrep -f "$1" >/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; pgrep -f "$1" >/dev/null && { pkill -9 -f "$1"; sleep 0.2; }; exec abduco -n "$2" sh -c "$3""#;
 
 // An exited session's server keeps its name until it is stopped, so a new one can't start before then.
@@ -185,10 +180,6 @@ mod tests {
             ]
         );
         assert_eq!(
-            argv(&stop_cmd(ws(), "web.2").unwrap())[4..],
-            ["pkill", "-f", r"^abduco -[nA] web\.2( |$)"]
-        );
-        assert_eq!(
             argv(&restart_cmd(ws(), "check", "echo checked").unwrap())[4..],
             [
                 "env",
@@ -210,7 +201,6 @@ mod tests {
         for bad in ["", "-x", ".x", "a b", "a/b", "a;b", "a'b"] {
             assert!(start_cmd(ws(), bad, "true").is_err(), "{bad:?}");
             assert!(attach_cmd(ws(), bad, "true").is_err(), "{bad:?}");
-            assert!(stop_cmd(ws(), bad).is_err(), "{bad:?}");
             assert!(restart_cmd(ws(), bad, "true").is_err(), "{bad:?}");
         }
         assert!(valid_name("task.server-2_b"));

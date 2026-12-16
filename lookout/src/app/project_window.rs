@@ -28,8 +28,8 @@ use lookout::container::{
 use lookout::git::{self, Repo};
 use lookout::history;
 use lookout::lists::{
-    Body, Ports, Row, Tag, is_claude, open_command, port_counts, ports_body, sessions_body,
-    shown_command, tasks_body,
+    Body, Ports, Row, State as RowState, is_claude, open_command, port_counts, ports_body,
+    shown_command, terminal_body,
 };
 use lookout::projects::Project;
 use lookout::refresh::Throttle;
@@ -58,8 +58,7 @@ const QUIET: f64 = 0.5;
 // Files that never stop changing, such as a log, would otherwise hold git status back forever.
 const BURST_MAX: f64 = 2.0;
 const TASKS_FILE: &str = ".devcontainer/tasks.toml";
-const TERMINAL_NOTE: &str =
-    "Started tasks run detached in abduco. Open one to attach a terminal window.";
+const TERMINAL_NOTE: &str = "Tasks and terminals keep running in the background. Open one to see it in a terminal window. Closing the window keeps it running.";
 const PORTS_NOTE: &str = "Ports come from appPort in devcontainer.json. When another open project already publishes the same port, Lookout maps this one to the next free port on your Mac. The dev container CLI publishes them; it doesn't auto-forward like VS Code.";
 
 const VIEWS: [(&str, &str, &str); 4] = [
@@ -237,7 +236,7 @@ define_class!(
         fn start_row(&self, sender: Option<&NSControl>) {
             let Some(row) = self.row(sender) else { return };
             let path = &self.ivars().project.path;
-            let cmd = if row.tag == Tag::Exited {
+            let cmd = if row.state == RowState::Exited {
                 sessions::restart_cmd(path, &row.name, &row.cmd)
             } else {
                 sessions::start_cmd(path, &row.name, &row.cmd)
@@ -307,15 +306,6 @@ define_class!(
             self.open_file(TASKS_FILE, View::File, None);
         }
 
-        #[unsafe(method(stopRow:))]
-        fn stop_row(&self, sender: Option<&NSControl>) {
-            let Some(row) = self.row(sender) else { return };
-            self.run_session_cmd(
-                sessions::stop_cmd(&self.ivars().project.path, &row.name),
-                "No abduco process matched this session, so nothing was stopped.",
-                None,
-            );
-        }
     }
 );
 
@@ -1246,33 +1236,15 @@ impl ProjectWindow {
             }
             _ => {}
         }
-        let new_terminal = running && matches!(&*sessions, Some(Sessions::List(_)));
-        let button = if new_terminal {
-            Some(("+ New terminal", sel!(newTerminal:)))
-        } else {
-            path.join(TASKS_FILE)
-                .is_file()
-                .then_some(("Edit tasks.toml", sel!(editTasks:)))
-        };
-        let task_rows = tasks_body(running, sessions.as_ref(), &tasks);
-        let session_rows = sessions_body(
-            running,
-            sessions.as_ref(),
-            tasks.as_deref().unwrap_or_default(),
-            |name| terminal_open(path, name),
-        );
-        // Until V2-M6 splits them, a task's session is listed only once, as its task.
-        let body = match (task_rows, session_rows) {
-            (Body::Rows(mut rows), Body::Rows(more)) => {
-                let more: Vec<_> = more
-                    .into_iter()
-                    .filter(|s| !rows.iter().any(|t| t.name == s.name))
-                    .collect();
-                rows.extend(more);
-                Body::Rows(rows)
-            }
-            (rows @ Body::Rows(_), _) | (_, rows) => rows,
-        };
+        let button = running.then_some((
+            "+ New terminal",
+            "New terminal",
+            "terminal.newTerminal",
+            sel!(newTerminal:),
+        ));
+        let body = terminal_body(running, sessions.as_ref(), &tasks, |name| {
+            terminal_open(path, name)
+        });
         self.show_list("Terminal", button, body);
     }
 
@@ -1288,14 +1260,18 @@ impl ProjectWindow {
         ivars.file_list.take();
         ivars.history.take();
         let note = match (name, &body) {
-            ("Terminal", Body::Rows(_)) => Some(TERMINAL_NOTE),
+            ("Terminal", Body::Terminal { .. }) => Some(TERMINAL_NOTE),
             ("Ports", Body::Ports(_)) => Some(PORTS_NOTE),
             _ => None,
         };
         let list = list_view::build(self.mtm(), name, button, &body, note, self);
         self.replace_list(list);
         *ivars.rows.borrow_mut() = match body {
-            Body::Rows(rows) => rows,
+            Body::Terminal { tasks, others } => tasks
+                .unwrap_or_default()
+                .into_iter()
+                .chain(others)
+                .collect(),
             Body::Ports(_) | Body::Empty(..) => Vec::new(),
         };
     }
