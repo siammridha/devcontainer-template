@@ -8,9 +8,10 @@ use objc2::{
     msg_send, sel,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSAnimationContext, NSAutoresizingMaskOptions, NSBezelStyle, NSBezierPath,
-    NSButton, NSCellImagePosition, NSColor, NSControl, NSControlBorderShape, NSControlSize,
-    NSEvent, NSFont, NSFontAttributeName, NSFontWeightBold, NSFontWeightSemibold,
+    NSAccessibility, NSAccessibilityGroupRole, NSAccessibilityRadioButtonRole,
+    NSAccessibilityRadioGroupRole, NSAnimationContext, NSAutoresizingMaskOptions, NSBezelStyle,
+    NSBezierPath, NSButton, NSCellImagePosition, NSColor, NSControl, NSControlBorderShape,
+    NSControlSize, NSEvent, NSFont, NSFontAttributeName, NSFontWeightBold, NSFontWeightSemibold,
     NSForegroundColorAttributeName, NSGlassEffectView, NSGlassEffectViewStyle, NSGradient, NSImage,
     NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLayoutAnchor,
     NSLayoutConstraintOrientation, NSLineBreakMode, NSLineCapStyle, NSLineJoinStyle, NSMenuItem,
@@ -20,7 +21,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSCopying, NSData, NSDictionary, NSNotification,
-    NSNotificationCenter, NSPoint, NSRect, NSSize, NSString,
+    NSNotificationCenter, NSNumber, NSPoint, NSRect, NSSize, NSString,
 };
 use objc2_quartz_core::CAMediaTimingFunction;
 
@@ -1269,4 +1270,215 @@ pub fn glass_icon_button(
     button.setToolTip(Some(&tip));
     size(&button, 36.0, 36.0);
     button
+}
+
+pub struct GroupItem<'a> {
+    pub icon: Icon<'a>,
+    pub side: f64,
+    pub label: &'a str,
+    pub id: &'a str,
+    pub tag: isize,
+}
+
+pub fn glass_icon_group(
+    mtm: MainThreadMarker,
+    items: &[GroupItem],
+    action: Sel,
+    target: Option<&AnyObject>,
+) -> Retained<NSGlassEffectView> {
+    let (group, content) = glass(mtm, 18.0);
+    size(&group, 36.0 * items.len() as f64, 36.0);
+    let mut x = 0.0;
+    for item in items {
+        let button = unsafe {
+            NSButton::buttonWithImage_target_action(
+                &icon_image(item.icon, None, item.side),
+                target,
+                Some(action),
+                mtm,
+            )
+        };
+        button.setBordered(false);
+        button.setImageScaling(NSImageScaling::ScaleNone);
+        button.setContentTintColor(Some(&hex(DIM)));
+        button.setTag(item.tag);
+        let label = NSString::from_str(item.label);
+        button.setToolTip(Some(&label));
+        button.setAccessibilityLabel(Some(&label));
+        button.setAccessibilityIdentifier(Some(&NSString::from_str(item.id)));
+        add(&content, &button);
+        size(&button, 36.0, 36.0);
+        eq(&button.leadingAnchor(), &content.leadingAnchor(), x);
+        eq(&button.topAnchor(), &content.topAnchor(), 0.0);
+        x += 36.0;
+    }
+    group.setAccessibilityElement(true);
+    group.setAccessibilityRole(Some(unsafe { NSAccessibilityGroupRole }));
+    group
+}
+
+pub struct MarkIvars {
+    fill: Retained<NSColor>,
+    border: Retained<NSColor>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LookoutSegmentMark"]
+    #[ivars = MarkIvars]
+    pub struct SegmentMark;
+
+    impl SegmentMark {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *mut NSView {
+            std::ptr::null_mut()
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let ivars = self.ivars();
+            let b = self.bounds();
+            let inner = NSRect::new(
+                NSPoint::new(b.origin.x + 0.25, b.origin.y + 0.25),
+                NSSize::new(b.size.width - 0.5, b.size.height - 0.5),
+            );
+            let r = inner.size.width.min(inner.size.height) / 2.0;
+            let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inner, r, r);
+            ivars.fill.setFill();
+            path.fill();
+            ivars.border.setStroke();
+            path.setLineWidth(0.5);
+            path.stroke();
+        }
+    }
+);
+
+pub struct SegmentIvars {
+    buttons: Vec<Retained<NSButton>>,
+    mark: Retained<SegmentMark>,
+    selected: Cell<usize>,
+}
+
+define_class!(
+    #[unsafe(super(NSControl, NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LookoutGlassSegment"]
+    #[ivars = SegmentIvars]
+    pub struct GlassSegment;
+
+    impl GlassSegment {
+        #[unsafe(method(pick:))]
+        fn pick(&self, sender: &NSButton) {
+            self.select(sender.tag() as usize, true);
+            unsafe { self.sendAction_to(self.action(), self.target().as_deref()) };
+        }
+    }
+);
+
+impl GlassSegment {
+    pub fn selected(&self) -> usize {
+        self.ivars().selected.get()
+    }
+
+    pub fn select(&self, index: usize, animate: bool) {
+        let ivars = self.ivars();
+        ivars.selected.set(index);
+        for (i, button) in ivars.buttons.iter().enumerate() {
+            let on = i == index;
+            let font = if on {
+                NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightSemibold })
+            } else {
+                NSFont::systemFontOfSize(12.0)
+            };
+            button.setFont(Some(&font));
+            button.setContentTintColor(Some(&hex(if on { INK.into() } else { DIM })));
+            unsafe { button.setAccessibilityValue(Some(&NSNumber::new_i32(i32::from(on)))) };
+        }
+        let to = ivars.buttons[index].frame();
+        if animate {
+            slide(&ivars.mark, to);
+        } else {
+            ivars.mark.setFrame(to);
+        }
+    }
+}
+
+pub fn glass_segment(
+    mtm: MainThreadMarker,
+    id: &str,
+    items: &[(&str, &str)],
+    selected: usize,
+    action: Sel,
+    target: Option<&AnyObject>,
+) -> Retained<GlassSegment> {
+    let height = 36.0;
+    let mut x = 3.0;
+    let buttons: Vec<_> = items
+        .iter()
+        .enumerate()
+        .map(|(i, &(title, button_id))| {
+            let button = unsafe {
+                NSButton::buttonWithTitle_target_action(
+                    &NSString::from_str(title),
+                    None,
+                    Some(sel!(pick:)),
+                    mtm,
+                )
+            };
+            button.setBordered(false);
+            button.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, unsafe {
+                NSFontWeightSemibold
+            })));
+            button.sizeToFit();
+            let width = button.frame().size.width + 24.0;
+            button.setFrame(NSRect::new(
+                NSPoint::new(x, 3.0),
+                NSSize::new(width, height),
+            ));
+            button.setTag(i as isize);
+            button.setAccessibilityIdentifier(Some(&NSString::from_str(button_id)));
+            button.setAccessibilityRole(Some(unsafe { NSAccessibilityRadioButtonRole }));
+            x += width;
+            button
+        })
+        .collect();
+    let mark = SegmentMark::alloc(mtm).set_ivars(MarkIvars {
+        fill: hex(Rgba(WHITE, 0.14)),
+        border: hex(Rgba(WHITE, 0.18)),
+    });
+    let mark: Retained<SegmentMark> =
+        unsafe { msg_send![super(mark), initWithFrame: NSRect::ZERO] };
+    let this = GlassSegment::alloc(mtm).set_ivars(SegmentIvars {
+        buttons,
+        mark,
+        selected: Cell::new(selected),
+    });
+    let this: Retained<GlassSegment> =
+        unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+    this.setTranslatesAutoresizingMaskIntoConstraints(false);
+    let (glass_view, content) = glass(mtm, height / 2.0 + 3.0);
+    add(&this, &glass_view);
+    fill(&glass_view, &this);
+    size(&this, x + 3.0, height + 6.0);
+    let ivars = this.ivars();
+    content.addSubview(&ivars.mark);
+    for button in &ivars.buttons {
+        unsafe { button.setTarget(Some(&this)) };
+        content.addSubview(button);
+    }
+    unsafe {
+        this.setTarget(target);
+        this.setAction(Some(action));
+    }
+    this.setAccessibilityElement(true);
+    this.setAccessibilityRole(Some(unsafe { NSAccessibilityRadioGroupRole }));
+    this.setAccessibilityIdentifier(Some(&NSString::from_str(id)));
+    this.select(selected, false);
+    this
 }
