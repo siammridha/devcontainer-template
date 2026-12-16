@@ -358,6 +358,8 @@ Parts with no user yet carry `#[allow(dead_code)]` naming the milestone that fir
 
 **Dependencies.** V2-M2.
 
+**Built.** As decided while building: V2 changes only the UI and its organization, with no new features. So the last lines under a running row and the "working" pill are left out (abduco keeps no output, and reading it would be a new feature). The Tasks and Other terminals lists are one section; the Kill buttons, `stopRow:` and `sessions::stop_cmd` are gone. The container-stopped empty state is the demo's: "Start it with the Start button on the toolbar to run tasks and terminals." The Edit tasks.toml button is always shown, as in the demo.
+
 ### V2-M7 · Files and Ports sections
 
 **Objective.** Glass controls in Files and Ports, and creating files and folders in place.

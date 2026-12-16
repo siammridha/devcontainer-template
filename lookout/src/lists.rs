@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::config::AppPort;
 use crate::container::{Container, own_container, owner};
-use crate::sessions::{SHELL, Session, Sessions};
+use crate::sessions::{SHELL, Sessions};
 use crate::tasks::{Task, symbol};
 
 pub const NO_ABDUCO: (&str, &str) = (
@@ -11,22 +11,20 @@ pub const NO_ABDUCO: (&str, &str) = (
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tag {
-    Open,
-    Detached,
-    Running,
-    Exited,
+pub enum State {
     Stopped,
+    Attached,
+    Detached,
+    Exited,
 }
 
-impl Tag {
+impl State {
     pub fn text(self) -> &'static str {
         match self {
-            Tag::Open => "open",
-            Tag::Detached => "detached",
-            Tag::Running => "running",
-            Tag::Exited => "exited",
-            Tag::Stopped => "stopped",
+            State::Stopped => "stopped",
+            State::Attached => "attached",
+            State::Detached => "detached",
+            State::Exited => "exited",
         }
     }
 }
@@ -35,17 +33,17 @@ impl Tag {
 pub enum Primary {
     Open,
     Show,
-    Start { enabled: bool },
+    Start,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
     pub name: String,
+    pub task: bool,
     pub symbol: &'static str,
-    pub tag: Tag,
+    pub state: State,
     pub cmd: String,
     pub primary: Primary,
-    pub stop: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,9 +55,12 @@ pub struct PortRow {
     pub line: String,
 }
 
+/// The task rows, or the empty state shown in their place.
+pub type TaskRows = Result<Vec<Row>, (String, String)>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Body {
-    Rows(Vec<Row>),
+    Terminal { tasks: TaskRows, others: Vec<Row> },
     Ports(Vec<PortRow>),
     Empty(String, String),
 }
@@ -100,93 +101,92 @@ fn session_symbol(name: &str, tasks: &[Task]) -> &'static str {
     }
 }
 
-pub fn sessions_body(
+fn running_state(open: bool) -> State {
+    if open {
+        State::Attached
+    } else {
+        State::Detached
+    }
+}
+
+pub fn terminal_body(
     running: bool,
     sessions: Option<&Sessions>,
-    tasks: &[Task],
+    tasks: &Result<Vec<Task>, String>,
     open: impl Fn(&str) -> bool,
 ) -> Body {
     if !running {
-        return empty("Container stopped", "Start it to run sessions.");
+        return empty(
+            "Container stopped",
+            "Start it with the Start button on the toolbar to run tasks and terminals.",
+        );
     }
     let list = match sessions {
-        None => return empty("Reading sessions…", ""),
+        None => return empty("Loading…", ""),
         Some(Sessions::NoAbduco) => return empty(NO_ABDUCO.0, NO_ABDUCO.1),
-        Some(Sessions::Failed(e)) => return empty("Could not read the sessions", e),
-        Some(Sessions::List(list)) if list.is_empty() => {
-            return empty("No sessions", "Start a task or open a new terminal.");
-        }
+        Some(Sessions::Failed(e)) => return empty("Could not read the terminals", e),
         Some(Sessions::List(list)) => list,
     };
-    let rows = list
+    let known = tasks.as_deref().unwrap_or_default();
+    let task_rows = match tasks {
+        Err(e) => Err(("Could not read tasks.toml".to_string(), e.clone())),
+        Ok(tasks) if tasks.is_empty() => Err((
+            "No tasks".to_string(),
+            "Add some to tasks.toml.".to_string(),
+        )),
+        Ok(tasks) => Ok(tasks
+            .iter()
+            .map(|t| {
+                let session = list.iter().find(|s| s.name == t.name);
+                let is_open = open(&t.name);
+                let state = match session {
+                    None => State::Stopped,
+                    Some(s) if s.exited => State::Exited,
+                    Some(_) => running_state(is_open),
+                };
+                let primary = match state {
+                    State::Stopped | State::Exited => Primary::Start,
+                    _ if is_open => Primary::Show,
+                    _ => Primary::Open,
+                };
+                Row {
+                    name: t.name.clone(),
+                    task: true,
+                    symbol: symbol(&t.icon),
+                    state,
+                    cmd: t.cmd.clone(),
+                    primary,
+                }
+            })
+            .collect()),
+    };
+    let others = list
         .iter()
+        .filter(|s| task(&s.name, known).is_none())
         .map(|s| {
             let is_open = open(&s.name);
             Row {
                 name: s.name.clone(),
-                symbol: session_symbol(&s.name, tasks),
-                tag: if s.exited {
-                    Tag::Exited
-                } else if is_open {
-                    Tag::Open
+                task: false,
+                symbol: session_symbol(&s.name, known),
+                state: if s.exited {
+                    State::Exited
                 } else {
-                    Tag::Detached
+                    running_state(is_open)
                 },
-                cmd: shown_command(&s.name, tasks).to_string(),
+                cmd: shown_command(&s.name, known).to_string(),
                 primary: if is_open {
                     Primary::Show
                 } else {
                     Primary::Open
                 },
-                stop: true,
             }
         })
         .collect();
-    Body::Rows(rows)
-}
-
-pub fn tasks_body(
-    running: bool,
-    sessions: Option<&Sessions>,
-    tasks: &Result<Vec<Task>, String>,
-) -> Body {
-    let tasks = match tasks {
-        Err(e) => return empty("Could not read tasks.toml", e),
-        Ok(tasks) if tasks.is_empty() => {
-            return empty("No tasks", "Add some to .devcontainer/tasks.toml.");
-        }
-        Ok(tasks) => tasks,
-    };
-    let live: &[Session] = match sessions {
-        Some(Sessions::NoAbduco) if running => return empty(NO_ABDUCO.0, NO_ABDUCO.1),
-        Some(Sessions::Failed(e)) if running => {
-            return empty("Could not read the sessions", e);
-        }
-        Some(Sessions::List(list)) if running => list,
-        _ => &[],
-    };
-    let rows = tasks
-        .iter()
-        .map(|t| {
-            let session = live.iter().find(|s| s.name == t.name);
-            Row {
-                name: t.name.clone(),
-                symbol: symbol(&t.icon),
-                tag: match session {
-                    Some(s) if s.exited => Tag::Exited,
-                    Some(_) => Tag::Running,
-                    None => Tag::Stopped,
-                },
-                cmd: t.cmd.clone(),
-                primary: match session {
-                    Some(s) if !s.exited => Primary::Open,
-                    _ => Primary::Start { enabled: running },
-                },
-                stop: false,
-            }
-        })
-        .collect();
-    Body::Rows(rows)
+    Body::Terminal {
+        tasks: task_rows,
+        others,
+    }
 }
 
 pub fn ports_body(ports: Option<&Ports>, workspace: &Path) -> Body {
@@ -272,7 +272,7 @@ mod tests {
     fn live(list: &[(&str, bool)]) -> Sessions {
         Sessions::List(
             list.iter()
-                .map(|&(name, exited)| Session {
+                .map(|&(name, exited)| crate::sessions::Session {
                     name: name.into(),
                     exited,
                 })
@@ -280,112 +280,106 @@ mod tests {
         )
     }
 
-    fn rows(body: Body) -> Vec<Row> {
-        match body {
-            Body::Rows(rows) => rows,
-            Body::Empty(title, _) => panic!("expected rows, got empty state {title:?}"),
-            Body::Ports(_) => panic!("expected rows, got ports"),
-        }
-    }
-
     fn title(body: Body) -> String {
         match body {
             Body::Empty(title, _) => title,
-            Body::Rows(_) | Body::Ports(_) => panic!("expected an empty state"),
+            Body::Terminal { .. } | Body::Ports(_) => panic!("expected an empty state"),
+        }
+    }
+
+    fn terminal(
+        sessions: &Sessions,
+        tasks: &Result<Vec<Task>, String>,
+        open: &[&str],
+    ) -> (TaskRows, Vec<Row>) {
+        let body = terminal_body(true, Some(sessions), tasks, |n| open.contains(&n));
+        match body {
+            Body::Terminal { tasks, others } => (tasks, others),
+            _ => panic!("expected the terminal section"),
         }
     }
 
     #[test]
-    fn sessions_show_open_detached_and_exited() {
-        let sessions = live(&[("claude", false), ("shell-1", false), ("check", true)]);
-        let rows = rows(sessions_body(true, Some(&sessions), &tasks(), |n| {
-            n == "claude"
-        }));
-        assert_eq!(rows[0].tag, Tag::Open);
-        assert_eq!(rows[0].primary, Primary::Show);
-        assert_eq!(rows[0].symbol, "sparkles");
-        assert_eq!(rows[0].cmd, "claude");
-        assert_eq!(rows[1].tag, Tag::Detached);
-        assert_eq!(rows[1].primary, Primary::Open);
-        assert_eq!(rows[1].symbol, "terminal");
-        assert_eq!(rows[1].cmd, "$SHELL -l");
-        assert_eq!(rows[2].tag, Tag::Exited);
-        assert!(rows.iter().all(|r| r.stop));
+    fn tasks_show_stopped_attached_detached_and_exited() {
+        let sessions = live(&[("claude", false), ("server", false), ("check", true)]);
+        let (tasks, others) = terminal(&sessions, &Ok(tasks()), &["claude"]);
+        let tasks = tasks.unwrap();
+        assert!(others.is_empty());
+        assert_eq!(tasks[0].state, State::Attached);
+        assert_eq!(tasks[0].primary, Primary::Show);
+        assert_eq!(tasks[1].state, State::Detached);
+        assert_eq!(tasks[1].primary, Primary::Open);
+        assert_eq!(tasks[1].cmd, "python3 -m http.server 8080");
+        assert_eq!(tasks[2].state, State::Exited);
+        assert_eq!(tasks[2].primary, Primary::Start);
+        assert!(tasks.iter().all(|r| r.task));
+
+        let (stopped, _) = terminal(&live(&[]), &Ok(super::tests::tasks()), &[]);
+        let stopped = stopped.unwrap();
+        assert!(stopped.iter().all(|r| r.state == State::Stopped));
+        assert!(stopped.iter().all(|r| r.primary == Primary::Start));
+        assert_eq!(State::Stopped.text(), "stopped");
     }
 
     #[test]
-    fn sessions_empty_states() {
+    fn other_terminals_are_the_sessions_that_are_not_tasks() {
+        let sessions = live(&[("server", false), ("shell-1", false), ("shell-2", true)]);
+        let (_, others) = terminal(&sessions, &Ok(tasks()), &["shell-1"]);
+        let names: Vec<_> = others.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["shell-1", "shell-2"]);
+        assert_eq!(others[0].state, State::Attached);
+        assert_eq!(others[0].primary, Primary::Show);
+        assert_eq!(others[0].symbol, "terminal");
+        assert_eq!(others[0].cmd, "$SHELL -l");
+        assert_eq!(others[1].state, State::Exited);
+        assert_eq!(others[1].primary, Primary::Open);
+        assert!(others.iter().all(|r| !r.task));
+    }
+
+    #[test]
+    fn terminal_empty_states() {
         let none = |_: &str| false;
         assert_eq!(
-            title(sessions_body(
+            title(terminal_body(
                 false,
                 Some(&live(&[("a", false)])),
-                &[],
+                &Ok(tasks()),
                 none
             )),
             "Container stopped"
         );
         assert_eq!(
-            title(sessions_body(true, None, &[], none)),
-            "Reading sessions…"
+            title(terminal_body(true, None, &Ok(tasks()), none)),
+            "Loading…"
         );
         assert_eq!(
-            title(sessions_body(true, Some(&live(&[])), &[], none)),
-            "No sessions"
-        );
-        assert_eq!(
-            title(sessions_body(true, Some(&Sessions::NoAbduco), &[], none)),
+            title(terminal_body(
+                true,
+                Some(&Sessions::NoAbduco),
+                &Ok(tasks()),
+                none
+            )),
             NO_ABDUCO.0
         );
         assert_eq!(
-            sessions_body(true, Some(&Sessions::Failed("boom".into())), &[], none),
-            Body::Empty("Could not read the sessions".into(), "boom".into())
-        );
-    }
-
-    #[test]
-    fn tasks_show_running_exited_and_stopped() {
-        let sessions = live(&[("server", false), ("check", true)]);
-        let rows = rows(tasks_body(true, Some(&sessions), &Ok(tasks())));
-        assert_eq!(rows[0].tag, Tag::Stopped);
-        assert_eq!(rows[0].primary, Primary::Start { enabled: true });
-        assert_eq!(rows[1].tag, Tag::Running);
-        assert_eq!(rows[1].primary, Primary::Open);
-        assert_eq!(rows[1].cmd, "python3 -m http.server 8080");
-        assert_eq!(rows[2].tag, Tag::Exited);
-        assert_eq!(rows[2].primary, Primary::Start { enabled: true });
-        assert!(rows.iter().all(|r| !r.stop));
-    }
-
-    #[test]
-    fn tasks_cannot_start_while_the_container_is_stopped() {
-        let sessions = live(&[("server", false)]);
-        let rows = rows(tasks_body(false, Some(&sessions), &Ok(tasks())));
-        assert!(rows.iter().all(|r| r.tag == Tag::Stopped));
-        assert!(
-            rows.iter()
-                .all(|r| r.primary == Primary::Start { enabled: false })
-        );
-    }
-
-    #[test]
-    fn tasks_empty_states() {
-        assert_eq!(title(tasks_body(true, None, &Ok(vec![]))), "No tasks");
-        assert_eq!(
-            tasks_body(true, None, &Err("bad file".into())),
-            Body::Empty("Could not read tasks.toml".into(), "bad file".into())
-        );
-        assert_eq!(
-            title(tasks_body(true, Some(&Sessions::NoAbduco), &Ok(tasks()))),
-            NO_ABDUCO.0
-        );
-        assert_eq!(
-            title(tasks_body(
+            terminal_body(
                 true,
                 Some(&Sessions::Failed("boom".into())),
-                &Ok(tasks())
-            )),
-            "Could not read the sessions"
+                &Ok(tasks()),
+                none
+            ),
+            Body::Empty("Could not read the terminals".into(), "boom".into())
+        );
+        let (tasks, others) = terminal(&live(&[]), &Ok(vec![]), &[]);
+        assert_eq!(
+            tasks,
+            Err(("No tasks".into(), "Add some to tasks.toml.".into()))
+        );
+        assert!(others.is_empty());
+        let (tasks, _) = terminal(&live(&[]), &Err("bad file".into()), &[]);
+        assert_eq!(
+            tasks,
+            Err(("Could not read tasks.toml".into(), "bad file".into()))
         );
     }
 
@@ -399,9 +393,8 @@ mod tests {
 
     #[test]
     fn a_claude_session_without_a_task_gets_the_sparkle_icon() {
-        let sessions = live(&[("claude", false)]);
-        let rows = rows(sessions_body(true, Some(&sessions), &[], |_| false));
-        assert_eq!(rows[0].symbol, "sparkles");
+        let (_, others) = terminal(&live(&[("claude", false)]), &Ok(vec![]), &[]);
+        assert_eq!(others[0].symbol, "sparkles");
         assert_eq!(session_symbol("claude", &[]), "sparkles");
         assert_eq!(session_symbol("shell-1", &[]), "terminal");
         assert_eq!(session_symbol("server", &tasks()), "server.rack");
