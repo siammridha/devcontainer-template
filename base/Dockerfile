@@ -5,8 +5,8 @@
 # devcontainer.metadata label near the end holds the shared dev container
 # settings (mounts, env vars, extensions).
 #
-# Built by GitHub Actions (.github/workflows/build-devbase.yml) when a v* tag
-# is pushed, and published as ghcr.io/siammridha/devbase:latest. To pick up a
+# Built on the Mac by release-devbase.sh and published as
+# ghcr.io/siammridha/devbase:latest. To pick up a
 # new release, run "Rebuild Container" in each project (with the "pull"
 # option, or after `docker pull ghcr.io/siammridha/devbase:latest`).
 
