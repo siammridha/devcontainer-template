@@ -10,17 +10,17 @@ use objc2::{
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityGroupRole, NSAccessibilityRadioButtonRole,
     NSAccessibilityRadioGroupRole, NSAccessibilityStaticTextRole, NSAnimationContext,
-    NSAutoresizingMaskOptions, NSBezelStyle, NSBezierPath, NSButton, NSCellImagePosition, NSColor,
-    NSControl, NSControlBorderShape, NSControlSize, NSEvent, NSFont, NSFontAttributeName,
-    NSFontWeightBold, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGlassEffectView,
-    NSGlassEffectViewStyle, NSGradient, NSImage, NSImageScaling, NSImageSymbolConfiguration,
-    NSImageView, NSLayoutAnchor, NSLayoutConstraintOrientation, NSLineBreakMode, NSLineCapStyle,
-    NSLineJoinStyle, NSMenuItem, NSTextAlignment, NSTextField, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSWindow, NSWindowDidBecomeKeyNotification,
-    NSWindowDidResignKeyNotification, NSWorkspace,
+    NSApplication, NSAutoresizingMaskOptions, NSBezelStyle, NSBezierPath, NSButton,
+    NSCellImagePosition, NSColor, NSControl, NSControlBorderShape, NSControlSize, NSEvent, NSFont,
+    NSFontAttributeName, NSFontWeightBold, NSFontWeightSemibold, NSForegroundColorAttributeName,
+    NSGlassEffectView, NSGlassEffectViewStyle, NSGradient, NSImage, NSImageScaling,
+    NSImageSymbolConfiguration, NSImageView, NSLayoutAnchor, NSLayoutConstraintOrientation,
+    NSLineBreakMode, NSLineCapStyle, NSLineJoinStyle, NSMenuItem, NSTableView, NSTextAlignment,
+    NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
+    NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification, NSWorkspace,
 };
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSCopying, NSData, NSDictionary, NSNotification,
+    NSArray, NSAttributedString, NSCopying, NSData, NSDictionary, NSIndexSet, NSNotification,
     NSNotificationCenter, NSNumber, NSPoint, NSRect, NSSize, NSString,
 };
 use objc2_quartz_core::CAMediaTimingFunction;
@@ -130,6 +130,40 @@ fn in_frame(view: &NSView, point: NSPoint) -> bool {
 
 fn redraw(view: &NSView) {
     view.setNeedsDisplay(true);
+}
+
+/// An accessibility press on a table cell runs the table's action as a click on its row would.
+pub fn press_row(cell: &NSView, mtm: MainThreadMarker) {
+    let mut view = unsafe { cell.superview() };
+    while let Some(v) = view {
+        if let Ok(table) = v.clone().downcast::<NSTableView>() {
+            let row = table.rowForView(cell);
+            let Some(action) = table.action().filter(|_| row >= 0) else {
+                return;
+            };
+            let rows = NSIndexSet::indexSetWithIndex(row as usize);
+            table.selectRowIndexes_byExtendingSelection(&rows, false);
+            let target = table.target();
+            unsafe {
+                NSApplication::sharedApplication(mtm).sendAction_to_from(
+                    action,
+                    target.as_deref(),
+                    Some(&table),
+                )
+            };
+            unsafe { table.deselectAll(None) };
+            return;
+        }
+        view = unsafe { v.superview() };
+    }
+}
+
+/// The row a click or an accessibility press (see `press_row`) acted on.
+pub fn pressed_row(table: &NSTableView) -> isize {
+    match table.clickedRow() {
+        -1 => table.selectedRow(),
+        row => row,
+    }
 }
 
 pub fn track_hover(view: &NSView) {

@@ -24,6 +24,16 @@ impl Status {
             Status::Conflict => "!",
         }
     }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Status::Modified => "modified",
+            Status::Untracked => "untracked",
+            Status::Added => "added",
+            Status::Deleted => "deleted",
+            Status::Conflict => "conflict",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

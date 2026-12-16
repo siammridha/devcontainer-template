@@ -10,8 +10,8 @@ use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSColor, NSControlTextEditingDelegate, NSEvent, NSFocusRingType, NSFont, NSFontAttributeName,
-    NSFontDescriptor, NSFontWeightBold, NSForegroundColorAttributeName,
+    NSAccessibility, NSColor, NSControlTextEditingDelegate, NSEvent, NSFocusRingType, NSFont,
+    NSFontAttributeName, NSFontDescriptor, NSFontWeightBold, NSForegroundColorAttributeName,
     NSLayoutConstraintOrientation, NSRectFill, NSScrollView, NSStrikethroughStyleAttributeName,
     NSTableColumn, NSTableColumnResizingOptions, NSTableView, NSTableViewDataSource,
     NSTableViewDelegate, NSTableViewGridLineStyle, NSTableViewSelectionHighlightStyle,
@@ -29,8 +29,8 @@ use lookout::tree::{FileRow, Kind};
 
 use super::style::{
     DIM, GIT_ADDED, GIT_CONFLICT, GIT_DELETED, GIT_IGNORED, GIT_MODIFIED, GIT_UNTRACKED, GREEN,
-    RED, Rgba, SEL, VS_FOREGROUND, WHITE, add, at_most, dot, eq, fill_width, hex, shrinks, text,
-    track_hover,
+    RED, Rgba, SEL, VS_FOREGROUND, WHITE, add, at_most, dot, eq, fill_width, hex, press_row,
+    shrinks, text, track_hover,
 };
 use super::{in_background, list_view};
 
@@ -102,6 +102,7 @@ pub fn status_color(status: Status) -> u32 {
 pub struct CellIvars {
     hover: Cell<bool>,
     selected: bool,
+    label: String,
 }
 
 define_class!(
@@ -157,6 +158,35 @@ define_class!(
             self.ivars().hover.set(false);
             self.setNeedsDisplay(true);
         }
+
+        #[unsafe(method(isAccessibilityElement))]
+        fn is_accessibility_element(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method_id(accessibilityRole))]
+        fn accessibility_role(&self) -> Option<Retained<NSString>> {
+            Some(NSString::from_str("AXButton"))
+        }
+
+        #[unsafe(method_id(accessibilityLabel))]
+        fn accessibility_label(&self) -> Option<Retained<NSString>> {
+            Some(NSString::from_str(&self.ivars().label))
+        }
+
+        // The press reloads the table, which would remove this cell during its own call.
+        #[unsafe(method(accessibilityPerformPress))]
+        fn accessibility_perform_press(&self) -> bool {
+            let _: () = unsafe {
+                msg_send![self, performSelector: sel!(lookoutPress), withObject: None::<&AnyObject>, afterDelay: 0.0f64]
+            };
+            true
+        }
+
+        #[unsafe(method(lookoutPress))]
+        fn lookout_press(&self) {
+            press_row(self, self.mtm());
+        }
     }
 );
 
@@ -184,17 +214,32 @@ fn mono(point: f64, weight: f64) -> Retained<NSFont> {
     NSFont::monospacedSystemFontOfSize_weight(point, weight)
 }
 
+/// `area` starts the accessibility id: `<area>.file.<path>` or `<area>.folder.<path>`.
 pub fn cell(
     mtm: MainThreadMarker,
     row: &FileRow,
+    area: &str,
     flat: bool,
     selected: bool,
 ) -> Retained<FileCell> {
+    let path = &row.path;
+    let (label, id) = match &row.kind {
+        Kind::Folder { .. } => (format!("Folder {path}"), format!("{area}.folder.{path}")),
+        Kind::File { change } => (
+            match change {
+                Some(c) => format!("{path}, {}", c.status.word()),
+                None => path.clone(),
+            },
+            format!("{area}.file.{path}"),
+        ),
+    };
     let this = FileCell::alloc(mtm).set_ivars(CellIvars {
         hover: Cell::new(false),
         selected,
+        label,
     });
     let view: Retained<FileCell> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+    view.setAccessibilityIdentifier(Some(&NSString::from_str(&id)));
     track_hover(&view);
     let middle = |v: &NSView| eq(&v.centerYAnchor(), &view.centerYAnchor(), 0.0);
 
@@ -400,17 +445,14 @@ define_class!(
                     self.enqueue(&row.path);
                 }
                 let selected = ivars.selected.borrow().as_deref() == Some(row.path.as_str());
-                Retained::into_super(cell(self.mtm(), &row, ivars.flat, selected))
+                let area = if ivars.flat { "changes" } else { "files" };
+                Retained::into_super(cell(self.mtm(), &row, area, ivars.flat, selected))
             })
         }
     }
 );
 
 impl FileList {
-    pub fn flat(&self) -> bool {
-        self.ivars().flat
-    }
-
     pub fn row(&self, index: isize) -> Option<FileRow> {
         let index = usize::try_from(index).ok()?;
         self.ivars().rows.borrow().get(index).cloned()
@@ -525,15 +567,29 @@ impl FileList {
 
 pub fn build(
     mtm: MainThreadMarker,
-    title: &str,
+    project: &Path,
+    rows: Vec<FileRow>,
+    selected: Option<String>,
+    target: &AnyObject,
+) -> (Retained<NSView>, Retained<FileList>) {
+    let (root, top) = list_view::frame(mtm, "Files", None, target);
+    let (scroll, list) = table(mtm, project, false, rows, selected, target);
+    add(&root, &scroll);
+    eq(&scroll.topAnchor(), &top, 0.0);
+    eq(&scroll.bottomAnchor(), &root.bottomAnchor(), 0.0);
+    fill_width(&scroll, &root);
+    (Retained::into_super(root), list)
+}
+
+/// The scrolling list alone; `target` gets `clickFile:`.
+pub fn table(
+    mtm: MainThreadMarker,
     project: &Path,
     flat: bool,
     rows: Vec<FileRow>,
     selected: Option<String>,
     target: &AnyObject,
-) -> (Retained<NSView>, Retained<FileList>) {
-    let (root, top) = list_view::frame(mtm, title, None, target);
-
+) -> (Retained<NSScrollView>, Retained<FileList>) {
     let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::ZERO);
     scroll.setDrawsBackground(false);
     scroll.setHasVerticalScroller(true);
@@ -545,11 +601,6 @@ pub fn build(
         bottom: 4.0,
         right: 0.0,
     });
-    add(&root, &scroll);
-    eq(&scroll.topAnchor(), &top, 0.0);
-    eq(&scroll.bottomAnchor(), &root.bottomAnchor(), 0.0);
-    fill_width(&scroll, &root);
-
     let table = NSTableView::initWithFrame(NSTableView::alloc(mtm), NSRect::ZERO);
     let column = NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), ns_string!("file"));
     column.setResizingMask(NSTableColumnResizingOptions::AutoresizingMask);
@@ -597,5 +648,5 @@ pub fn build(
         table.setAction(Some(sel!(clickFile:)));
     }
     table.reloadData();
-    (Retained::into_super(root), list)
+    (scroll, list)
 }

@@ -171,16 +171,6 @@ pub fn details(project: &Path, commit: &Commit) -> Result<Vec<Change>, String> {
     Ok(files)
 }
 
-/// `None` before the first commit.
-pub fn head(project: &Path) -> Result<Option<String>, String> {
-    let out = git(project, &["rev-parse", "--verify", "-q", "HEAD"]).run();
-    match (out.ok, out.stdout.trim()) {
-        (true, hash) => Ok(Some(hash.to_string())),
-        (false, "") if out.stderr.trim().is_empty() => Ok(None),
-        _ => Err(git::failed(&out)),
-    }
-}
-
 /// `None` for the root commit.
 pub fn first_parent(project: &Path, hash: &str) -> Result<Option<String>, String> {
     let out = git(
@@ -304,25 +294,16 @@ fn free_lane(lanes: &mut Vec<Lane>) -> usize {
     })
 }
 
-/// The demo's `lanesFor`. With `wip` (HEAD's hash), the first row is the uncommitted row, waiting for HEAD,
-/// which may be further down than the commits read so far.
-pub fn graph(commits: &[Commit], wip: Option<&str>) -> Vec<GraphRow> {
-    let wip_row = wip.map(|head| ("", vec![head.to_string()]));
-    let rows = wip_row
-        .iter()
-        .map(|(hash, parents)| (*hash, parents.as_slice()))
-        .chain(
-            commits
-                .iter()
-                .map(|c| (c.hash.as_str(), c.parents.as_slice())),
-        );
+/// The demo's `lanesFor`.
+pub fn graph(commits: &[Commit]) -> Vec<GraphRow> {
     let mut lanes: Vec<Lane> = Vec::new();
     let mut out = Vec::new();
-    for (hash, parents) in rows {
+    for Commit { hash, parents, .. } in commits {
+        let hash = hash.as_str();
         let before = lanes.clone();
         let col = lanes
             .iter()
-            .position(|l| !hash.is_empty() && l.as_deref() == Some(hash))
+            .position(|l| l.as_deref() == Some(hash))
             .unwrap_or_else(|| free_lane(&mut lanes));
         for (i, lane) in lanes.iter_mut().enumerate() {
             if i != col && lane.as_deref() == Some(hash) {
@@ -405,21 +386,11 @@ mod tests {
         assert_eq!(ago(0, 50), "just now");
     }
 
-    fn segments(commits: &[Commit], wip: bool) -> Vec<Vec<Segment>> {
-        let head = ("".to_string(), vec![commits[0].hash.clone()]);
-        let rows = graph(commits, wip.then_some(commits[0].hash.as_str()));
-        let pairs = wip
-            .then_some(&head)
-            .into_iter()
-            .map(|(h, p)| (h.as_str(), p.as_slice()))
-            .chain(
-                commits
-                    .iter()
-                    .map(|c| (c.hash.as_str(), c.parents.as_slice())),
-            );
-        rows.iter()
-            .zip(pairs)
-            .map(|(r, (h, p))| r.segments(h, p))
+    fn segments(commits: &[Commit]) -> Vec<Vec<Segment>> {
+        graph(commits)
+            .iter()
+            .zip(commits)
+            .map(|(r, c)| r.segments(&c.hash, &c.parents))
             .collect()
     }
 
@@ -430,13 +401,13 @@ mod tests {
     #[test]
     fn a_straight_line_stays_in_lane_zero() {
         let commits = [commit("c", &["b"]), commit("b", &["a"]), commit("a", &[])];
-        let rows = graph(&commits, None);
+        let rows = graph(&commits);
         assert!(rows.iter().all(|r| r.col == 0 && r.width() == 1));
         assert_eq!(
             (rows[1].before.clone(), rows[1].after.clone()),
             (vec![lane("b")], vec![lane("a")])
         );
-        let segs = segments(&commits, false);
+        let segs = segments(&commits);
         assert_eq!(segs[0], [seg((0, End::Dot), (0, End::Bottom), 0)]);
         assert_eq!(
             segs[1],
@@ -457,12 +428,12 @@ mod tests {
             commit("b", &["a"]),
             commit("a", &[]),
         ];
-        let rows = graph(&commits, None);
+        let rows = graph(&commits);
         assert_eq!(rows[0].after, [lane("b"), lane("d")]);
         assert_eq!((rows[1].col, rows[1].width()), (1, 2));
         assert_eq!(rows[2].col, 0);
         assert_eq!(rows[3].width(), 2);
-        let segs = segments(&commits, false);
+        let segs = segments(&commits);
         assert_eq!(
             segs[0],
             [
@@ -482,10 +453,10 @@ mod tests {
     #[test]
     fn two_branch_tips_take_two_lanes() {
         let commits = [commit("x", &["a"]), commit("y", &["a"]), commit("a", &[])];
-        let rows = graph(&commits, None);
+        let rows = graph(&commits);
         assert_eq!((rows[0].col, rows[1].col, rows[2].col), (0, 1, 0));
         assert_eq!(
-            segments(&commits, false)[1],
+            segments(&commits)[1],
             [
                 seg((0, End::Top), (0, End::Bottom), 0),
                 seg((1, End::Dot), (1, End::Bottom), 1)
@@ -494,54 +465,23 @@ mod tests {
     }
 
     #[test]
-    fn the_uncommitted_row_waits_for_head_in_lane_zero() {
-        let commits = [commit("h", &["a"]), commit("a", &[])];
-        let rows = graph(&commits, Some("h"));
-        assert_eq!(rows.len(), 3);
-        assert_eq!((rows[0].col, rows[0].after.clone()), (0, vec![lane("h")]));
-        let segs = segments(&commits, true);
-        assert_eq!(segs[0], [seg((0, End::Dot), (0, End::Bottom), 0)]);
-        assert_eq!(segs[1][0], seg((0, End::Top), (0, End::Dot), 0));
-        assert_eq!(graph(&commits, None).len(), 2);
-    }
-
-    #[test]
-    fn the_uncommitted_row_shows_when_head_is_not_read_yet() {
-        // Another branch's newer commits came first; HEAD (h) is past the loaded page.
-        let commits = [commit("x", &["w"]), commit("w", &["v"])];
-        let rows = graph(&commits, Some("h"));
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].after, [lane("h")]);
-        assert_eq!(
-            (rows[1].col, rows[2].after.clone()),
-            (1, vec![lane("h"), lane("v")])
-        );
-    }
-
-    #[test]
     fn a_lane_freed_by_a_merge_is_used_again() {
-        let rows = graph(
-            &[
-                commit("m", &["b", "d"]),
-                commit("d", &["a"]),
-                commit("b", &["a"]),
-                commit("t", &["a"]),
-                commit("a", &[]),
-            ],
-            None,
-        );
+        let rows = graph(&[
+            commit("m", &["b", "d"]),
+            commit("d", &["a"]),
+            commit("b", &["a"]),
+            commit("t", &["a"]),
+            commit("a", &[]),
+        ]);
         // After d, lane 1 waits for a; t is a new tip and takes lane 2.
         assert_eq!(rows[3].col, 2);
-        let rows = graph(
-            &[
-                commit("m", &["b", "d"]),
-                commit("e", &["f"]),
-                commit("d", &["b"]),
-                commit("b", &["g"]),
-                commit("t", &["g"]),
-            ],
-            None,
-        );
+        let rows = graph(&[
+            commit("m", &["b", "d"]),
+            commit("e", &["f"]),
+            commit("d", &["b"]),
+            commit("b", &["g"]),
+            commit("t", &["g"]),
+        ]);
         // b frees lane 1 (it waited for b too) while e's lane 2 stays, so t takes lane 1.
         assert_eq!(rows[3].after, [lane("g"), None, lane("f")]);
         assert_eq!(rows[4].col, 1);
@@ -572,7 +512,6 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         run(&dir, &["init", "-q", "-b", "trunk"]);
         assert_eq!(log(&dir, PAGE).unwrap(), vec![]);
-        assert_eq!(head(&dir), Ok(None));
         commit_file(&dir, "a", "1\n2\n", "first");
         run(&dir, &["switch", "-q", "-c", "dev"]);
         commit_file(&dir, "b", "x\n", "on dev");
@@ -587,7 +526,6 @@ mod tests {
         assert_eq!(subjects.len(), 4);
         assert_eq!(commits[0].refs, [Ref::Head(Some("trunk".to_string()))]);
         assert_eq!(commits[0].parents.len(), 2);
-        assert_eq!(head(&dir), Ok(Some(commits[0].hash.clone())));
         let on_dev = commits.iter().find(|c| c.subject == "on dev").unwrap();
         assert_eq!(
             on_dev.refs,
@@ -655,7 +593,7 @@ mod tests {
         assert_eq!(branch(&mine).behind, 1);
         sync(&mine, Sync::Pull).unwrap();
         assert_eq!(branch(&mine).behind, 0);
-        let tip = || head(&mine).unwrap().unwrap();
+        let tip = || log(&mine, 1).unwrap()[0].hash.clone();
         assert_eq!(unpushed(&mine, &tip()), Ok(false));
 
         commit_file(&mine, "c", "1\n", "three");

@@ -4,6 +4,7 @@ mod history_view;
 mod list_view;
 mod project_window;
 mod projects_window;
+mod splitter;
 mod style;
 mod terminal_window;
 mod toolbar;
@@ -589,7 +590,6 @@ fn main_menu(mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
             "View",
             &[
                 ("Changes", "1", Some(sel!(showChanges:))),
-                ("History", "2", Some(sel!(showHistory:))),
                 ("Refresh", "r", Some(sel!(refresh:))),
                 ("", "", None),
                 (
