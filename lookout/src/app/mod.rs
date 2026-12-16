@@ -7,6 +7,7 @@ mod projects_window;
 mod splitter;
 mod style;
 mod terminal_window;
+mod toast;
 mod toolbar;
 mod watch;
 
@@ -19,7 +20,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAlert, NSAppearance, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy,
+    NSAppearance, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy,
     NSApplicationDelegate, NSEventModifierFlags, NSMenu, NSMenuDelegate, NSMenuItem,
     NSModalResponseOK, NSOpenPanel, NSWindow,
 };
@@ -34,6 +35,7 @@ use file_window::{FileWindow, View};
 use project_window::ProjectWindow;
 use projects_window::ProjectsWindow;
 use terminal_window::{Key, TerminalWindow};
+use toast::{Toaster, Tone};
 
 const LIST_FOLDER_KEY: &str = "ProjectListFolder";
 // Tags the Window menu's separator that the window list follows.
@@ -53,6 +55,8 @@ struct State {
     file_cascade: Cell<Option<(NSPoint, usize)>>,
     /// Starts, stops and rebuilds running in any project window.
     actions: Cell<usize>,
+    /// Shows errors while no project window is open; kept so its window is reused.
+    screen_toast: RefCell<Option<Retained<Toaster>>>,
 }
 
 const CASCADE_STEP: f64 = 30.0;
@@ -132,7 +136,7 @@ define_class!(
                     });
                     reload_projects_window();
                 }
-                Err(e) => alert(mtm, "Could not use that folder for the project list", &e),
+                Err(e) => error_toast(mtm, "Couldn't use that folder for the project list", &e),
             }
         }
     }
@@ -185,7 +189,7 @@ fn load_project_list(mtm: MainThreadMarker, home: &Path) {
         projects::load(&folder)
     };
     if let Err(e) = &loaded {
-        alert(mtm, "Could not read the project list", e);
+        error_toast(mtm, "Couldn't read the project list", e);
     }
     STATE.with(|s| {
         s.list_unreadable.set(loaded.is_err());
@@ -200,9 +204,9 @@ pub fn project_list() -> Vec<Project> {
 
 pub fn update_project_list(mtm: MainThreadMarker, change: impl FnOnce(&mut Vec<Project>)) {
     if STATE.with(|s| s.list_unreadable.get()) {
-        alert(
+        error_toast(
             mtm,
-            "The project list could not be read at launch",
+            "Couldn't read the project list at launch",
             "Lookout will not overwrite it. Fix the file and reopen Lookout, or choose Lookout > Change Project List Location….",
         );
         return;
@@ -212,7 +216,7 @@ pub fn update_project_list(mtm: MainThreadMarker, change: impl FnOnce(&mut Vec<P
         (s.list_folder.borrow().clone(), s.projects.borrow().clone())
     });
     if let Err(e) = projects::save(&folder, &list) {
-        alert(mtm, "Could not save the project list", &e);
+        error_toast(mtm, "Couldn't save the project list", &e);
     }
     reload_projects_window();
 }
@@ -230,7 +234,7 @@ pub fn add_project(mtm: MainThreadMarker) -> Option<Project> {
     match added? {
         Ok(project) => Some(project),
         Err(e) => {
-            alert(mtm, "Could not add the project", &e);
+            error_toast(mtm, "Couldn't add the project", &e);
             None
         }
     }
@@ -322,7 +326,7 @@ pub fn open_terminal(
             let path = project.path.clone();
             later(move || terminals_changed(&path));
         }
-        Err(e) => alert(mtm, "Could not open the terminal", &e),
+        Err(e) => error_toast(mtm, "Couldn't open the terminal", &e),
     }
 }
 
@@ -478,11 +482,23 @@ pub fn in_background<T, R>(
     });
 }
 
-pub fn alert(mtm: MainThreadMarker, message: &str, info: &str) {
-    let alert = NSAlert::new(mtm);
-    alert.setMessageText(&NSString::from_str(message));
-    alert.setInformativeText(&NSString::from_str(info));
-    alert.runModal();
+/// In the frontmost project window, or at the bottom right of the screen when none is open.
+pub fn error_toast(mtm: MainThreadMarker, title: &str, detail: &str) {
+    let main = NSApplication::sharedApplication(mtm).mainWindow();
+    let windows: Vec<_> = STATE.with(|s| s.project_windows.borrow().values().cloned().collect());
+    let window = main
+        .and_then(|m| windows.iter().find(|w| w.is_window(&m)).cloned())
+        .or_else(|| windows.into_iter().next());
+    if let Some(window) = window {
+        return window.toast(Tone::Error, title, detail);
+    }
+    let toaster = STATE.with(|s| {
+        s.screen_toast
+            .borrow_mut()
+            .get_or_insert_with(|| Toaster::on_screen(mtm))
+            .clone()
+    });
+    toaster.show(Tone::Error, title, detail);
 }
 
 pub fn choose_folder(mtm: MainThreadMarker, prompt: &str) -> Option<PathBuf> {

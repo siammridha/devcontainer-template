@@ -36,7 +36,6 @@ pub const ACC: u32 = 0x0a84ff;
 pub const AMBER: u32 = 0xff9f0a;
 pub const GREEN: u32 = 0x30d158;
 pub const RED: u32 = 0xff453a;
-#[allow(dead_code)] // V2-M9 toasts
 pub const YELLOW: u32 = 0xffd60a;
 pub const WHITE: u32 = 0xffffff;
 pub const BADGE_DARK: u32 = 0x1d1d1f;

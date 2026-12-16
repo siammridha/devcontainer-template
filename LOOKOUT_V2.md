@@ -422,6 +422,8 @@ Parts with no user yet carry `#[allow(dead_code)]` naming the milestone that fir
 
 **Dependencies.** V2-M2.
 
+**Built.** One toast per project window replaces the red strip; with no project window, a clear borderless window at the screen's bottom right holds it, and that window is kept for reuse. The "Show full error" button shows only when the error is longer than two lines. Kiri's error toasts once when it goes down, not on every poll, and a repository read error toasts once until it changes. The missing-session-tool message now reads "The container is missing a tool Lookout needs"; its Dockerfile line still names the package, since that is a command to copy. Toasts for reattached, detached, killed, About, Open Project and "nothing listening on a port" are left out: v1 has none of those events, and V2 adds no features.
+
 ### V2-M10 · Tests, budget and final check
 
 **Objective.** Test the whole app once, after every other milestone is built. V2 ships when every check passes and the v1 budget still passes.
