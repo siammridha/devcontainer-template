@@ -11,6 +11,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSArray, NSInteger, NSString, NSUserDefaults};
 
+use lookout::arrange::describe;
 use lookout::container::Toggle;
 use lookout::toolbar::{GROUP, Item, Slot, allowed, default_layout, load, runs, save};
 
@@ -19,7 +20,7 @@ use super::style::{
     ACC, GREEN, Icon, Panel, RED, WHITE, add, eq, fill, icon_image, panel, size, status_dot,
 };
 
-const TASK_VIEW: f64 = 36.0;
+const VIEW_ITEM: f64 = 36.0;
 const DOT: f64 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +50,9 @@ pub struct Look {
     pub sync: bool,
     pub floating: bool,
     pub active: bool,
+    /// This project's file and terminal windows that are not minimized.
+    pub files: usize,
+    pub terminals: usize,
 }
 
 struct Entry {
@@ -124,6 +128,7 @@ impl Look {
                 color: self.floating.then_some(ACC),
                 ..plain("Float on Top", "pin", 20.0, true)
             },
+            Item::Arrange => plain("Arrange windows", "rectangle.split.3x1", 22.0, true),
         };
         // AppKit does not gray colored icons in an inactive window.
         if !self.active {
@@ -324,9 +329,19 @@ impl Bar {
         item.setLabel(&NSString::from_str(&entry.label));
         item.setToolTip(Some(&NSString::from_str(&entry.tip)));
         let image = icon_image(entry.icon, entry.color, entry.side);
-        if let Item::Task(name) = &kind {
-            item.setView(Some(&self.task_view(&image, id, &entry, look.dot(name))));
-            return Some(item);
+        match &kind {
+            Item::Task(name) => {
+                let dot = look.dot(name);
+                let state = dot.map_or("stopped", |(_, label)| label);
+                item.setView(Some(&self.view_item(&image, id, &entry, state, dot)));
+                return Some(item);
+            }
+            Item::Arrange => {
+                let value = describe(look.files, look.terminals);
+                item.setView(Some(&self.view_item(&image, id, &entry, &value, None)));
+                return Some(item);
+            }
+            _ => {}
         }
         item.setImage(Some(&image));
         item.setBordered(true);
@@ -339,17 +354,18 @@ impl Bar {
         Some(item)
     }
 
-    // The dot's center sits on the centered icon's bottom-right corner.
-    fn task_view(
+    // Plain items have no accessibility id or value, so tasks and Arrange are views.
+    fn view_item(
         &self,
         image: &NSImage,
         id: &str,
         entry: &Entry,
+        value: &str,
         dot: Option<(u32, &str)>,
     ) -> Retained<Panel> {
         let mtm = self.mtm();
         let view = panel(mtm, None, 0.0);
-        size(&view, TASK_VIEW, TASK_VIEW);
+        size(&view, VIEW_ITEM, VIEW_ITEM);
         let button = unsafe {
             NSButton::buttonWithImage_target_action(image, Some(self), Some(sel!(pressView:)), mtm)
         };
@@ -360,8 +376,7 @@ impl Bar {
         button.setAccessibilityLabel(Some(&NSString::from_str(&entry.label)));
         let ax_id = format!("toolbar.{id}");
         button.setAccessibilityIdentifier(Some(&NSString::from_str(&ax_id)));
-        let state = dot.map_or("stopped", |(_, label)| label);
-        unsafe { button.setAccessibilityValue(Some(&NSString::from_str(state))) };
+        unsafe { button.setAccessibilityValue(Some(&NSString::from_str(value))) };
         button.setIdentifier(Some(&NSString::from_str(id)));
         add(&view, &button);
         fill(&button, &view);

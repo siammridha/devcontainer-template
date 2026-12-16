@@ -1,3 +1,4 @@
+pub mod arrange;
 pub mod config;
 pub mod container;
 pub mod diff;

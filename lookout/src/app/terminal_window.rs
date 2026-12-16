@@ -30,6 +30,16 @@ define_class!(
     unsafe impl NSObjectProtocol for TerminalWindow {}
 
     unsafe impl NSWindowDelegate for TerminalWindow {
+        #[unsafe(method(windowDidMiniaturize:))]
+        fn window_did_miniaturize(&self, _note: &NSNotification) {
+            super::windows_changed(&self.ivars().key.0);
+        }
+
+        #[unsafe(method(windowDidDeminiaturize:))]
+        fn window_did_deminiaturize(&self, _note: &NSNotification) {
+            super::windows_changed(&self.ivars().key.0);
+        }
+
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _note: &NSNotification) {
             let ivars = self.ivars();

@@ -302,6 +302,8 @@ Parts with no user yet carry `#[allow(dead_code)]` naming the milestone that fir
 
 **Dependencies.** V2-M3.
 
+**Built.** By the user's choice, the icon is the SF Symbol `rectangle.split.3x1` at 22 pt, not a drawn picture of the layout, so `arrange.rs` holds only the layout math and the accessibility value. The value updates when a file or terminal window opens, closes, minimizes or comes back. Arrange is a toolbar item (`arrange`) after the flexible space in the first layout, so it can be moved or removed in Customize Toolbar like the others. The gap between windows is 8 pt, as in the demo; the space is the screen's visible frame (no menu bar or Dock).
+
 ### V2-M5 · Changes and History together
 
 **Objective.** One view for current changes and history.
