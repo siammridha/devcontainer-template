@@ -1,0 +1,280 @@
+{
+  "button_styles": {
+    "Text button": {
+      "width": null,
+      "height": 36
+    },
+    "Color text button": {
+      "width": null,
+      "height": 36
+    },
+    "Icon text button": {
+      "width": null,
+      "height": 36,
+      "icon": 20
+    },
+    "Color icon text button": {
+      "width": null,
+      "height": 36,
+      "icon": 20
+    },
+    "Icon button": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Custom icon button": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    }
+  },
+  "toolbar": {
+    "Stop": {
+      "icon": 19
+    },
+    "Start": {
+      "icon": 19
+    },
+    "Restart": {
+      "icon": 19
+    },
+    "Build": {
+      "icon": 20
+    },
+    "Test": {
+      "icon": 20
+    },
+    "New Terminal": {
+      "icon": 20
+    },
+    "Refresh": {
+      "icon": 17
+    },
+    "Pull": {
+      "icon": 17
+    },
+    "Push": {
+      "icon": 17
+    },
+    "Float": {
+      "icon": 20
+    },
+    "claude": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    }
+  },
+  "icon_buttons": {
+    "Toolbar: Stop": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Toolbar: Start": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Toolbar: Restart": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Toolbar: Refresh": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Toolbar: Pull": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Toolbar: Push": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Toolbar: Float on top": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Task: claude": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Task: server": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Task: worker": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Task: test": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Task: lint": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Task: web": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Rail: Files": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Rail: Changes": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Rail: Terminal": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Rail: Ports": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Button: New terminal": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Button: Kill": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Button: Start task": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Button: Copy URL": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Button: Open in browser": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Footer: Pull": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Footer: Push": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Files: New file": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Files: New folder": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    },
+    "Files: Collapse": {
+      "width": 36,
+      "height": 36,
+      "icon": 20
+    }
+  },
+  "rail": {
+    "Files": {
+      "width": 45,
+      "height": 45,
+      "icon": 25
+    },
+    "Changes": {
+      "width": 45,
+      "height": 45,
+      "icon": 25
+    },
+    "Terminal": {
+      "width": 45,
+      "height": 45,
+      "icon": 25
+    },
+    "Ports": {
+      "width": 45,
+      "height": 45,
+      "icon": 25
+    }
+  },
+  "text_buttons": {
+    "Open": {
+      "width": null,
+      "height": 36
+    },
+    "Show": {
+      "width": null,
+      "height": 36
+    },
+    "New terminal": {
+      "width": null,
+      "height": 36,
+      "icon": 16
+    },
+    "Open Project…": {
+      "width": null,
+      "height": 36
+    },
+    "Start": {
+      "width": null,
+      "height": 36,
+      "icon": 16
+    },
+    "Measure now": {
+      "width": null,
+      "height": 36,
+      "icon": 20
+    },
+    "Open window": {
+      "width": null,
+      "height": 36,
+      "icon": 20
+    },
+    "Edit sizes": {
+      "width": null,
+      "height": 36
+    }
+  },
+  "segmented": {
+    "Page": {
+      "height": null
+    },
+    "Toolbar show mode": {
+      "height": 36
+    },
+    "claude status": {
+      "height": 36
+    },
+    "Inline / Side by side": {
+      "height": 36
+    }
+  }
+}

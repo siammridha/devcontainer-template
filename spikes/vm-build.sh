@@ -26,11 +26,11 @@ cd "/Volumes/My Shared Files/dev_container_image/spikes"
 export CARGO_TARGET_DIR=~/lookout-spikes-target
 cargo build --release
 mkdir -p bin
-for prog in terminal-attach outline-view terminal-view; do
+for prog in terminal-attach outline-view terminal-view liquid-glass; do
   codesign --force -s - "$CARGO_TARGET_DIR/release/$prog"
   # A signed binary overwritten in place gets killed at launch: macOS keeps the old file's signature.
   rm -f "bin/$prog"
   cp "$CARGO_TARGET_DIR/release/$prog" bin/
 done
-echo "Built terminal-attach, outline-view and terminal-view in spikes/bin"
+echo "Built terminal-attach, outline-view, terminal-view and liquid-glass in spikes/bin"
 EOF

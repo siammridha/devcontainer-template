@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["terminal-attach", "outline-view", "terminal-view"]
+members = ["terminal-attach", "outline-view", "terminal-view", "liquid-glass"]
 
 [workspace.package]
 edition = "2024"
