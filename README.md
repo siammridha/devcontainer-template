@@ -57,18 +57,7 @@ Replace its `.devcontainer/devcontainer.json` with
 
 ## Release a new devbase image
 
-1. Change `base/` and push to `main`.
-2. Tag and push the tag:
-
-   ```sh
-   git tag v1.1.0
-   git push origin v1.1.0
-   ```
-
-GitHub Actions (`.github/workflows/build-devbase.yml`) builds the image for
-`linux/arm64` only (Apple Silicon) and pushes it tagged `1.1.0` and `latest`.
-
-### Or build it on your Mac
+Change `base/` and push to `main`, then build it on your Mac:
 
 ```sh
 ./release-devbase.sh          # next patch version, e.g. v1.0.1 → 1.0.2
@@ -78,7 +67,6 @@ GitHub Actions (`.github/workflows/build-devbase.yml`) builds the image for
 It tags and pushes the commit, then builds `base/` with no cache, so Rust,
 Claude Code and every other tool are the newest versions. It needs Docker and
 a one-time `docker login ghcr.io` with a token that has `write:packages`.
-The tag push also starts the GitHub Actions build above.
 
 To use the new image in a project, pull it and rebuild the container:
 
