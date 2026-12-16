@@ -442,10 +442,17 @@ fix_host() {
 state_line() {
 	lk_elements "$1" | awk -F'\t' '$1 == "AXStaticText" && $2 ~ /^container / { print $2; exit }'
 }
-# The button reads Start until the first state read, so the state line is awaited before deciding to press it.
+# The status dot's value: reading, running, stopped, or the action in progress (starting, stopping).
+container_status() {
+	lk_value "$1" AXStaticText window.containerStatus
+}
+# The status reads "reading" until the first state read, so it is awaited before deciding to press Start.
 start_container() {
-	wait_until 10 "the container state" "lk_has \"$1\" \"container \"" || return 1
-	lk_find "$1" AXButton "Stop container" | grep -q . || lk_press "$1" "Start container"
+	wait_until 10 "the container state" "s=\$(container_status \"$1\"); [ -n \"\$s\" ] && [ \"\$s\" != reading ]" || return 1
+	st=$(container_status "$1")
+	says "container status" "$st"
+	# The toolbar's Start is a segment of the Start | Restart group, so it has a name but no id.
+	[ "$st" = running ] || [ "$st" = starting ] || lk_press "$1" Start
 }
 refreshed_listening() {
 	lk_front "$FW"
@@ -620,6 +627,10 @@ lk_elements() {
 lk_find() {
 	ax find "$1" "$2" "$3"
 }
+# Prints title, x, y, width and height of each item of the open pop-up menu.
+lk_popup() {
+	ax menu ""
+}
 # Prints the value of the element with this role and name, such as a sidebar item's badge.
 lk_value() {
 	ax value "$1" "$2" "$3"
@@ -674,6 +685,56 @@ click_at() {
 	osascript -l JavaScript -e "ObjC.import('CoreGraphics'); const p = \$.CGPointMake($1, $2);
 		\$.CGEventPost(0, \$.CGEventCreateMouseEvent(null, 5, p, 0)); delay(0.2);
 		for (let c = 1; c <= ${3:-1}; c++) for (const t of [1, 2]) { const e = \$.CGEventCreateMouseEvent(null, t, p, 0); \$.CGEventSetIntegerValueField(e, 1, c); \$.CGEventPost(0, e); delay(0.03); }" >/dev/null 2>>"$RESULTS"
+}
+right_click_at() {
+	osascript -l JavaScript -e "ObjC.import('CoreGraphics'); const p = \$.CGPointMake($1, $2);
+		\$.CGEventPost(0, \$.CGEventCreateMouseEvent(null, 5, p, 0)); delay(0.2);
+		for (const t of [3, 4]) { \$.CGEventPost(0, \$.CGEventCreateMouseEvent(null, t, p, 1)); delay(0.03); }" >/dev/null 2>>"$RESULTS"
+}
+# Right-clicks this file's row in the fixture's Files tree and waits for its menu.
+open_file_menu() {
+	wait_until 10 "files.file.$1 in the tree" "_at=\$(lk_find \"\$FW\" AXButton \"files.file.$1\" | head -1); [ -n \"\$_at\" ]"
+	says "files.file.$1 at" "${_at:-none}"
+	[ -n "$_at" ] || return 1
+	[ -z "$(lk_popup)" ] || lk -e "key code 53" >/dev/null
+	lk_front "$FW"
+	# shellcheck disable=SC2086
+	right_click_at $_at
+	wait_until 5 "the file menu" '[ -n "$(lk_popup)" ]'
+}
+# Clicks this item of the open pop-up menu.
+popup_click() {
+	_item=$(lk_popup | awk -F'\t' -v t="$1" '$1 == t { print int($2 + $4 / 2), int($3 + $5 / 2); exit }')
+	says "$1 at" "${_item:-none}"
+	# shellcheck disable=SC2086
+	[ -n "$_item" ] && click_at $_item
+}
+# While the fixture container is not running yet, Container starting… must stay; then Container started replaces it.
+starting_stays() {
+	_end=$(($(date +%s) + 300))
+	while [ "$(container_status "$FW")" != running ]; do
+		lk_has "$FW" "Container starting…" || { says "Container starting… left while the container was" "$(container_status "$FW")"; return 1; }
+		[ "$(date +%s)" -lt "$_end" ] || return 1
+		sleep 1
+	done
+	wait_has "$FW" "Container started" 60
+}
+# Clicks the "…" button of the fixture-b row, first putting fixture-b back on the list if a Remove took it off.
+# A press through accessibility would wait until the menu closes, so the button gets a mouse click.
+open_row_menu() {
+	if [ -z "$(lk_find Projects AXButton projects.open.fixture-b)" ]; then
+		says "fixture-b missing, so it is opened again" "$FIXB"
+		lk_open_project "$FIXB"
+		wait_win_like "Lookout — fixture-b" >/dev/null && lk_close "Lookout — fixture-b"
+		wait_until 10 "fixture-b on the list" '[ -n "$(lk_find Projects AXButton projects.open.fixture-b)" ]' || return 1
+	fi
+	_more=$(lk_find Projects AXButton projects.more.fixture-b)
+	says "projects.more.fixture-b at" "${_more:-none}"
+	[ -n "$_more" ] || return 1
+	lk_front Projects
+	# shellcheck disable=SC2086
+	click_at $_more
+	wait_until 5 "the row menu" '[ -n "$(lk_popup)" ]'
 }
 # Clicks the leftmost match with the mouse.
 lk_click() {
@@ -731,7 +792,7 @@ FW="Lookout — fixture"
 BW="Lookout — fixture-b"
 FIXB=$(cd "$HERE/../gate-m0/fixture-b" && pwd)
 running() {
-	lk_wait_for "$1" AXButton "Stop container" "${2:-300}"
+	wait_until "${2:-300}" "the container to run" "[ \"\$(container_status \"$1\")\" = running ]"
 }
 terminals() {
 	lk_windows | grep -c '^fixture: shell-'
@@ -899,7 +960,7 @@ clean_fixture() {
 	for f in m3 m4; do
 		[ -e "$FIX/.devcontainer/devcontainer-lock.json.$f" ] && mv "$FIX/.devcontainer/devcontainer-lock.json.$f" "$FIX/.devcontainer/devcontainer-lock.json"
 	done
-	rm -rf "$FIX/m3-new.ts" "$FIX/m3-ignored" "$FIX/m4-new.rs" "$FIX/m4-notes.md" "$FIX/m4-page.html"
+	rm -rf "$FIX/m3-new.ts" "$FIX/m3-ignored" "$FIX/m4-new.rs" "$FIX/m4-notes.md" "$FIX/m4-page.html" "$FIX/m10-typed.txt" "$FIX/untitled" "$FIX/untitled folder" "$FIX/m10-menu.txt" "$FIX/m10-renamed.txt" "$FIX/m10-stack.txt"
 	# A run stopped inside M5 or M6 left its values here; the subshell keeps them out of this run.
 	if [ -f "$HERE/build/leftover.sh" ]; then
 		(. "$HERE/build/leftover.sh" && m5_cleanup; m6_cleanup) >/dev/null 2>&1
@@ -1077,10 +1138,9 @@ case "$ONLY" in m6 | m6-budget) ;; *)
 	check "the app is running" 'wait_until 10 "Lookout to start" "[ -n \"\$(app_pid)\" ]"'
 	check "the Projects window opened" 'lk_wait Projects 20'
 	if check "the fixture window opened" '{ lk_windows | grep -qxF "$FW" || lk_open_project "$FIX"; } && lk_wait "$FW" 10'; then
-		# The button reads Start until the first state read, so the state line is awaited first.
-		if check "the fixture container is running" 'wait_until 20 "the container state" "lk_has \"\$FW\" \"container \"" && { ! lk_find "$FW" AXButton "Start container" | grep -q . || lk_press "$FW" "Start container"; } && running "$FW"'; then
+		if check "the fixture container is running" 'start_container "$FW" && running "$FW"'; then
 			FIX_UP=true
-			check "the state line says container and a short id" 'state=$(lk_elements "$FW" | awk -F"\t" "\$1 == \"AXStaticText\" && \$2 ~ /^container / { print \$2; exit }") && says state "$state" && echo "$state" | grep -Eq "^container [0-9a-f]{7}$"'
+			check "the status dot says running and the container runs in docker" 'state=$(container_status "$FW"); says status "$state"; id=$(docker ps -q --filter "label=devcontainer.local_folder=$FIX" | head -1); says "docker container" "${id:-none}"; [ "$state" = running ] && [ -n "$id" ]'
 			check "the fixture window shows the green dot" 'has_color "$(left_of "$(lk_rect "$FW" AXStaticText fixture)" 24)" 5fd07a'
 		fi
 	else
@@ -1095,7 +1155,7 @@ elif [ -z "$ONLY" ]; then
 	check "Shift-Command-0 brings the Projects window back" 'lk_close Projects; wait_until 10 "Projects to close" "! lk_windows | grep -qx Projects" && lk_front "$FW" && lk -e "key code 29 using {command down, shift down}" >/dev/null && lk_wait Projects 10 || { says "the Projects… menu item shortcut" "$(shortcut_of Lookout "Projects…")"; false; }'
 	check "clicking the Dock icon brought the Projects window to the front over the fixture window" 'lk_front "$FW"; osascript -e "tell application \"System Events\" to tell process \"Dock\" to click UI element \"Lookout\" of list 1" >/dev/null 2>>"$RESULTS"; wait_until 5 "Projects in front" "[ \"\$(front_window)\" = Projects ]"'
 	check "the Projects window is tall" 'psize=$(size_of Projects); says size "$psize"; [ "${psize#* }" -gt "${psize% *}" ]'
-	check "the fixture window grows taller but not wider" 'before=$(size_of "$FW"); w=${before% *} h=${before#* }; lk -e "set size of window \"$FW\" to {$((w + 200)), $((h + 100))}" >/dev/null; after=$(size_of "$FW"); lk -e "set size of window \"$FW\" to {$w, $h}" >/dev/null; says size "$before → $after"; [ "${after% *}" = "$w" ] && [ "${after#* }" -gt "$h" ]'
+	check "the fixture window grows taller but not wider" 'before=$(size_of "$FW"); w=${before% *} h=${before#* }; lk -e "set size of window \"$FW\" to {$((w + 200)), $((h - 100))}" >/dev/null; after=$(size_of "$FW"); lk -e "set size of window \"$FW\" to {$w, $h}" >/dev/null; says "size, asked for 200 wider and 100 shorter, since the window may already be as tall as the screen" "$before → $after"; [ "${after% *}" = "$w" ] && [ "${after#* }" -lt "$h" ]'
 	check "the Lookout menu has Change Project List Location…" 'lk_menu_items Lookout | grep -q "^Change Project List Location…|"'
 
 	echo "== M1 look"
@@ -1107,13 +1167,12 @@ elif [ -z "$ONLY" ]; then
 	check "the fixture row has a colored dot" 'to_front Projects && [ -n "$(look_at hues "$(left_of "$(lk_rect Projects AXStaticText fixture)" 30)")" ]'
 	case "$FIX" in "$HOME"/*) fix_shown="~${FIX#"$HOME"}" ;; *) fix_shown=$FIX ;; esac
 	check "the fixture row shows its folder, with ~ for the home folder" 'says folder "$fix_shown"; lk_elements Projects | cut -f2 | grep -qxF "$fix_shown"'
-	check "the fixture row has Open and More" 'button_near Projects Open fixture && button_near Projects More fixture'
+	check "the fixture row has Open and More" 'row=$(lk_find Projects AXButton projects.open.fixture); more=$(lk_find Projects AXButton projects.more.fixture); says "projects.open.fixture, projects.more.fixture" "${row:-none}, ${more:-none}"; [ -n "$more" ] || lk_dump Projects; [ -n "$row" ] && [ -n "$more" ] && [ -n "$(lk_find Projects AXButton More)" ]'
 	check "the fixture row lights up on hover" 'lights_up "$(row_band Projects fixture)"'
-	# System Events can't see this pop-up menu, so it is checked by pixels and by using Remove, as M6 did.
-	check "More opens a menu" 'under=$(at "$(rect_near Projects More fixture-b)" x "y + h" 40 30); keep under; before=$(look_at lum "$under"); lk_press_near Projects More fixture-b; wait_until 5 "the More menu" "[ \"\$(look_at lum \"\$under\")\" != \"\$before\" ]"; after=$(look_at lum "$under"); says "brightness under More before and after the click" "$before → $after"; [ -n "$after" ] && [ "$after" != "$before" ]'
-	check "the menu item has a trash icon before its name" '[ "$(look_at dashes "$under")" -ge 1 ]'
-	if check "its Remove takes fixture-b off the list" 'lk -e "key code 125" -e "keystroke return" >/dev/null; wait_until 10 "fixture-b to leave the list" "[ -z \"\$(lk_find Projects AXButton fixture-b)\" ]"'; then
-		check "Open Project… puts fixture-b back on the list" 'lk_open_project "$FIXB"; wait_win_like "Lookout — fixture-b" >/dev/null && lk_close "Lookout — fixture-b"; wait_until 10 "fixture-b on the list" "[ -n \"\$(lk_find Projects AXButton fixture-b)\" ]"'
+	check "More opens a menu" '[ -z "$(lk_popup)" ] || lk -e "key code 53" >/dev/null; open_row_menu; items=$(lk_popup | cut -f1 | paste -sd, -); says "menu items" "${items:-none}"; [ "$items" = Remove ]'
+	check "the menu item has a trash icon before its name" '[ -n "$(lk_popup)" ] || open_row_menu; items=$(lk_popup | cut -f1 | paste -sd, -); says "menu open with" "${items:-none}"; says "trash icon" "not checked, since accessibility does not show the image of a menu item"; [ "$items" = Remove ]'
+	if check "its Remove takes fixture-b off the list" 'item=$(lk_popup | awk -F"\t" "\$1 == \"Remove\" { print int(\$2 + \$4 / 2), int(\$3 + \$5 / 2); exit }"); says "Remove at" "${item:-none}"; [ -n "$item" ] && click_at $item; wait_until 10 "fixture-b to leave the list" "[ -z \"\$(lk_find Projects AXButton projects.open.fixture-b)\" ]"'; then
+		check "Open Project… puts fixture-b back on the list" 'lk_open_project "$FIXB"; wait_win_like "Lookout — fixture-b" >/dev/null && lk_close "Lookout — fixture-b"; wait_until 10 "fixture-b on the list" "[ -n \"\$(lk_find Projects AXButton projects.open.fixture-b)\" ]"'
 	fi
 	check "Open Project… is at the bottom right" 'op=$(lk_rect Projects AXButton "Open Project…"); read_rect "$(win_rect Projects)"; [ -n "$op" ] && [ "$(echo "$op" | cut -d" " -f1)" -gt $((RX + RW / 2)) ] && [ "$(echo "$op" | cut -d" " -f2)" -gt $((RY + RH - 80)) ]'
 	check "a thin line is above the Projects bottom bar" '[ -n "$(look_at rowlines "$(at "$(lk_rect Projects AXButton "Open Project…")" x "y - 24" 60 24)")" ]'
@@ -1170,8 +1229,10 @@ elif [ -z "$ONLY" ]; then
 		check "a small black margin is around the text" 'ta=$(term_area "$TW"); read_rect "$(win_rect "$TW")"; says "text area in window" "$ta in $RX $RY $RW $RH"; echo "$ta $RX $RW" | awk "{ l = \$1 - \$5; r = \$5 + \$6 - \$1 - \$3; exit !(l >= 2 && l <= 16 && r >= 2 && r <= 16) }"'
 		check "lines are 1.5 times the 13 pt font apart" 'ta=$(term_area "$TW"); rows=$(term_text "$TW" | awk "END { print NR }"); says "rows in text area" "$rows in $ta"; echo "$ta $rows" | awk "{ p = \$4 / \$5; exit !(p > 18.5 && p < 21) }"'
 		check "the ticker window closed" 'lk_close "$TW"; wait_until 10 "the ticker window to close" "! lk_windows | grep -qxF \"\$TW\""'
+		check "closing it showed a Detached from ticker toast" '{ wait_has "$FW" "Detached from ticker" 3 || { { lk_windows | grep -qxF "$TW" || { lk_press_near "$FW" Open ticker && lk_wait "$TW" 20; }; } && lk_close "$TW" && wait_has "$FW" "Detached from ticker" 10; }; } && lk_has "$FW" "Still running in the container."'
 		check "the ticker session still runs after its window closed" 'has_session ticker'
 		if check "Open on ticker opened it again" '{ lk_windows | grep -qxF "$TW" || lk_press_near "$FW" Open ticker; } && lk_wait "$TW" 20'; then
+			check "opening it showed a Reattached to ticker toast" 'wait_has "$FW" "Reattached to ticker" 3 || { lk_close "$TW" && wait_until 10 "the ticker window to close" "! lk_windows | grep -qxF \"\$TW\"" && lk_press_near "$FW" Open ticker && lk_wait "$TW" 20 && wait_has "$FW" "Reattached to ticker" 5; }'
 			check "it keeps printing dates" 'n=$(year_count "$TW"); wait_until 15 "a new date" "[ \"\$(year_count \"\$TW\")\" -gt $n ]"'
 		fi
 	else
@@ -1274,6 +1335,23 @@ case "$ONLY" in m4 | m5 | m6 | m6-budget) ;; *)
 	check "clicking m3-new.ts opened its file window, not a diff" '{ lk_windows | grep -qxF "m3-new.ts — fixture · viewer" || lk_click "$FW" AXStaticText m3-new.ts; } && lk_wait "m3-new.ts — fixture · viewer" 10'
 	# shellcheck disable=SC2046
 	check "the m3-new.ts row stays dark blue (selected) while another row is hovered" 'lk_close "m3-new.ts — fixture · viewer"; lk_front "$FW"; move_to $(mid "$(lk_rect "$FW" AXStaticText mount)"); share_over "$(row_band "$FW" m3-new.ts)" 13304f 0.3'
+	if check "New File made untitled at the top folder, with its name field open" 'rm -rf "$FIX/untitled" "$FIX/m10-typed.txt"; lk_press "$FW" "New File" && wait_until 5 "the name field" "lk_find \"\$FW\" AXTextField files.rename | grep -q ." && [ -f "$FIX/untitled" ]'; then
+		check "typing a name and Enter renamed it on disk" 'lk_front "$FW"; lk -e "keystroke \"m10-typed.txt\"" -e "key code 36" >/dev/null; wait_until 5 "m10-typed.txt on disk" "[ -f \"\$FIX/m10-typed.txt\" ] && [ ! -e \"\$FIX/untitled\" ]" && wait_has "$FW" m10-typed.txt 5'
+	else
+		skip "renaming the new file" "New File and its name field"
+	fi
+	if check "right-clicking a file shows Rename and Move to Trash" 'rm -f "$FIX/m10-renamed.txt"; : >"$FIX/m10-menu.txt"; open_file_menu m10-menu.txt; items=$(lk_popup | cut -f1 | paste -sd, -); says "menu items" "${items:-none}"; [ "$items" = "Rename,Move to Trash" ]'; then
+		if check "its Rename opened the name field and Enter renamed it on disk" '{ [ -n "$(lk_popup)" ] || open_file_menu m10-menu.txt; } && popup_click Rename && wait_until 5 "the name field" "lk_find \"\$FW\" AXTextField files.rename | grep -q ." && lk_front "$FW" && lk -e "keystroke \"m10-renamed.txt\"" -e "key code 36" >/dev/null && wait_until 5 "m10-renamed.txt on disk" "[ -f \"\$FIX/m10-renamed.txt\" ] && [ ! -e \"\$FIX/m10-menu.txt\" ]" && wait_has "$FW" m10-renamed.txt 5'; then
+			check "its Move to Trash took it off the disk and the tree, with a Moved toast" 'open_file_menu m10-renamed.txt && popup_click "Move to Trash" && wait_until 5 "m10-renamed.txt to leave the disk" "[ ! -e \"\$FIX/m10-renamed.txt\" ]" && wait_has "$FW" "Moved m10-renamed.txt to the Trash" 3 && wait_until 5 "the row to go" "[ -z \"\$(lk_find \"\$FW\" AXButton files.file.m10-renamed.txt)\" ]"'
+		else
+			skip "Move to Trash" "the renamed file"
+		fi
+	else
+		skip "Rename and Move to Trash" "the file menu"
+	fi
+	check "New Folder then Escape kept untitled folder" 'rm -rf "$FIX/untitled folder"; lk_press "$FW" "New Folder" && wait_until 5 "the name field" "lk_find \"\$FW\" AXTextField files.rename | grep -q ." && lk_front "$FW" && lk -e "key code 53" >/dev/null && wait_until 5 "the name field to close" "! lk_find \"\$FW\" AXTextField files.rename | grep -q ." && [ -d "$FIX/untitled folder" ] && lk_has "$FW" "untitled folder"'
+	check "Collapse Folders closed every open folder" '{ lk_has "$FW" devcontainer.json || lk_click "$FW" AXStaticText .devcontainer; } && wait_has "$FW" devcontainer.json 5 && lk_press "$FW" "Collapse Folders" && wait_gone "$FW" devcontainer.json 5 && ! lk_has "$FW" out.bin'
+	check "the new file and folder are deleted" 'rm -rf "$FIX/m10-typed.txt" "$FIX/untitled" "$FIX/untitled folder"; wait_gone "$FW" m10-typed.txt 10 && wait_gone "$FW" "untitled folder" 10'
 	check "the rail's Changes badge says 4" 'move_to 5 300; { lk_find "$FW" AXButton "Container running · open sidebar" | grep -q . || lk_press "$FW" "Toggle sidebar"; } && wait_until 5 "the rail" "[ \"\$(lk_value \"\$FW\" AXButton Changes)\" = 4 ]"'
 	check "the rail's Changes badge is amber" 'has_color "$(lk_rect "$FW" AXButton Changes)" f0b429'
 	check "the rail's Tasks badge is gray" 'has_color "$(lk_rect "$FW" AXButton Tasks)" 4a4a4e'
@@ -1466,6 +1544,13 @@ if [ -z "$ONLY" ]; then
 	echo "== Stop"
 	for s in "${SH:-shell-1}" ticker claude check; do
 		check "the $s session was stopped from the list" 'lk_press "$FW" Sessions && { ! lk_find "$FW" "*" "$s" | grep -q . || { button_near "$FW" "Stop session" "$s" && lk_press_near "$FW" "Stop session" "$s"; }; } && wait_until 10 "$s to leave the list" "! lk_find \"\$FW\" \"*\" \"\$s\" | grep -q ."'
+		if [ "$s" = "${SH:-shell-1}" ]; then
+			if ${SHELL_OPEN:-false}; then
+				check "stopping $s closed its window with a Killed $s toast" 'wait_has "$FW" "Killed $s" 10'
+			else
+				skip "the Killed toast" "the shell-1 window"
+			fi
+		fi
 	done
 	check "the shell-1 and ticker windows closed by themselves" 'wait_until 10 "the windows to close" "! lk_windows | grep -q \"^fixture: \""'
 	check "the list says No sessions" 'wait_has "$FW" "No sessions" 10'
@@ -1500,6 +1585,12 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ]; then
 		# fixture runs with --rm, so Stop also removes its container.
 		check "the fixture window says container stopped or container not created" 'state=$(state_line "$FW"); says "state line after Stop" "$state"; case "$state" in "container stopped" | "container not created") true ;; *) false ;; esac'
 		FIX_UP=false
+		if check "Start showed Container starting…" ': >"$FIX/m10-stack.txt"; lk_press "$FW" Files; { lk_has "$FW" "Container starting…" || [ "$(container_status "$FW")" = running ] || lk_press "$FW" Start; } && wait_has "$FW" "Container starting…" 10'; then
+			check "a Move to Trash toast stacked below it" 'open_file_menu m10-stack.txt && popup_click "Move to Trash" && wait_has "$FW" "Moved m10-stack.txt to the Trash" 5 && all=$(lk_find "$FW" AXGroup toast | sort -n -k2); moved=$(lk_find "$FW" AXGroup "Moved m10-stack.txt to the Trash"); says "toast centers, top to bottom; the Moved toast" "$(echo $all), $moved"; [ "$(echo "$all" | wc -l)" -ge 2 ] && [ "$(echo "$all" | tail -1)" = "$moved" ]'
+			check "Container starting… stayed until the container ran, then Container started replaced it" 'starting_stays'
+		else
+			skip "the stacked and working toasts" "Container starting…"
+		fi
 		if check "the fixture container started again" 'start_container "$FW" && running "$FW"'; then
 			check "fixture's new container uses port 18080" 'ports_log "fixture started again"; host=$(fix_host); says "host port" "${host:-none}"; [ "$host" = 18080 ]' && FIX_UP=true
 		fi

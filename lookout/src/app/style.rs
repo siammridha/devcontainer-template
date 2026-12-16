@@ -1310,24 +1310,16 @@ pub fn glass_icon_group(
     size(&group, 36.0 * items.len() as f64, 36.0);
     let mut x = 0.0;
     for item in items {
-        let button = unsafe {
-            NSButton::buttonWithImage_target_action(
-                &icon_image(item.icon, None, item.side),
-                target,
-                Some(item.action),
-                mtm,
-            )
+        let spec = GlassButtonSpec {
+            title: None,
+            icon: Some((item.icon, None, item.side)),
+            style: ButtonStyle::Plain,
+            id: item.id,
+            label: item.label,
         };
-        button.setBordered(false);
-        button.setImageScaling(NSImageScaling::ScaleNone);
+        let button = glass_icon_button(mtm, spec, item.action, item.tag, target);
         button.setContentTintColor(Some(&hex(DIM)));
-        button.setTag(item.tag);
-        let label = NSString::from_str(item.label);
-        button.setToolTip(Some(&label));
-        button.setAccessibilityLabel(Some(&label));
-        button.setAccessibilityIdentifier(Some(&NSString::from_str(item.id)));
         add(&content, &button);
-        size(&button, 36.0, 36.0);
         eq(&button.leadingAnchor(), &content.leadingAnchor(), x);
         eq(&button.topAnchor(), &content.topAnchor(), 0.0);
         x += 36.0;

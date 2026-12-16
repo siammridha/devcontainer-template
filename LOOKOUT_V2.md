@@ -211,7 +211,7 @@ Every color, font, size, radius, glass effect and motion comes from the spike, a
 
 1. Colors the spike lacks take the demo's value. The few with neither keep their old value until the milestone that rebuilds that view (M2, M5, M6, M8).
 2. `GlassIconGroup` is one clear glass capsule with borderless 36 × 36 icon buttons inside. `GlassIconButton` is the spike's round glass icon button (later Edit tasks.toml and Open file).
-3. A Projects row is one button (id `projects.open.<name>`, label `Open <name>`); a single click opens the project. The "…" button is gone; Remove is in the row's right-click menu.
+3. A Projects row is one button (id `projects.open.<name>`, label `Open <name>`); a single click opens the project. Remove is in the row's right-click menu and, as in v1, behind a "…" button after Open (id `projects.more.<name>`, label "More").
 4. The Projects window title bar is transparent with no line under it.
 5. Icon sizes are passed per use. Defaults: text-button icons 16, icon buttons 20.
 6. The `test-on-mac.sh` Projects checks that use "More" fail after this milestone; V2-M10 rewrites them.
@@ -368,7 +368,7 @@ Parts with no user yet carry `#[allow(dead_code)]` naming the milestone that fir
 
 **Layout.**
 
-- **Files bar.** Title "Files"; on the right a glass icon group: New file (`doc.badge.plus`), New folder (`folder.badge.plus`), Collapse folders (`rectangle.compress.vertical`).
+- **Files bar.** Title "Files"; on the right a glass icon group: New file (`doc.badge.plus`), New folder (`folder.badge.plus`), Collapse folders (`minus.square`).
 - **Tree** (`.tree`). File and folder rows; a new item's name is a rename field in its row.
 - **Ports rows.** The `.sr` row from V2-M6 with the globe tile and a green dot while listening; `localhost:<port>`; the remap note `→ :<port> in container`; the pill "listening" or "not listening"; Copy URL and Open in browser as one glass icon group (`doc.on.doc`, `arrow.up.right.square`). The note: "When another open project already uses the same port, Lookout maps this one to the next free port on your Mac."
 
@@ -380,7 +380,7 @@ Parts with no user yet carry `#[allow(dead_code)]` naming the milestone that fir
 
 **Dependencies.** V2-M2.
 
-**Built.** Only the Ports rows and the shared glass icon group. New file, New folder and Collapse folders (with `files.rename`) are left out: v1 has none of them, and V2 is UI and organization only, with no new features. So the Files bar keeps only its title. Ports rows use the same row builder as Terminal rows, and the glass icon group now takes one action per item (Copy and Open need different ones). The note is the plan's text.
+**Built.** The Files bar has the glass icon group with New File, New Folder and Collapse Folders. A new item goes in the selected folder, the selected file's folder, or the top folder, named "untitled" or "untitled folder" with " 2", " 3" when taken. Its folders open and its name field (`files.rename`) opens with the name selected; Enter or clicking away renames it, Escape keeps the first name. A name with "/" or one already taken shows an error toast. An empty new folder shows in the tree until it is renamed away or deleted. Ports rows use the same row builder as Terminal rows, and the glass icon group now takes one action per item (Copy and Open need different ones). The note is the plan's text.
 
 ### V2-M8 · Terminal, file and diff windows
 
@@ -422,7 +422,7 @@ Parts with no user yet carry `#[allow(dead_code)]` naming the milestone that fir
 
 **Dependencies.** V2-M2.
 
-**Built.** One toast per project window replaces the red strip; with no project window, a clear borderless window at the screen's bottom right holds it, and that window is kept for reuse. The "Show full error" button shows only when the error is longer than two lines. Kiri's error toasts once when it goes down, not on every poll, and a repository read error toasts once until it changes. The missing-session-tool message now reads "The container is missing a tool Lookout needs"; its Dockerfile line still names the package, since that is a command to copy. Toasts for reattached, detached, killed, About, Open Project and "nothing listening on a port" are left out: v1 has none of those events, and V2 adds no features.
+**Built.** One toast per project window replaces the red strip; with no project window, a clear borderless window at the screen's bottom right holds it, and that window is kept for reuse. The "Show full error" button shows only when the error is longer than two lines. Kiri's error toasts once when it goes down, not on every poll, and a repository read error toasts once until it changes. The missing-session-tool message now reads "The container is missing a tool Lookout needs"; its Dockerfile line still names the package, since that is a command to copy. Open on a running session whose window is not open shows "Reattached to <name>" (not after Start). Closing a terminal window shows "Detached from <name>" in yellow ("Still running in the container.") when the session still runs, or "Killed <name>" when it ended. Open in browser on a port that is not listening shows "Nothing is listening on :<port>" in red ("Start the task that serves it."). About and Open Project keep their real panels, with no toast.
 
 ### V2-M10 · Tests, budget and final check
 

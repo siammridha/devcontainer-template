@@ -5,17 +5,19 @@ use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSColor, NSControlTextEditingDelegate, NSEvent, NSFocusRingType, NSFont,
-    NSFontAttributeName, NSFontDescriptor, NSFontWeightBold, NSForegroundColorAttributeName,
-    NSLayoutConstraintOrientation, NSRectFill, NSScrollView, NSStrikethroughStyleAttributeName,
-    NSTableColumn, NSTableColumnResizingOptions, NSTableView, NSTableViewDataSource,
-    NSTableViewDelegate, NSTableViewGridLineStyle, NSTableViewSelectionHighlightStyle,
-    NSTableViewStyle, NSTextAlignment, NSView, NSViewBoundsDidChangeNotification,
+    NSAccessibility, NSColor, NSControl, NSControlTextEditingDelegate, NSEvent, NSFocusRingType,
+    NSFont, NSFontAttributeName, NSFontDescriptor, NSFontWeightBold,
+    NSForegroundColorAttributeName, NSLayoutConstraintOrientation, NSMenu, NSMenuItem,
+    NSRectFill, NSScrollView,
+    NSStrikethroughStyleAttributeName, NSTableColumn, NSTableColumnResizingOptions, NSTableView,
+    NSTableViewDataSource, NSTableViewDelegate, NSTableViewGridLineStyle,
+    NSTableViewSelectionHighlightStyle, NSTableViewStyle, NSTextAlignment, NSTextField,
+    NSTextFieldDelegate, NSTextView, NSView, NSViewBoundsDidChangeNotification,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSBundle, NSData, NSDictionary,
@@ -29,8 +31,9 @@ use lookout::tree::{FileRow, Kind};
 
 use super::style::{
     DIM, GIT_ADDED, GIT_CONFLICT, GIT_DELETED, GIT_IGNORED, GIT_MODIFIED, GIT_UNTRACKED, GREEN,
-    RED, Rgba, SEL, VS_FOREGROUND, WHITE, add, at_most, dot, eq, fill_width, hex, press_row,
-    shrinks, text, track_hover,
+    GroupItem, Icon as StyleIcon, RED, Rgba, SEL, VS_FOREGROUND, WHITE, add, at_most, dot, eq,
+    fill_width, glass_icon_group, hex, icon, press_row, show_menu_image, shrinks, text,
+    track_hover,
 };
 use super::{in_background, list_view};
 
@@ -103,6 +106,9 @@ pub struct CellIvars {
     hover: Cell<bool>,
     selected: bool,
     label: String,
+    renaming: bool,
+    /// The tree's path for its Rename and Move to Trash menu; none in the Changes list.
+    menu_path: Option<String>,
 }
 
 define_class!(
@@ -139,7 +145,10 @@ define_class!(
                 && point.x < f.origin.x + f.size.width
                 && point.y >= f.origin.y
                 && point.y < f.origin.y + f.size.height;
-            if inside {
+            if inside && self.ivars().renaming {
+                let hit: *mut NSView = unsafe { msg_send![super(self), hitTest: point] };
+                hit
+            } else if inside {
                 let view: &NSView = self;
                 view as *const NSView as *mut NSView
             } else {
@@ -187,8 +196,63 @@ define_class!(
         fn lookout_press(&self) {
             press_row(self, self.mtm());
         }
+
+        #[unsafe(method_id(menuForEvent:))]
+        fn menu_for_event(&self, _event: &NSEvent) -> Option<Retained<NSMenu>> {
+            self.menu()
+        }
+
+        // The menu tracks until it closes, so the accessibility call must return first.
+        #[unsafe(method(accessibilityPerformShowMenu))]
+        fn accessibility_perform_show_menu(&self) -> bool {
+            let _: () = unsafe {
+                msg_send![self, performSelector: sel!(lookoutMenu), withObject: None::<&AnyObject>, afterDelay: 0.0f64]
+            };
+            self.ivars().menu_path.is_some()
+        }
+
+        #[unsafe(method(lookoutMenu))]
+        fn lookout_menu(&self) {
+            if let Some(menu) = self.menu() {
+                let below = NSPoint::new(0.0, self.bounds().size.height);
+                menu.popUpMenuPositioningItem_atLocation_inView(None, below, Some(self));
+            }
+        }
     }
 );
+
+impl FileCell {
+    /// Rename and Move to Trash, sent to the table's target with the path as the item's object.
+    fn menu(&self) -> Option<Retained<NSMenu>> {
+        let path = self.ivars().menu_path.as_deref()?;
+        let table = self.enclosingScrollView()?.documentView()?;
+        let target = table.downcast::<NSTableView>().ok()?.target()?;
+        let mtm = self.mtm();
+        let menu = NSMenu::new(mtm);
+        let file = NSString::from_str(path);
+        for (title, symbol, action) in [
+            ("Rename", "pencil", sel!(renameFile:)),
+            ("Move to Trash", "trash", sel!(trashFile:)),
+        ] {
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(title),
+                    Some(action),
+                    ns_string!(""),
+                )
+            };
+            item.setImage(Some(&icon(symbol, title)));
+            show_menu_image(&item);
+            unsafe {
+                item.setTarget(Some(&target));
+                item.setRepresentedObject(Some(&file));
+            }
+            menu.addItem(&item);
+        }
+        Some(menu)
+    }
+}
 
 fn struck(value: &str, font: &NSFont, color: &NSColor) -> Retained<NSAttributedString> {
     let one = NSNumber::new_isize(1);
@@ -221,6 +285,7 @@ pub fn cell(
     area: &str,
     flat: bool,
     selected: bool,
+    rename: Option<&FileList>,
 ) -> Retained<FileCell> {
     let path = &row.path;
     let (label, id) = match &row.kind {
@@ -237,6 +302,8 @@ pub fn cell(
         hover: Cell::new(false),
         selected,
         label,
+        renaming: rename.is_some(),
+        menu_path: (!flat && rename.is_none()).then(|| path.clone()),
     });
     let view: Retained<FileCell> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
     view.setAccessibilityIdentifier(Some(&NSString::from_str(&id)));
@@ -310,6 +377,14 @@ pub fn cell(
         name.setAttributedStringValue(&struck(&row.name, &font, &hex(color)));
     }
     shrinks(&name);
+    if let Some(list) = rename {
+        name.setEditable(true);
+        name.setBezeled(true);
+        name.setDrawsBackground(true);
+        name.setAccessibilityIdentifier(Some(ns_string!("files.rename")));
+        name.setAccessibilityLabel(Some(ns_string!("Name")));
+        unsafe { name.setDelegate(Some(ProtocolObject::from_ref(list))) };
+    }
     add(&view, &name);
     eq(&name.leadingAnchor(), &icon.trailingAnchor(), GAP);
     middle(&name);
@@ -393,6 +468,17 @@ pub struct ListIvars {
     queue: RefCell<VecDeque<String>>,
     counting: Cell<bool>,
     generation: Cell<u32>,
+    /// The path whose name is being typed; rows that arrive meanwhile wait in `waiting`.
+    renaming: RefCell<Option<String>>,
+    waiting: RefCell<Option<(Vec<FileRow>, Option<String>)>>,
+    cancelled: Cell<bool>,
+    renamed: RefCell<Option<Renamed>>,
+}
+
+/// A finished rename: the path, and the typed name unless Escape was pressed.
+pub struct Renamed {
+    pub path: String,
+    pub name: Option<String>,
 }
 
 fn needs_count(row: &FileRow) -> bool {
@@ -415,6 +501,18 @@ define_class!(
         fn scrolled(&self, _note: &NSNotification) {
             self.count_visible();
         }
+
+        #[unsafe(method(finishRename))]
+        fn finish_rename(&self) {
+            let ivars = self.ivars();
+            match ivars.waiting.take() {
+                Some((rows, selected)) => self.set(rows, selected),
+                None => ivars.table.reloadData(),
+            }
+            if let Some(target) = ivars.table.target() {
+                let _: () = unsafe { msg_send![&*target, fileRenamed: self] };
+            }
+        }
     }
 
     unsafe impl NSTableViewDataSource for FileList {
@@ -424,7 +522,38 @@ define_class!(
         }
     }
 
-    unsafe impl NSControlTextEditingDelegate for FileList {}
+    unsafe impl NSControlTextEditingDelegate for FileList {
+        #[unsafe(method(control:textView:doCommandBySelector:))]
+        fn do_command(&self, _control: &NSControl, _view: &NSTextView, command: Sel) -> Bool {
+            if command != sel!(cancelOperation:) {
+                return Bool::NO;
+            }
+            self.ivars().cancelled.set(true);
+            let table = &self.ivars().table;
+            if let Some(window) = table.window() {
+                window.makeFirstResponder(Some(table));
+            }
+            Bool::YES
+        }
+
+        #[unsafe(method(controlTextDidEndEditing:))]
+        fn did_end_editing(&self, note: &NSNotification) {
+            let ivars = self.ivars();
+            let Some(path) = ivars.renaming.take() else { return };
+            let typed = note
+                .object()
+                .and_then(|o| o.downcast::<NSTextField>().ok())
+                .map(|f| f.stringValue().to_string());
+            let name = typed.filter(|_| !ivars.cancelled.replace(false));
+            ivars.renamed.replace(Some(Renamed { path, name }));
+            // The field must not be removed during its own end-editing call.
+            let _: () = unsafe {
+                msg_send![self, performSelector: sel!(finishRename), withObject: None::<&AnyObject>, afterDelay: 0.0f64]
+            };
+        }
+    }
+
+    unsafe impl NSTextFieldDelegate for FileList {}
 
     unsafe impl NSTableViewDelegate for FileList {
         #[unsafe(method_id(tableView:viewForTableColumn:row:))]
@@ -446,7 +575,9 @@ define_class!(
                 }
                 let selected = ivars.selected.borrow().as_deref() == Some(row.path.as_str());
                 let area = if ivars.flat { "changes" } else { "files" };
-                Retained::into_super(cell(self.mtm(), &row, area, ivars.flat, selected))
+                let renaming = ivars.renaming.borrow().as_deref() == Some(row.path.as_str());
+                let rename = renaming.then_some(self);
+                Retained::into_super(cell(self.mtm(), &row, area, ivars.flat, selected, rename))
             })
         }
     }
@@ -460,6 +591,11 @@ impl FileList {
 
     pub fn set(&self, rows: Vec<FileRow>, selected: Option<String>) {
         let ivars = self.ivars();
+        // Reloading would end the typing in the rename field.
+        if ivars.renaming.borrow().is_some() {
+            ivars.waiting.replace(Some((rows, selected)));
+            return;
+        }
         ivars.generation.set(ivars.generation.get().wrapping_add(1));
         ivars.checked.borrow_mut().clear();
         ivars.queue.borrow_mut().clear();
@@ -470,6 +606,39 @@ impl FileList {
         ivars.rows.replace(rows);
         ivars.selected.replace(selected);
         ivars.table.reloadData();
+    }
+
+    /// Puts a name field on this path's row, with the name selected.
+    pub fn start_rename(&self, path: &str) {
+        let ivars = self.ivars();
+        let Some(index) = self.index_of(path) else {
+            return;
+        };
+        ivars.renaming.replace(Some(path.to_string()));
+        ivars.cancelled.set(false);
+        let table = &ivars.table;
+        table.reloadData();
+        table.scrollRowToVisible(index as isize);
+        let field = table
+            .viewAtColumn_row_makeIfNecessary(0, index as isize, true)
+            .and_then(|cell| {
+                cell.subviews().into_iter().find(|v| {
+                    v.accessibilityIdentifier()
+                        .is_some_and(|id| id.to_string() == "files.rename")
+                })
+            });
+        match (field, table.window()) {
+            (Some(field), Some(window)) => {
+                window.makeFirstResponder(Some(&field));
+            }
+            _ => {
+                ivars.renaming.replace(None);
+            }
+        }
+    }
+
+    pub fn take_renamed(&self) -> Option<Renamed> {
+        self.ivars().renamed.take()
     }
 
     fn count_visible(&self) {
@@ -572,7 +741,39 @@ pub fn build(
     selected: Option<String>,
     target: &AnyObject,
 ) -> (Retained<NSView>, Retained<FileList>) {
-    let (root, top) = list_view::frame(mtm, "Files", None, target);
+    let item = |icon, action, label, id| GroupItem {
+        icon: StyleIcon::Symbol(icon),
+        action,
+        side: 15.0,
+        label,
+        id,
+        tag: 0,
+    };
+    let actions = glass_icon_group(
+        mtm,
+        &[
+            item(
+                "doc.badge.plus",
+                sel!(newFile:),
+                "New File",
+                "files.newFile",
+            ),
+            item(
+                "folder.badge.plus",
+                sel!(newFolder:),
+                "New Folder",
+                "files.newFolder",
+            ),
+            item(
+                "minus.square",
+                sel!(collapseFolders:),
+                "Collapse Folders",
+                "files.collapse",
+            ),
+        ],
+        Some(target),
+    );
+    let (root, top) = list_view::frame(mtm, "Files", Some(&actions));
     let (scroll, list) = table(mtm, project, false, rows, selected, target);
     add(&root, &scroll);
     eq(&scroll.topAnchor(), &top, 0.0);
@@ -627,6 +828,10 @@ pub fn table(
         queue: RefCell::new(VecDeque::new()),
         counting: Cell::new(false),
         generation: Cell::new(0),
+        renaming: RefCell::new(None),
+        waiting: RefCell::new(None),
+        cancelled: Cell::new(false),
+        renamed: RefCell::new(None),
     });
     let list: Retained<FileList> = unsafe { msg_send![super(list), init] };
     if flat {

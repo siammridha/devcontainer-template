@@ -27,8 +27,7 @@ pub type Button = (&'static str, &'static str, &'static str, Sel);
 pub fn frame(
     mtm: MainThreadMarker,
     title: &str,
-    button: Option<Button>,
-    target: &AnyObject,
+    trailing: Option<&NSView>,
 ) -> (Retained<Panel>, Retained<NSLayoutYAxisAnchor>) {
     let root = panel(mtm, Some(hex(WIN)), 0.0);
 
@@ -46,16 +45,8 @@ pub fn frame(
     eq(&name.leadingAnchor(), &bar.leadingAnchor(), 12.0);
     eq(&name.topAnchor(), &bar.topAnchor(), 12.0);
     eq(&bar.bottomAnchor(), &name.bottomAnchor(), 8.0);
-    if let Some((title, label, id, action)) = button {
-        let spec = GlassButtonSpec {
-            title: Some(title),
-            icon: None,
-            style: ButtonStyle::Plain,
-            id,
-            label,
-        };
-        let button = glass_text_button(mtm, spec, action, 0, Some(target));
-        add(&bar, &button);
+    if let Some(button) = trailing {
+        add(&bar, button);
         eq(&bar.trailingAnchor(), &button.trailingAnchor(), 12.0);
         eq(&button.centerYAnchor(), &name.centerYAnchor(), 0.0);
         at_most(&name.trailingAnchor(), &button.leadingAnchor(), -8.0);
@@ -72,7 +63,17 @@ pub fn build(
     note: Option<&str>,
     target: &AnyObject,
 ) -> Retained<NSView> {
-    let (root, top) = frame(mtm, title, button, target);
+    let button = button.map(|(title, label, id, action)| {
+        let spec = GlassButtonSpec {
+            title: Some(title),
+            icon: None,
+            style: ButtonStyle::Plain,
+            id,
+            label,
+        };
+        glass_text_button(mtm, spec, action, 0, Some(target))
+    });
+    let (root, top) = frame(mtm, title, button.as_deref().map(|b| b as &NSView));
     let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::ZERO);
     scroll.setDrawsBackground(false);
     scroll.setHasVerticalScroller(true);

@@ -6,17 +6,17 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibility, NSBackingStoreType, NSControl, NSFont, NSLayoutConstraint, NSMenu, NSMenuItem,
-    NSScreen, NSScrollView, NSTitlebarSeparatorStyle, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask,
+    NSScreen, NSScrollView, NSTitlebarSeparatorStyle, NSView, NSWindow,
+    NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize, NSString, ns_string};
 
 use lookout::projects::{self, PROJECT_COLORS, Project};
 
 use super::style::{
-    ButtonStyle, DIM, GlassButtonSpec, HOVER, INK, LINE, Panel, RowControl, WIN, add, app_icon,
-    at_most, dot, eq, fill_width, glass_text_button, height_of, hex, icon, panel, show_menu_image,
-    shrinks, size, text,
+    ButtonStyle, DIM, GlassButtonSpec, HOVER, INK, Icon, LINE, Panel, RowControl, WIN, add,
+    app_icon, at_most, dot, eq, fill_width, glass_icon_button, glass_text_button, height_of, hex,
+    icon, panel, show_menu_image, shrinks, size, text,
 };
 use super::{add_project, open_project, project_list, update_project_list};
 
@@ -63,23 +63,19 @@ define_class!(
         fn show_row_menu(&self, sender: Option<&NSControl>) {
             let Some(row) = sender else { return };
             let Some(window) = row.window() else { return };
-            let mtm = self.mtm();
-            let menu = NSMenu::new(mtm);
-            let item = unsafe {
-                NSMenuItem::initWithTitle_action_keyEquivalent(
-                    NSMenuItem::alloc(mtm),
-                    ns_string!("Remove"),
-                    Some(sel!(removeProject:)),
-                    ns_string!(""),
-                )
-            };
-            item.setImage(Some(&icon("trash", "Remove")));
-            show_menu_image(&item);
-            item.setTag(row.tag());
-            unsafe { item.setTarget(Some(self)) };
-            menu.addItem(&item);
             let at = row.convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
-            menu.popUpMenuPositioningItem_atLocation_inView(None, at, Some(row));
+            self.row_menu(row.tag())
+                .popUpMenuPositioningItem_atLocation_inView(None, at, Some(row));
+        }
+
+        #[unsafe(method(showMore:))]
+        fn show_more(&self, sender: Option<&NSControl>) {
+            let Some(button) = sender else { return };
+            self.row_menu(button.tag()).popUpMenuPositioningItem_atLocation_inView(
+                None,
+                NSPoint::new(0.0, 0.0),
+                Some(button),
+            );
         }
 
         #[unsafe(method(removeProject:))]
@@ -217,8 +213,7 @@ impl ProjectsWindow {
         }
         let mut bottom = list.topAnchor();
         for (i, project) in project_list().iter().enumerate() {
-            let row = self.row(mtm, project, i);
-            add(list, &row);
+            let row = self.row(mtm, list, project, i);
             eq(&row.topAnchor(), &bottom, 0.0);
             eq(&row.leadingAnchor(), &list.leadingAnchor(), 10.0);
             eq(&list.trailingAnchor(), &row.trailingAnchor(), 10.0);
@@ -230,7 +225,13 @@ impl ProjectsWindow {
         self.ivars().list_end.replace(Some(end));
     }
 
-    fn row(&self, mtm: MainThreadMarker, project: &Project, index: usize) -> Retained<RowControl> {
+    fn row(
+        &self,
+        mtm: MainThreadMarker,
+        list: &NSView,
+        project: &Project,
+        index: usize,
+    ) -> Retained<RowControl> {
         let name = project.name();
         let row = RowControl::new(
             mtm,
@@ -244,6 +245,7 @@ impl ProjectsWindow {
         );
         row.setAccessibilityIdentifier(Some(&NSString::from_str(&format!("projects.open.{name}"))));
         row.setAccessibilityLabel(Some(&NSString::from_str(&format!("Open {name}"))));
+        add(list, &row);
 
         let color = dot(mtm, PROJECT_COLORS[project.color_index()], 10.0);
         add(&row, &color);
@@ -265,8 +267,26 @@ impl ProjectsWindow {
         );
         open.setAccessibilityElement(false);
         add(&row, &open);
-        eq(&row.trailingAnchor(), &open.trailingAnchor(), 10.0);
         eq(&open.centerYAnchor(), &row.centerYAnchor(), 0.0);
+
+        let more = glass_icon_button(
+            mtm,
+            GlassButtonSpec {
+                title: None,
+                icon: Some((Icon::Symbol("ellipsis"), None, 15.0)),
+                style: ButtonStyle::Plain,
+                id: &format!("projects.more.{name}"),
+                label: "More",
+            },
+            sel!(showMore:),
+            index as isize,
+            Some(self),
+        );
+        // A sibling of the row, not a child: the row hides its own subviews from accessibility.
+        add(list, &more);
+        eq(&row.trailingAnchor(), &more.trailingAnchor(), 10.0);
+        eq(&more.leadingAnchor(), &open.trailingAnchor(), 4.0);
+        eq(&more.centerYAnchor(), &row.centerYAnchor(), 0.0);
 
         let name = text(mtm, &name, NSFont::boldSystemFontOfSize(13.0), INK);
         let path = text(
@@ -283,6 +303,25 @@ impl ProjectsWindow {
             at_most(&label.trailingAnchor(), &open.leadingAnchor(), -10.0);
         }
         row
+    }
+
+    fn row_menu(&self, tag: isize) -> Retained<NSMenu> {
+        let mtm = self.mtm();
+        let menu = NSMenu::new(mtm);
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                ns_string!("Remove"),
+                Some(sel!(removeProject:)),
+                ns_string!(""),
+            )
+        };
+        item.setImage(Some(&icon("trash", "Remove")));
+        show_menu_image(&item);
+        item.setTag(tag);
+        unsafe { item.setTarget(Some(self)) };
+        menu.addItem(&item);
+        menu
     }
 
     fn project_at(&self, tag: isize) -> Option<Project> {

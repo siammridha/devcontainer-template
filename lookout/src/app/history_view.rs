@@ -606,7 +606,7 @@ impl HistoryView {
         let files = ivars.files.borrow();
         let row = files.get(index - 1)?;
         Some(Retained::into_super(file_list::cell(
-            mtm, row, "history", true, false,
+            mtm, row, "history", true, false, None,
         )))
     }
 
@@ -956,7 +956,7 @@ pub fn build(
     clean: bool,
     target: &AnyObject,
 ) -> (Retained<NSView>, Retained<HistoryView>) {
-    let (root, top) = list_view::frame(mtm, "Changes", None, target);
+    let (root, top) = list_view::frame(mtm, "Changes", None);
     let body = panel(mtm, None, 0.0);
     add(&root, &body);
     eq(&body.topAnchor(), &top, 0.0);
