@@ -6,8 +6,8 @@ use crate::sessions::{SHELL, Sessions};
 use crate::tasks::{Task, symbol};
 
 pub const NO_ABDUCO: (&str, &str) = (
-    "abduco is not in the container",
-    "Lookout runs sessions in abduco. Add it to the Dockerfile: RUN apk add abduco (Alpine) or RUN apt-get install -y abduco (Debian, Ubuntu).",
+    "The container is missing a tool Lookout needs",
+    "Add this line to the Dockerfile: RUN apk add abduco (Alpine) or RUN apt-get install -y abduco (Debian, Ubuntu).",
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

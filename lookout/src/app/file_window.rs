@@ -121,7 +121,7 @@ fn too_big() -> Body {
 
 fn diff_body(name: &str, old: Result<Text, String>, new: Option<String>) -> Body {
     let old = match old {
-        Err(e) => return Body::Empty("Could not read git", e),
+        Err(e) => return Body::Empty("Couldn't read the repository", e),
         Ok(Text::Binary) => return binary(),
         Ok(Text::TooBig) => return too_big(),
         Ok(Text::Missing) if new.is_none() => {
@@ -148,7 +148,12 @@ fn diff_body(name: &str, old: Result<Text, String>, new: Option<String>) -> Body
 fn commit_body(project: &Path, path: &str, name: &str, hash: &str) -> (Body, String) {
     let parent = match history::first_parent(project, hash) {
         Ok(parent) => parent,
-        Err(e) => return (Body::Empty("Could not read git", e), String::new()),
+        Err(e) => {
+            return (
+                Body::Empty("Couldn't read the repository", e),
+                String::new(),
+            );
+        }
     };
     let versus = format!(
         "{} → {}",
@@ -156,7 +161,7 @@ fn commit_body(project: &Path, path: &str, name: &str, hash: &str) -> (Body, Str
         history::short(hash)
     );
     let new = match git::blob_text(project, hash, path) {
-        Err(e) => return (Body::Empty("Could not read git", e), versus),
+        Err(e) => return (Body::Empty("Couldn't read the repository", e), versus),
         Ok(Text::Binary) => return (binary(), versus),
         Ok(Text::TooBig) => return (too_big(), versus),
         Ok(Text::Missing) => None,

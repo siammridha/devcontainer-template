@@ -14,5 +14,6 @@ pub mod sessions;
 pub mod split;
 pub mod syntax;
 pub mod tasks;
+pub mod toast;
 pub mod toolbar;
 pub mod tree;

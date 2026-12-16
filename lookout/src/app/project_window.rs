@@ -9,13 +9,13 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityRadioButtonRole, NSBackingStoreType, NSButton, NSControl,
     NSControlSize, NSFloatingWindowLevel, NSFont, NSFontWeightBold, NSFontWeightSemibold,
-    NSGlassEffectView, NSImageScaling, NSImageView, NSLayoutConstraint, NSLayoutYAxisAnchor,
-    NSNormalWindowLevel, NSPasteboard, NSPasteboardTypeString, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSScreen, NSTableView, NSTextField, NSTitlebarSeparatorStyle, NSView,
-    NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
+    NSGlassEffectView, NSImageScaling, NSImageView, NSLayoutYAxisAnchor, NSNormalWindowLevel,
+    NSPasteboard, NSPasteboardTypeString, NSProgressIndicator, NSProgressIndicatorStyle, NSScreen,
+    NSTableView, NSTextField, NSTitlebarSeparatorStyle, NSView, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
-    NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL, ns_string,
+    NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL,
 };
 
 use lookout::arrange::{self, Frame};
@@ -42,11 +42,14 @@ use super::file_list::{self, FileList};
 use super::file_window::View;
 use super::history_view::{self, HistoryView};
 use super::list_view::Button;
+use lookout::toast::commits;
+
 use super::style::{
     ACC, AMBER, BADGE_DARK, BADGE_GRAY, BADGE_GREEN_INK, Badge, DIM, FlatButton, GRAY, GREEN, INK,
     Icon, Kind, Panel, RED, StatusDot, WIN, add, at_most, eq, fill, fill_width, glass, height_of,
     hex, icon_image, line, panel, pressed_row, shrinks, size, slide, status_dot, symbol_view, text,
 };
+use super::toast::{Toaster, Tone};
 use super::toolbar::{Bar, Look, TaskLook, TaskStatus};
 use super::watch::Watcher;
 use super::{
@@ -57,6 +60,8 @@ use super::{
 const QUIET: f64 = 0.5;
 // Files that never stop changing, such as a log, would otherwise hold git status back forever.
 const BURST_MAX: f64 = 2.0;
+// Error toasts show at most this many lines of a command's output.
+const ERROR_LINES: usize = 5;
 const TASKS_FILE: &str = ".devcontainer/tasks.toml";
 const TERMINAL_NOTE: &str = "Tasks and terminals keep running in the background. Open one to see it in a terminal window. Closing the window keeps it running.";
 const PORTS_NOTE: &str = "When another open project already uses the same port, Lookout maps this one to the next free port on your Mac.";
@@ -99,10 +104,7 @@ pub struct Ivars {
     bar: Retained<Bar>,
     floating: Cell<bool>,
     status: Retained<StatusDot>,
-    error_label: Retained<NSTextField>,
-    error_strip: Retained<Panel>,
-    error_shown: Retained<NSLayoutConstraint>,
-    error_hidden: Retained<NSLayoutConstraint>,
+    toaster: Retained<Toaster>,
     rail_mark: Retained<NSGlassEffectView>,
     rail_views: Vec<RailItem>,
     selected: Cell<usize>,
@@ -210,7 +212,13 @@ define_class!(
             };
             let board = NSPasteboard::generalPasteboard();
             board.clearContents();
-            board.setString_forType(&NSString::from_str(&url), unsafe { NSPasteboardTypeString });
+            let copied =
+                board.setString_forType(&NSString::from_str(&url), unsafe { NSPasteboardTypeString });
+            if copied {
+                self.toast(Tone::Ok, "Copied", &url);
+            } else {
+                self.toast(Tone::Error, "Couldn't copy", &format!("The URL is {url}"));
+            }
         }
 
         #[unsafe(method(openURL:))]
@@ -241,7 +249,7 @@ define_class!(
             } else {
                 sessions::start_cmd(path, &row.name, &row.cmd)
             };
-            self.run_session_cmd(cmd, "Could not start the task.", None);
+            self.run_session_cmd(cmd, &row.name, None);
         }
 
         #[unsafe(method(selectView:))]
@@ -441,34 +449,6 @@ impl ProjectWindow {
         eq(&status.centerXAnchor(), &ring.centerXAnchor(), 0.0);
         eq(&status.centerYAnchor(), &ring.centerYAnchor(), 0.0);
 
-        let error_strip = panel(mtm, Some(hex(WIN)), 0.0);
-        add(&content, &error_strip);
-        fill_width(&error_strip, &content);
-        eq(&error_strip.topAnchor(), &head.bottomAnchor(), 0.0);
-        let error_label = NSTextField::wrappingLabelWithString(ns_string!(""), mtm);
-        error_label.setFont(Some(&NSFont::systemFontOfSize(12.0)));
-        error_label.setTextColor(Some(&hex(RED)));
-        error_label.setSelectable(true);
-        add(&error_strip, &error_label);
-        eq(&error_label.topAnchor(), &error_strip.topAnchor(), 8.0);
-        eq(
-            &error_label.leadingAnchor(),
-            &error_strip.leadingAnchor(),
-            12.0,
-        );
-        eq(
-            &error_strip.trailingAnchor(),
-            &error_label.trailingAnchor(),
-            12.0,
-        );
-        let error_line = line(mtm);
-        error_strip.addSubview(&error_line);
-        fill_width(&error_line, &error_strip);
-        eq(&error_line.topAnchor(), &error_label.bottomAnchor(), 8.0);
-        eq(&error_line.bottomAnchor(), &error_strip.bottomAnchor(), 0.0);
-        height_of(&error_line, 1.0);
-        error_strip.setHidden(true);
-
         let foot = panel(mtm, None, 0.0);
         add(&content, &foot);
         fill_width(&foot, &content);
@@ -526,13 +506,8 @@ impl ProjectWindow {
         add(&content, &detail_box);
         fill_width(&detail_box, &content);
         eq(&detail_box.bottomAnchor(), &foot.topAnchor(), 0.0);
-        let error_shown = detail_box
-            .topAnchor()
-            .constraintEqualToAnchor(&error_strip.bottomAnchor());
-        let error_hidden = detail_box
-            .topAnchor()
-            .constraintEqualToAnchor(&head.bottomAnchor());
-        error_hidden.setActive(true);
+        eq(&detail_box.topAnchor(), &head.bottomAnchor(), 0.0);
+        let toaster = Toaster::new(mtm, &content, Some(&foot));
 
         let this = Self::alloc(mtm).set_ivars(Ivars {
             project,
@@ -540,10 +515,7 @@ impl ProjectWindow {
             bar,
             floating: Cell::new(false),
             status,
-            error_label,
-            error_strip,
-            error_shown,
-            error_hidden,
+            toaster,
             rail_mark,
             rail_views,
             selected: Cell::new(TERMINAL),
@@ -713,8 +685,13 @@ impl ProjectWindow {
                     this.refresh(true);
                     return;
                 }
-                if state == State::KiriDown && !stderr.trim().is_empty() {
-                    this.show_error(Some(&last_lines(&stderr, 5)));
+                let was_down = *ivars.state.borrow() == Some(State::KiriDown);
+                if state == State::KiriDown && !was_down && !stderr.trim().is_empty() {
+                    this.toast(
+                        Tone::Error,
+                        "Couldn't reach Kiri",
+                        &last_lines(&stderr, ERROR_LINES),
+                    );
                 }
                 *ivars.state.borrow_mut() = Some(state);
                 *ivars.sessions.borrow_mut() = sessions;
@@ -759,15 +736,12 @@ impl ProjectWindow {
                             this.watch(git_dir);
                         }
                         ivars.repo.replace(Some(repo));
-                        let failed = ivars.git_error.take();
-                        // Another action may have put its own error in the strip since.
-                        if failed.is_some_and(|e| ivars.error_label.stringValue().to_string() == e)
-                        {
-                            this.show_error(None);
-                        }
+                        ivars.git_error.take();
                     }
                     Err(e) => {
-                        this.show_error(Some(&e));
+                        if ivars.git_error.borrow().as_ref() != Some(&e) {
+                            this.toast(Tone::Error, "Couldn't read the repository", &e);
+                        }
                         ivars.git_error.replace(Some(e));
                     }
                 }
@@ -925,18 +899,43 @@ impl ProjectWindow {
         if ivars.syncing.replace(true) {
             return;
         }
-        self.show_error(None);
         self.apply_footer();
         let path = ivars.project.path.clone();
+        let upstream = ivars
+            .repo
+            .borrow()
+            .as_ref()
+            .and_then(|r| r.as_ref())
+            .and_then(|r| r.branch.upstream.clone())
+            .unwrap_or_else(|| "the remote".to_string());
         in_background(
             self,
             self.mtm(),
-            move || history::sync(&path, what),
-            |this, result: Result<(), String>| {
+            move || (what, history::sync(&path, what), upstream),
+            |this, (what, result, upstream): (history::Sync, Result<u32, String>, String)| {
                 let ivars = this.ivars();
                 ivars.syncing.set(false);
-                if let Err(e) = result {
-                    this.show_error(Some(&e));
+                match (what, result) {
+                    (history::Sync::Push, Ok(0)) => this.toast(
+                        Tone::Ok,
+                        "Everything up to date",
+                        &format!("Nothing to push to {upstream}."),
+                    ),
+                    (history::Sync::Push, Ok(n)) => {
+                        this.toast(Tone::Ok, &commits("Pushed", n), &format!("To {upstream}."))
+                    }
+                    (history::Sync::Pull, Ok(0)) => this.toast(
+                        Tone::Ok,
+                        "Already up to date",
+                        &format!("Nothing to pull from {upstream}."),
+                    ),
+                    (history::Sync::Pull, Ok(n)) => this.toast(
+                        Tone::Ok,
+                        &commits("Pulled", n),
+                        &format!("From {upstream}."),
+                    ),
+                    (history::Sync::Push, Err(e)) => this.toast(Tone::Error, "Push failed", &e),
+                    (history::Sync::Pull, Err(e)) => this.toast(Tone::Error, "Pull failed", &e),
                 }
                 this.apply_footer();
                 this.read_git();
@@ -954,21 +953,30 @@ impl ProjectWindow {
         }
         ivars.doing.set(Some(doing));
         super::action_started();
-        self.show_error(None);
+        self.toast(Tone::Notice, action_words(doing).0, "");
         self.apply_state();
-        in_background(self, self.mtm(), work, |this, out: Output| {
-            super::action_finished();
-            this.ivars().doing.set(None);
-            if !out.ok {
-                let text = if out.stderr.trim().is_empty() {
-                    &out.stdout
+        let work = move || (work(), doing);
+        in_background(
+            self,
+            self.mtm(),
+            work,
+            |this, (out, doing): (Output, &'static str)| {
+                super::action_finished();
+                let (_, done, failed) = action_words(doing);
+                this.ivars().doing.set(None);
+                if out.ok {
+                    this.toast(Tone::Ok, done, "");
                 } else {
-                    &out.stderr
-                };
-                this.show_error(Some(&last_lines(text, 5)));
-            }
-            this.refresh(true);
-        });
+                    let text = if out.stderr.trim().is_empty() {
+                        &out.stdout
+                    } else {
+                        &out.stderr
+                    };
+                    this.toast(Tone::Error, failed, &last_lines(text, ERROR_LINES));
+                }
+                this.refresh(true);
+            },
+        );
     }
 
     fn apply_state(&self) {
@@ -1069,7 +1077,10 @@ impl ProjectWindow {
             }
             Item::Task(name) => self.press_task(name),
             Item::NewTerminal => self.new_terminal(),
-            Item::Refresh => self.refresh(true),
+            Item::Refresh => {
+                self.refresh(true);
+                self.toast(Tone::Ok, &format!("Refreshed {}", ivars.project.name()), "");
+            }
             Item::Pull => self.sync(history::Sync::Pull),
             Item::Push => self.sync(history::Sync::Push),
             Item::Float => {
@@ -1149,16 +1160,15 @@ impl ProjectWindow {
                 None => sessions::start_cmd(path, name, &task.cmd),
             }
         };
-        self.run_session_cmd(cmd, "Could not start the task.", Some(name.to_string()));
+        self.run_session_cmd(cmd, name, Some(name.to_string()));
     }
 
-    fn show_error(&self, text: Option<&str>) {
-        let ivars = self.ivars();
-        ivars
-            .error_label
-            .setStringValue(&NSString::from_str(text.unwrap_or("")));
-        ivars.error_strip.setHidden(text.is_none());
-        swap(&ivars.error_shown, &ivars.error_hidden, text.is_some());
+    pub fn toast(&self, tone: Tone, title: &str, detail: &str) {
+        self.ivars().toaster.show(tone, title, detail);
+    }
+
+    pub fn is_window(&self, window: &NSWindow) -> bool {
+        *self.ivars().window == *window
     }
 
     pub fn terminals_changed(&self) {
@@ -1185,35 +1195,30 @@ impl ProjectWindow {
         };
         match attach {
             Ok(attach) => open_terminal(self.mtm(), &ivars.project, name, &shown, claude, attach),
-            Err(e) => self.show_error(Some(&e)),
+            Err(e) => self.toast(Tone::Error, "Couldn't open the terminal", &e),
         }
     }
 
     /// `open` names a session to open once the command succeeds.
-    fn run_session_cmd(
-        &self,
-        cmd: Result<Cmd, String>,
-        failed: &'static str,
-        open: Option<String>,
-    ) {
+    fn run_session_cmd(&self, cmd: Result<Cmd, String>, name: &str, open: Option<String>) {
+        let failed = format!("Couldn't start {name}");
         let cmd = match cmd {
             Ok(cmd) => cmd,
-            Err(e) => return self.show_error(Some(&e)),
+            Err(e) => return self.toast(Tone::Error, &failed, &e),
         };
-        self.show_error(None);
+        let started = format!("Started {name}");
         in_background(
             self,
             self.mtm(),
-            move || (cmd.run(), failed, open),
-            |this, (out, failed, open): (Output, &'static str, Option<String>)| {
+            move || (cmd.run(), failed, started, open),
+            |this, (out, failed, started, open): (Output, String, String, Option<String>)| {
                 if !out.ok {
-                    let text = match out.stderr.trim() {
-                        "" => failed.to_string(),
-                        _ => last_lines(&out.stderr, 5),
-                    };
-                    this.show_error(Some(&text));
-                } else if let Some(name) = open {
-                    this.open_session(&name);
+                    this.toast(Tone::Error, &failed, &last_lines(&out.stderr, ERROR_LINES));
+                } else {
+                    this.toast(Tone::Ok, &started, "");
+                    if let Some(name) = &open {
+                        this.open_session(name);
+                    }
                 }
                 this.refresh(true);
             },
@@ -1280,12 +1285,12 @@ impl ProjectWindow {
         let ivars = self.ivars();
         let rows = match &*ivars.repo.borrow() {
             None if ivars.git_error.borrow().is_some() => {
-                Err(("Could not read git", "The error is shown above."))
+                Err(("Couldn't read the repository", "Refresh to try again."))
             }
             None => Err(("Loading…", "")),
             Some(None) => Err((
-                "Not a git repository",
-                "Lookout shows changes for folders under git.",
+                "Not a repository",
+                "Lookout shows changes for folders that are repositories.",
             )),
             Some(Some(repo)) => {
                 let read_dir = |path: &str| list_dir(&ivars.project.path.join(path));
@@ -1329,16 +1334,16 @@ impl ProjectWindow {
             None if ivars.git_error.borrow().is_some() => {
                 return self.show_empty(
                     "Changes",
-                    "Could not read git",
-                    "The error is shown above.",
+                    "Couldn't read the repository",
+                    "Refresh to try again.",
                 );
             }
             None => return self.show_empty("Changes", "Loading…", ""),
             Some(None) => {
                 return self.show_empty(
                     "Changes",
-                    "Not a git repository",
-                    "Lookout shows changes for folders under git.",
+                    "Not a repository",
+                    "Lookout shows changes for folders that are repositories.",
                 );
             }
         };
@@ -1410,10 +1415,26 @@ fn port_url(port: isize) -> String {
     format!("http://localhost:{port}")
 }
 
-fn swap(on: &NSLayoutConstraint, off: &NSLayoutConstraint, first: bool) {
-    let (on, off) = if first { (on, off) } else { (off, on) };
-    off.setActive(false);
-    on.setActive(true);
+/// The progress, done and failed toast titles for a container action.
+fn action_words(doing: &str) -> (&'static str, &'static str, &'static str) {
+    match doing {
+        "stopping…" => (
+            "Container stopping…",
+            "Container stopped",
+            "Couldn't stop the container",
+        ),
+        "restarting…" => (
+            "Container restarting…",
+            "Container restarted",
+            "Couldn't restart the container",
+        ),
+        "starting Kiri…" => ("Kiri starting…", "Kiri started", "Couldn't start Kiri"),
+        _ => (
+            "Container starting…",
+            "Container started",
+            "Couldn't start the container",
+        ),
+    }
 }
 
 fn list_dir(dir: &std::path::Path) -> Vec<String> {

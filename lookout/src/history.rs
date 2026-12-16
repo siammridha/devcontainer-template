@@ -192,17 +192,26 @@ pub enum Sync {
 }
 
 /// The only place Lookout contacts a remote, and only from a click.
-pub fn sync(project: &Path, what: Sync) -> Result<(), String> {
-    let command = match what {
-        Sync::Pull => "pull",
-        Sync::Push => "push",
+/// How many commits the pull or push moved.
+pub fn sync(project: &Path, what: Sync) -> Result<u32, String> {
+    let count = |range: &str| {
+        let out = git(project, &["rev-list", "--count", range]).run();
+        out.stdout.trim().parse().unwrap_or(0)
     };
+    let (command, before) = match what {
+        Sync::Pull => ("pull", git(project, &["rev-parse", "HEAD"]).run().stdout),
+        Sync::Push => ("push", String::new()),
+    };
+    let pushing = count("@{u}..HEAD");
     let out = git(project, &[command]).run();
-    if out.ok {
-        Ok(())
-    } else {
-        Err(git::failed(&out))
+    if !out.ok {
+        return Err(git::failed(&out));
     }
+    Ok(match what {
+        Sync::Push => pushing,
+        Sync::Pull if before.trim().is_empty() => 0,
+        Sync::Pull => count(&format!("{}..HEAD", before.trim())),
+    })
 }
 
 pub fn ago(now: i64, time: i64) -> String {
@@ -591,14 +600,16 @@ mod tests {
         assert_eq!(branch(&mine).behind, 0);
         run(&mine, &["fetch", "-q"]);
         assert_eq!(branch(&mine).behind, 1);
-        sync(&mine, Sync::Pull).unwrap();
+        assert_eq!(sync(&mine, Sync::Pull), Ok(1));
+        assert_eq!(sync(&mine, Sync::Pull), Ok(0));
         assert_eq!(branch(&mine).behind, 0);
         let tip = || log(&mine, 1).unwrap()[0].hash.clone();
         assert_eq!(unpushed(&mine, &tip()), Ok(false));
 
         commit_file(&mine, "c", "1\n", "three");
         assert_eq!(unpushed(&mine, &tip()), Ok(true));
-        sync(&mine, Sync::Push).unwrap();
+        assert_eq!(sync(&mine, Sync::Push), Ok(1));
+        assert_eq!(sync(&mine, Sync::Push), Ok(0));
         assert_eq!(branch(&mine).ahead, 0);
 
         commit_file(&theirs, "d", "1\n", "four");

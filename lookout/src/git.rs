@@ -299,7 +299,7 @@ pub fn ignored_event(rel: &str) -> bool {
 
 pub(crate) fn failed(out: &crate::container::Output) -> String {
     match out.stderr.trim() {
-        "" => "git failed".to_string(),
+        "" => "The command failed".to_string(),
         e => e.to_string(),
     }
 }
