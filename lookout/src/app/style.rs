@@ -10,14 +10,15 @@ use objc2::{
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityGroupRole, NSAccessibilityRadioButtonRole,
     NSAccessibilityRadioGroupRole, NSAccessibilityStaticTextRole, NSAnimationContext,
-    NSApplication, NSAutoresizingMaskOptions, NSBezelStyle, NSBezierPath, NSButton,
-    NSCellImagePosition, NSColor, NSControl, NSControlBorderShape, NSControlSize, NSEvent, NSFont,
-    NSFontAttributeName, NSFontWeightBold, NSFontWeightSemibold, NSForegroundColorAttributeName,
-    NSGlassEffectView, NSGlassEffectViewStyle, NSGradient, NSImage, NSImageScaling,
-    NSImageSymbolConfiguration, NSImageView, NSLayoutAnchor, NSLayoutConstraintOrientation,
-    NSLineBreakMode, NSLineCapStyle, NSLineJoinStyle, NSMenuItem, NSTableView, NSTextAlignment,
-    NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
-    NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification, NSWorkspace,
+    NSApplication, NSBezelStyle, NSBezierPath, NSButton, NSCellImagePosition, NSColor, NSControl,
+    NSControlBorderShape, NSControlSize, NSEvent, NSFont, NSFontAttributeName, NSFontWeightBold,
+    NSFontWeightSemibold, NSForegroundColorAttributeName, NSGlassEffectView,
+    NSGlassEffectViewStyle, NSGradient, NSImage, NSImageScaling, NSImageSymbolConfiguration,
+    NSImageView, NSLayoutAnchor, NSLayoutConstraintOrientation, NSLineBreakMode, NSLineCapStyle,
+    NSLineJoinStyle, NSMenuItem, NSTableView, NSTextAlignment, NSTextField,
+    NSTitlebarSeparatorStyle, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
+    NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification, NSWindowStyleMask,
+    NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSCopying, NSData, NSDictionary, NSIndexSet, NSNotification,
@@ -27,6 +28,7 @@ use objc2_quartz_core::CAMediaTimingFunction;
 
 pub const WIN: u32 = 0x161618;
 pub const TB: u32 = 0x1c1c1f;
+pub const TERM: u32 = 0x0e0e10;
 pub const INK: u32 = 0xf2f2f7;
 pub const SOFT: u32 = 0xebebf5;
 pub const DIM: Rgba = Rgba(SOFT, 0.62);
@@ -51,8 +53,6 @@ pub const DEL_BG: Rgba = Rgba(RED, 0.13);
 pub const CHIP: Rgba = Rgba(ACC, 0.18);
 pub const BUTTON_FILL: u32 = 0x3a3a3e;
 pub const LINE_NO: u32 = 0x7a7a82;
-pub const SEG_TRACK: u32 = 0x3a3a3e;
-pub const SEG_SELECTED: u32 = 0x636366;
 pub const CODE_SEL: u32 = 0x264f78;
 pub const SIDE: u32 = 0x121214;
 pub const LANES: [u32; 6] = [0x0a7cff, 0xe8590c, 0x2b9a4a, 0xae3ec9, 0xd6336c, 0x1098ad];
@@ -276,8 +276,6 @@ pub fn dot(mtm: MainThreadMarker, color: impl Into<Rgba>, diameter: f64) -> Reta
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    Plain,
-    Primary,
     Chip,
     Sync(&'static str),
 }
@@ -304,11 +302,6 @@ define_class!(
             let hover = ivars.hover.get() && self.isEnabled();
             let bounds = self.bounds();
             match ivars.kind {
-                Kind::Plain => {
-                    let border = hex(if hover { ACC.into() } else { LINE });
-                    rounded(bounds, Some(&hex(BUTTON_FILL)), Some(&border), 6.0);
-                }
-                Kind::Primary => rounded(bounds, Some(&hex(ACC)), Some(&hex(ACC)), 6.0),
                 Kind::Chip => rounded(bounds, Some(&hex(CHIP)), None, 4.0),
                 Kind::Sync(_) if hover => {
                     rounded(bounds, Some(&hex(BUTTON_FILL)), Some(&hex(LINE)), 5.0);
@@ -404,8 +397,7 @@ impl FlatButton {
         target: Option<&AnyObject>,
     ) -> Retained<Self> {
         let image = match kind {
-            Kind::Plain | Kind::Chip => None,
-            Kind::Primary => Some(symbol_view(mtm, "play.fill", WHITE, 11.0, 14.0)),
+            Kind::Chip => None,
             Kind::Sync(symbol) => Some(symbol_view(mtm, symbol, DIM, 12.0, 14.0)),
         };
         let sync_label = match kind {
@@ -449,38 +441,18 @@ impl FlatButton {
             }
             return this;
         }
-        if kind == Kind::Chip {
-            let label = text(
-                mtm,
-                title,
-                NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0),
-                ACC,
-            );
-            add(&this, &label);
-            // A label already insets its text by about 2 pt on each side.
-            eq(&label.leadingAnchor(), &this.leadingAnchor(), 4.0);
-            eq(&this.trailingAnchor(), &label.trailingAnchor(), 4.0);
-            eq(&label.topAnchor(), &this.topAnchor(), 2.0);
-            eq(&this.bottomAnchor(), &label.bottomAnchor(), 2.0);
-            return this;
-        }
-        let color = if kind == Kind::Primary { WHITE } else { INK };
-        let label = text(mtm, title, NSFont::systemFontOfSize(12.0), color);
+        let label = text(
+            mtm,
+            title,
+            NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0),
+            ACC,
+        );
         add(&this, &label);
-        this.heightAnchor()
-            .constraintEqualToConstant(21.0)
-            .setActive(true);
-        eq(&label.centerYAnchor(), &this.centerYAnchor(), 0.0);
-        eq(&this.trailingAnchor(), &label.trailingAnchor(), 9.0);
-        match &image {
-            Some(image) => {
-                add(&this, image);
-                eq(&image.leadingAnchor(), &this.leadingAnchor(), 9.0);
-                eq(&image.centerYAnchor(), &this.centerYAnchor(), 0.0);
-                eq(&label.leadingAnchor(), &image.trailingAnchor(), 4.0);
-            }
-            None => eq(&label.leadingAnchor(), &this.leadingAnchor(), 9.0),
-        }
+        // A label already insets its text by about 2 pt on each side.
+        eq(&label.leadingAnchor(), &this.leadingAnchor(), 4.0);
+        eq(&this.trailingAnchor(), &label.trailingAnchor(), 4.0);
+        eq(&label.topAnchor(), &this.topAnchor(), 2.0);
+        eq(&this.bottomAnchor(), &label.bottomAnchor(), 2.0);
         this
     }
 
@@ -815,22 +787,90 @@ pub fn place_window(window: &NSWindow, top_left: Option<NSPoint>) -> NSPoint {
     NSPoint::new(frame.origin.x, frame.origin.y + frame.size.height)
 }
 
-pub fn dress(mtm: MainThreadMarker, window: &NSWindow, fill: u32) -> Retained<Panel> {
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LookoutTitleBar"]
+    pub struct TitleBar;
+
+    impl TitleBar {
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *mut NSView {
+            std::ptr::null_mut()
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            fade(self, 1.0);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            fade(self, 0.0);
+        }
+    }
+);
+
+fn fade(view: &NSView, alpha: f64) {
+    if NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() {
+        view.setAlphaValue(alpha);
+        return;
+    }
+    animate(0.18, [0.2, 0.8, 0.2, 1.0], || {
+        animator(view).setAlphaValue(alpha)
+    });
+}
+
+/// A window whose title bar stays clear, showing only the window buttons, until the mouse is over it.
+pub struct Quiet {
+    pub body: Retained<Panel>,
+    pub bar: Retained<TitleBar>,
+    pub top: f64,
+}
+
+pub fn quiet_window(mtm: MainThreadMarker, window: &NSWindow, color: u32, title: &str) -> Quiet {
+    window.setStyleMask(window.styleMask() | NSWindowStyleMask::FullSizeContentView);
     window.setTitlebarAppearsTransparent(true);
-    window.setBackgroundColor(Some(&hex(TB)));
-    let root = panel(mtm, Some(hex(LINE)), 0.0);
-    window.setContentView(Some(&root));
-    let body = panel(mtm, Some(hex(fill)), 0.0);
-    let size = root.bounds().size;
-    body.setFrame(NSRect::new(
-        NSPoint::new(0.0, 1.0),
-        NSSize::new(size.width, size.height - 1.0),
-    ));
-    body.setAutoresizingMask(
-        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    window.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    window.setTitle(&NSString::from_str(title));
+    window.setBackgroundColor(Some(&hex(color)));
+    let body = panel(mtm, Some(hex(color)), 0.0);
+    window.setContentView(Some(&body));
+    let top = body.bounds().size.height - window.contentLayoutRect().size.height;
+
+    let bar: Retained<TitleBar> =
+        unsafe { msg_send![TitleBar::alloc(mtm), initWithFrame: NSRect::ZERO] };
+    add(&body, &bar);
+    eq(&bar.topAnchor(), &body.topAnchor(), 0.0);
+    fill_width(&bar, &body);
+    height_of(&bar, top);
+    bar.setAlphaValue(0.0);
+    let shade = panel(mtm, Some(hex(TB)), 0.0);
+    add(&bar, &shade);
+    fill(&shade, &bar);
+    let line = panel(mtm, Some(hex(LINE)), 0.0);
+    add(&bar, &line);
+    fill_width(&line, &bar);
+    eq(&line.bottomAnchor(), &bar.bottomAnchor(), 0.0);
+    height_of(&line, 0.5);
+    let label = text(
+        mtm,
+        title,
+        NSFont::systemFontOfSize_weight(13.0, unsafe { NSFontWeightSemibold }),
+        INK,
     );
-    root.addSubview(&body);
-    body
+    shrinks(&label);
+    add(&bar, &label);
+    eq(&label.centerXAnchor(), &bar.centerXAnchor(), 0.0);
+    eq(&label.centerYAnchor(), &bar.centerYAnchor(), 0.0);
+    // Clear of the window buttons on the left.
+    label
+        .leadingAnchor()
+        .constraintGreaterThanOrEqualToAnchor_constant(&bar.leadingAnchor(), 80.0)
+        .setActive(true);
+    track_hover(&bar);
+    Quiet { body, bar, top }
 }
 
 pub fn add(parent: &NSView, child: &NSView) {
@@ -1298,7 +1338,17 @@ pub fn glass_icon_group(
     group
 }
 
-#[allow(dead_code)] // V2-M8 diff segment
+pub fn set_group_target(group: &NSGlassEffectView, target: &AnyObject) {
+    let Some(content) = group.contentView() else {
+        return;
+    };
+    for view in content.subviews().iter() {
+        if let Some(button) = view.downcast_ref::<NSButton>() {
+            unsafe { button.setTarget(Some(target)) };
+        }
+    }
+}
+
 pub struct MarkIvars {
     fill: Retained<NSColor>,
     border: Retained<NSColor>,
@@ -1341,7 +1391,6 @@ define_class!(
     }
 );
 
-#[allow(dead_code)] // V2-M8 diff segment
 pub struct SegmentIvars {
     buttons: Vec<Retained<NSButton>>,
     mark: Retained<SegmentMark>,
@@ -1364,7 +1413,6 @@ define_class!(
     }
 );
 
-#[allow(dead_code)] // V2-M8 diff segment
 impl GlassSegment {
     pub fn selected(&self) -> usize {
         self.ivars().selected.get()
@@ -1393,7 +1441,6 @@ impl GlassSegment {
     }
 }
 
-#[allow(dead_code)] // V2-M8 diff segment
 pub fn glass_segment(
     mtm: MainThreadMarker,
     id: &str,

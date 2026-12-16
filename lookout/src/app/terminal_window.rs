@@ -4,14 +4,15 @@ use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSWindow, NSWindowDelegate,
+    NSWindowOrderingMode, NSWindowStyleMask,
 };
-use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize};
 
 use lookout::container::Cmd;
 use lookout_terminal::TerminalView;
 
-use super::style::dress;
+use super::style::{TERM, quiet_window};
 
 pub type Key = (PathBuf, String);
 
@@ -75,19 +76,19 @@ impl TerminalWindow {
             )
         };
         unsafe { window.setReleasedWhenClosed(false) };
-        window.setTitle(&NSString::from_str(title));
         window.setFrame_display(frame, false);
-        let body = dress(mtm, &window, 0x000000);
+        let quiet = quiet_window(mtm, &window, TERM, title);
+        let body = quiet.body;
         let inside = body.bounds().size;
         view.setFrame(NSRect::new(
-            NSPoint::new(12.0, 8.0),
-            NSSize::new(inside.width - 24.0, inside.height - 12.0),
+            NSPoint::new(12.0, quiet.top + 8.0),
+            NSSize::new(inside.width - 24.0, inside.height - quiet.top - 12.0),
         ));
         view.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
-        body.addSubview(&view);
+        body.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Below, None);
 
         let this = Self::alloc(mtm).set_ivars(Ivars { key, window });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };

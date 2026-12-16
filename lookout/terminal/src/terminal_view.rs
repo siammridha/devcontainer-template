@@ -856,7 +856,9 @@ impl TerminalView {
         args: Vec<String>,
     ) -> Result<Retained<Self>, String> {
         let mut theme = Theme::dark();
-        theme.colors.background = Rgb::new(0, 0, 0);
+        // Lookout's terminal colors, also the window's background.
+        theme.colors.background = Rgb::new(0x0e, 0x0e, 0x10);
+        theme.colors.foreground = Rgb::new(0xe6, 0xe6, 0xea);
         let renderer = CGRenderer::new(mtm, FONT_SIZE, LINE_HEIGHT, &theme, false);
         let (cell_width, cell_height) = renderer.cell_size();
 

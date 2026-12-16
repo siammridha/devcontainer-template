@@ -402,6 +402,8 @@ Parts with no user yet carry `#[allow(dead_code)]` naming the milestone that fir
 
 **Dependencies.** V2-M1.
 
+**Built.** One shared quiet title bar for all three windows: a full-size content view, a transparent title bar with no separator, and the native title hidden but still set for accessibility; a cover with the title bar color, a 0.5 pt line and the title fades in over 0.18 s on hover. Nothing in the bar takes focus, so only hover shows it. The diff bar uses the spike's glass segment and a one-button glass icon group (`doc.text`), and grows to 52 pt to fit them. The old segment, the plain flat button and the segment colors are removed. Diff and file windows of the same file now share one title, as the plan says.
+
 ### V2-M9 · Toasts and wording
 
 **Objective.** Every message in one place, in plain words that don't name the tools behind Lookout.
