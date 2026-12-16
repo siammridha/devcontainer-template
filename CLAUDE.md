@@ -11,6 +11,7 @@
 - Do not save anything in memory (`~/.claude/projects/.../memory/`). Do not create or edit memory files.
 
 - Do not add Co-Authored-By trailers on this repo.
+- Icons are SF Symbols only, except the real Claude logo. 'Use the demo icons' means only include icons the demo has, not copy its drawings.
 - Never commit directly to `main`. `main` only changes by merging another branch. Do all new work on a new branch, open a PR, merge it, then delete the branch (on GitHub and locally).
 - Use cargo nextest run insted of cargo test.
 - For browser and end-to-end testing use agent-browser (the Rust CLI, `cargo install agent-browser`) driving the container's system Chromium at `/usr/bin/chromium`. Chrome for Testing has no Linux arm64 build, so the system Chromium is used with `--no-sandbox`. The browser test is `e2e/browser-test.sh`; The browser test only adds a browser layer, it does not replace the Rust tests.
