@@ -10,9 +10,10 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityGroupRole, NSAnimationContext, NSBackingStoreType,
-    NSBezierPath, NSButton, NSColor, NSFont, NSFontAttributeName, NSFontWeightSemibold,
+    NSBezierPath, NSButton, NSColor, NSEvent, NSFont, NSFontAttributeName, NSFontWeightSemibold,
     NSForegroundColorAttributeName, NSLayoutConstraint, NSScreen, NSStatusWindowLevel, NSTextField,
-    NSView, NSWindingRule, NSWindow, NSWindowStyleMask, NSWorkspace,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindingRule, NSWindow, NSWindowStyleMask,
+    NSWorkspace,
 };
 use objc2_foundation::{
     NSAttributedString, NSDictionary, NSObject, NSPoint, NSRect, NSSize, NSString,
@@ -96,7 +97,10 @@ define_class!(
 
 struct Shown {
     key: u64,
+    tone: Tone,
     view: Retained<NSView>,
+    area: Retained<NSTrackingArea>,
+    hover: Cell<bool>,
     slide: Retained<NSLayoutConstraint>,
     away: f64,
     body: Option<Retained<NSTextField>>,
@@ -148,9 +152,19 @@ define_class!(
             }
             link_title(sender, if open { SHOW_LESS } else { SHOW_MORE });
             self.cancel_timer(&toast.view);
-            if !open {
-                self.start_timer(&toast.view, Tone::Error);
+            if !open && !toast.hover.get() {
+                self.start_timer(&toast.view, toast.tone);
             }
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, event: &NSEvent) {
+            self.set_hover(event, true);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, event: &NSEvent) {
+            self.set_hover(event, false);
         }
     }
 );
@@ -226,14 +240,17 @@ impl Toaster {
         let Some(index) = index else {
             return self.show(tone, title, detail);
         };
-        let toast = self.make_toast(tone, title, detail, false);
+        let hover = ivars.shown.borrow()[index].hover.get();
+        let toast = self.make_toast(tone, title, detail, false, hover);
         toast.slide.setConstant(self.margin());
         let old = std::mem::replace(&mut ivars.shown.borrow_mut()[index], toast);
         old.view.removeFromSuperview();
         self.restack();
         ivars.host.layoutSubtreeIfNeeded();
         let view = ivars.shown.borrow()[index].view.clone();
-        self.start_timer(&view, tone);
+        if !hover {
+            self.start_timer(&view, tone);
+        }
     }
 
     fn add(&self, tone: Tone, title: &str, detail: &str, working: bool) -> u64 {
@@ -250,7 +267,7 @@ impl Toaster {
         if let Some(index) = oldest {
             self.hide(index);
         }
-        let toast = self.make_toast(tone, title, detail, working);
+        let toast = self.make_toast(tone, title, detail, working, false);
         let key = toast.key;
         let view = toast.view.clone();
         let slide = toast.slide.clone();
@@ -280,10 +297,34 @@ impl Toaster {
         key
     }
 
-    fn make_toast(&self, tone: Tone, title: &str, detail: &str, working: bool) -> Shown {
+    /// `hover` says the pointer is already over its place, as when a working toast is replaced.
+    fn make_toast(
+        &self,
+        tone: Tone,
+        title: &str,
+        detail: &str,
+        working: bool,
+        hover: bool,
+    ) -> Shown {
         let ivars = self.ivars();
         let target: &AnyObject = self.as_ref();
         let (view, body) = build(self.mtm(), tone, title, detail, target);
+        let mut options = NSTrackingAreaOptions::MouseEnteredAndExited
+            | NSTrackingAreaOptions::ActiveAlways
+            | NSTrackingAreaOptions::InVisibleRect;
+        if hover {
+            options |= NSTrackingAreaOptions::AssumeInside;
+        }
+        let area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                NSRect::ZERO,
+                options,
+                Some(target),
+                None,
+            )
+        };
+        view.addTrackingArea(&area);
         let host = &ivars.host;
         add(host, &view);
         let away = -(view.fittingSize().width + 24.0);
@@ -295,7 +336,10 @@ impl Toaster {
         ivars.next.set(key + 1);
         Shown {
             key,
+            tone,
             view,
+            area,
+            hover: Cell::new(hover),
             slide,
             away,
             body,
@@ -306,7 +350,11 @@ impl Toaster {
     }
 
     fn margin(&self) -> f64 {
-        if self.ivars().above.is_some() { 12.0 } else { 16.0 }
+        if self.ivars().above.is_some() {
+            12.0
+        } else {
+            16.0
+        }
     }
 
     /// Puts the newest toast at the bottom and each older one 8 pt above the next.
@@ -335,6 +383,22 @@ impl Toaster {
             };
             bottom.setActive(true);
             toast.bottom.replace(Some(bottom));
+        }
+    }
+
+    /// The hide timer waits while the pointer is over the toast, and starts again in full when it leaves.
+    fn set_hover(&self, event: &NSEvent, hover: bool) {
+        let Some(area) = event.trackingArea() else {
+            return;
+        };
+        let shown = self.ivars().shown.borrow();
+        let Some(toast) = shown.iter().find(|s| *s.area == *area) else {
+            return;
+        };
+        toast.hover.set(hover);
+        self.cancel_timer(&toast.view);
+        if !hover && !toast.working && !toast.open.get() {
+            self.start_timer(&toast.view, toast.tone);
         }
     }
 

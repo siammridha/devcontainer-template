@@ -1,4 +1,7 @@
 {
+  "autoCompactWindow": 200000,
   "remoteControlAtStartup": false,
-  "autoCompactWindow": 200000
+  "enabledPlugins": {
+    "superpowers@anthropic-plugin-directory": true
+  }
 }

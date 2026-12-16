@@ -4,12 +4,14 @@
 // find: "x y", the centre of each element with ROLE ("*" for any) whose value or name is NAME.
 // value: the value of the first element with ROLE whose name is NAME.
 // rect: "x y width height" of the first element with ROLE ("*" for any) whose value or name is NAME.
+// badge: the value description, such as a rail badge count, of the first element with ROLE whose name is NAME.
+// label: the name of the first element with ROLE whose name or id is NAME.
 // rows: each code row's text, top to bottom.
 // menu: title, x, y, width, height of each item of the open pop-up menu (WINDOW is ignored).
 // press: presses the first element with ROLE whose name is NAME; prints "pressed", "press failed: CODE" or "not found".
 ObjC.import('ApplicationServices');
 
-const ATTRS = ['AXRole', 'AXValue', 'AXDescription', 'AXRoleDescription', 'AXPosition', 'AXSize', 'AXChildren', 'AXTitle', 'AXIdentifier'];
+const ATTRS = ['AXRole', 'AXValue', 'AXDescription', 'AXRoleDescription', 'AXPosition', 'AXSize', 'AXChildren', 'AXTitle', 'AXIdentifier', 'AXValueDescription'];
 
 function read(el) {
 	const out = Ref();
@@ -91,11 +93,15 @@ function run(argv) {
 	const win = windowOf(Number(pid), title);
 	if (!win) return cmd === 'press' ? 'not found' : '';
 	if (cmd === 'dump') {
-		walk(win, (el, e) => { lines.push([e.AXRole, text(e), name(e), ...e.AXPosition, ...e.AXSize].join('\t')); });
+		walk(win, (el, e) => { lines.push([e.AXRole, text(e), name(e), ...e.AXPosition, ...e.AXSize, e.AXIdentifier || ''].join('\t')); });
 	} else if (cmd === 'find') {
 		walk(win, (el, e) => { if (is(e, role, n)) lines.push(`${Math.trunc(e.AXPosition[0] + e.AXSize[0] / 2)} ${Math.trunc(e.AXPosition[1] + e.AXSize[1] / 2)}`); });
 	} else if (cmd === 'value') {
 		walk(win, (el, e) => { if (e.AXRole === role && named(e, n)) { if (e.AXValue !== undefined) lines.push(text(e)); return true; } });
+	} else if (cmd === 'label') {
+		walk(win, (el, e) => { if (e.AXRole === role && named(e, n)) { lines.push(name(e)); return true; } });
+	} else if (cmd === 'badge') {
+		walk(win, (el, e) => { if (e.AXRole === role && named(e, n)) { if (e.AXValueDescription) lines.push(e.AXValueDescription); return true; } });
 	} else if (cmd === 'rect') {
 		walk(win, (el, e) => { if (is(e, role, n)) { lines.push([...e.AXPosition, ...e.AXSize].join(' ')); return true; } });
 	} else if (cmd === 'rows') {

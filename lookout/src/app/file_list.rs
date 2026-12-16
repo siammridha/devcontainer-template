@@ -12,10 +12,9 @@ use objc2::{
 use objc2_app_kit::{
     NSAccessibility, NSColor, NSControl, NSControlTextEditingDelegate, NSEvent, NSFocusRingType,
     NSFont, NSFontAttributeName, NSFontDescriptor, NSFontWeightBold,
-    NSForegroundColorAttributeName, NSLayoutConstraintOrientation, NSMenu, NSMenuItem,
-    NSRectFill, NSScrollView,
-    NSStrikethroughStyleAttributeName, NSTableColumn, NSTableColumnResizingOptions, NSTableView,
-    NSTableViewDataSource, NSTableViewDelegate, NSTableViewGridLineStyle,
+    NSForegroundColorAttributeName, NSLayoutConstraintOrientation, NSMenu, NSMenuItem, NSRectFill,
+    NSScrollView, NSStrikethroughStyleAttributeName, NSTableColumn, NSTableColumnResizingOptions,
+    NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTableViewGridLineStyle,
     NSTableViewSelectionHighlightStyle, NSTableViewStyle, NSTextAlignment, NSTextField,
     NSTextFieldDelegate, NSTextView, NSView, NSViewBoundsDidChangeNotification,
 };
@@ -505,10 +504,11 @@ define_class!(
         #[unsafe(method(finishRename))]
         fn finish_rename(&self) {
             let ivars = self.ivars();
-            match ivars.waiting.take() {
-                Some((rows, selected)) => self.set(rows, selected),
-                None => ivars.table.reloadData(),
+            if let Some((rows, selected)) = ivars.waiting.take() {
+                self.set(rows, selected);
             }
+            // set skips the reload when the rows are unchanged, which would leave the name field up.
+            ivars.table.reloadData();
             if let Some(target) = ivars.table.target() {
                 let _: () = unsafe { msg_send![&*target, fileRenamed: self] };
             }

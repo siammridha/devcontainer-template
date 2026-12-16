@@ -275,6 +275,7 @@ pub fn dot(mtm: MainThreadMarker, color: impl Into<Rgba>, diameter: f64) -> Reta
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    Icon(&'static str),
     Chip,
     Sync(&'static str),
 }
@@ -301,6 +302,8 @@ define_class!(
             let hover = ivars.hover.get() && self.isEnabled();
             let bounds = self.bounds();
             match ivars.kind {
+                Kind::Icon(_) if hover => rounded(bounds, Some(&hex(Rgba(WHITE, 0.1))), None, 6.0),
+                Kind::Icon(_) => {}
                 Kind::Chip => rounded(bounds, Some(&hex(CHIP)), None, 4.0),
                 Kind::Sync(_) if hover => {
                     rounded(bounds, Some(&hex(BUTTON_FILL)), Some(&hex(LINE)), 5.0);
@@ -396,6 +399,7 @@ impl FlatButton {
         target: Option<&AnyObject>,
     ) -> Retained<Self> {
         let image = match kind {
+            Kind::Icon(symbol) => Some(symbol_view(mtm, symbol, DIM, 16.0, 26.0)),
             Kind::Chip => None,
             Kind::Sync(symbol) => Some(symbol_view(mtm, symbol, DIM, 12.0, 14.0)),
         };
@@ -423,6 +427,16 @@ impl FlatButton {
         this.setTag(tag as isize);
         track_hover(&this);
 
+        if let Kind::Icon(_) = kind {
+            this.setToolTip(Some(&NSString::from_str(title)));
+            size(&this, 26.0, 26.0);
+            if let Some(image) = &image {
+                add(&this, image);
+                eq(&image.centerXAnchor(), &this.centerXAnchor(), 0.0);
+                eq(&image.centerYAnchor(), &this.centerYAnchor(), 0.0);
+            }
+            return this;
+        }
         if let (Kind::Sync(_), Some(image)) = (kind, &image) {
             height_of(&this, 22.0);
             add(&this, image);
@@ -469,6 +483,9 @@ impl FlatButton {
         ivars.hover.set(hover);
         let lit = hover && self.isEnabled();
         match (ivars.kind, &ivars.icon) {
+            (Kind::Icon(_), Some(icon)) => {
+                icon.setContentTintColor(Some(&hex(if lit { INK.into() } else { DIM })));
+            }
             (Kind::Sync(_), Some(icon)) => {
                 let color = hex(match (ivars.hot.get(), lit) {
                     (true, _) => ACC.into(),
@@ -498,7 +515,12 @@ impl FlatButton {
 
     pub fn set_enabled(&self, enabled: bool) {
         self.setEnabled(enabled);
-        self.setAlphaValue(if enabled { 1.0 } else { 0.4 });
+        let dimmed = if let Kind::Icon(_) = self.ivars().kind {
+            0.35
+        } else {
+            0.4
+        };
+        self.setAlphaValue(if enabled { 1.0 } else { dimmed });
         self.set_hover(self.ivars().hover.get());
     }
 }
@@ -863,11 +885,12 @@ pub fn quiet_window(mtm: MainThreadMarker, window: &NSWindow, color: u32, title:
     add(&bar, &label);
     eq(&label.centerXAnchor(), &bar.centerXAnchor(), 0.0);
     eq(&label.centerYAnchor(), &bar.centerYAnchor(), 0.0);
-    // Clear of the window buttons on the left.
+    // Equal room on both sides, so a long title is cut off instead of pushed off center by the window buttons.
     label
         .leadingAnchor()
         .constraintGreaterThanOrEqualToAnchor_constant(&bar.leadingAnchor(), 80.0)
         .setActive(true);
+    at_most(&label.trailingAnchor(), &bar.trailingAnchor(), -80.0);
     track_hover(&bar);
     Quiet { body, bar, top }
 }
@@ -1400,6 +1423,18 @@ define_class!(
         fn pick(&self, sender: &NSButton) {
             self.select(sender.tag() as usize, true);
             unsafe { self.sendAction_to(self.action(), self.target().as_deref()) };
+        }
+
+        // A control that is an accessibility element shows no children unless it lists them.
+        #[unsafe(method_id(accessibilityChildren))]
+        fn accessibility_children(&self) -> Option<Retained<NSArray<NSView>>> {
+            let buttons: Vec<Retained<NSView>> = self
+                .ivars()
+                .buttons
+                .iter()
+                .map(|b| Retained::into_super(Retained::into_super(b.clone())))
+                .collect();
+            Some(NSArray::from_retained_slice(&buttons))
         }
     }
 );

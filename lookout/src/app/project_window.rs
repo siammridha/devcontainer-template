@@ -10,10 +10,9 @@ use objc2_app_kit::{
     NSAccessibility, NSAccessibilityRadioButtonRole, NSBackingStoreType, NSButton, NSControl,
     NSControlSize, NSFloatingWindowLevel, NSFont, NSFontWeightBold, NSFontWeightSemibold,
     NSGlassEffectView, NSImageScaling, NSImageView, NSLayoutYAxisAnchor, NSMenuItem,
-    NSNormalWindowLevel,
-    NSPasteboard, NSPasteboardTypeString, NSProgressIndicator, NSProgressIndicatorStyle, NSScreen,
-    NSTableView, NSTextField, NSTitlebarSeparatorStyle, NSView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSNormalWindowLevel, NSPasteboard, NSPasteboardTypeString, NSProgressIndicator,
+    NSProgressIndicatorStyle, NSScreen, NSTableView, NSTextField, NSTitlebarSeparatorStyle, NSView,
+    NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_foundation::{
     NSFileManager, NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL,
@@ -23,8 +22,8 @@ use lookout::arrange::{self, Frame};
 use lookout::config;
 use lookout::container::{
     Cmd, Output, State, Toggle, add_stopped_ports, kiri_status_cmd, kiri_stopped, last_lines,
-    listening_cmd, parse_containers, parse_listening, parse_state, port_free, restart_cmd,
-    start_kiri_cmd, start_stopped, state_cmd, stop_cmd, up,
+    listening_cmd, parse_containers, parse_listening, parse_state, port_free, start_kiri_cmd,
+    start_stopped, state_cmd, stop_cmd, up,
 };
 use lookout::git::{self, Repo};
 use lookout::history;
@@ -1073,7 +1072,7 @@ impl ProjectWindow {
             toggle: state.as_ref().map(State::toggle),
             busy: ivars.doing.get().is_some(),
             running,
-            can_restart: running,
+            can_restart: state.as_ref().is_some_and(State::can_rebuild),
             tasks: tasks
                 .iter()
                 .map(|t| TaskLook {
@@ -1136,10 +1135,8 @@ impl ProjectWindow {
         match item {
             Item::Container => self.toggle_container(),
             Item::Restart => {
-                let state = ivars.state.borrow().clone();
-                if let Some(State::Running { id }) = state {
-                    self.run_action("restarting…", move || restart_cmd(&id).run());
-                }
+                let path = ivars.project.path.clone();
+                self.run_action("restarting…", move || up(&path, true));
             }
             Item::Task(name) => self.press_task(name),
             Item::NewTerminal => self.new_terminal(),
@@ -1534,9 +1531,8 @@ impl ProjectWindow {
                 &e.to_string(),
             );
         }
-        let moved = |path: &str| {
-            tree::moved_path(path, &old, &new).unwrap_or_else(|| path.to_string())
-        };
+        let moved =
+            |path: &str| tree::moved_path(path, &old, &new).unwrap_or_else(|| path.to_string());
         for folder in ivars.new_folders.borrow_mut().iter_mut() {
             *folder = moved(folder);
         }
@@ -1554,7 +1550,8 @@ impl ProjectWindow {
         let url = NSURL::fileURLWithPath(&NSString::from_str(
             &ivars.project.path.join(path).to_string_lossy(),
         ));
-        let trashed = NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url, None);
+        let trashed =
+            NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url, None);
         if let Err(e) = trashed {
             return self.toast(
                 Tone::Error,

@@ -256,10 +256,16 @@ mod tests {
     #[test]
     fn moved_path_follows_a_rename() {
         assert_eq!(moved_path("src", "src", "lib").as_deref(), Some("lib"));
-        assert_eq!(moved_path("src/a/b.rs", "src", "lib").as_deref(), Some("lib/a/b.rs"));
+        assert_eq!(
+            moved_path("src/a/b.rs", "src", "lib").as_deref(),
+            Some("lib/a/b.rs")
+        );
         assert_eq!(moved_path("srcs/x", "src", "lib"), None);
         assert_eq!(moved_path("other", "src", "lib"), None);
-        assert_eq!(moved_path("a/untitled", "a/untitled", "a/new.txt").as_deref(), Some("a/new.txt"));
+        assert_eq!(
+            moved_path("a/untitled", "a/untitled", "a/new.txt").as_deref(),
+            Some("a/new.txt")
+        );
     }
 
     fn change(path: &str, status: Status) -> Change {

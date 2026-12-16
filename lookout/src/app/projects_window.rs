@@ -6,17 +6,17 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibility, NSBackingStoreType, NSControl, NSFont, NSLayoutConstraint, NSMenu, NSMenuItem,
-    NSScreen, NSScrollView, NSTitlebarSeparatorStyle, NSView, NSWindow,
-    NSWindowDelegate, NSWindowStyleMask,
+    NSScreen, NSScrollView, NSTitlebarSeparatorStyle, NSView, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize, NSString, ns_string};
 
 use lookout::projects::{self, PROJECT_COLORS, Project};
 
 use super::style::{
-    ButtonStyle, DIM, GlassButtonSpec, HOVER, INK, Icon, LINE, Panel, RowControl, WIN, add,
-    app_icon, at_most, dot, eq, fill_width, glass_icon_button, glass_text_button, height_of, hex,
-    icon, panel, show_menu_image, shrinks, size, text,
+    ButtonStyle, DIM, FlatButton, GlassButtonSpec, HOVER, INK, Kind, LINE, Panel, RowControl, WIN,
+    add, app_icon, at_most, dot, eq, fill_width, glass_text_button, height_of, hex, icon, panel,
+    show_menu_image, shrinks, size, text,
 };
 use super::{add_project, open_project, project_list, update_project_list};
 
@@ -252,40 +252,19 @@ impl ProjectsWindow {
         eq(&color.leadingAnchor(), &row.leadingAnchor(), 10.0);
         eq(&color.centerYAnchor(), &row.centerYAnchor(), 0.0);
 
-        let open = glass_text_button(
+        let more = FlatButton::new(
             mtm,
-            GlassButtonSpec {
-                title: Some("Open"),
-                icon: None,
-                style: ButtonStyle::Plain,
-                id: "",
-                label: "Open",
-            },
-            sel!(openProject:),
-            index as isize,
-            Some(self),
-        );
-        open.setAccessibilityElement(false);
-        add(&row, &open);
-        eq(&open.centerYAnchor(), &row.centerYAnchor(), 0.0);
-
-        let more = glass_icon_button(
-            mtm,
-            GlassButtonSpec {
-                title: None,
-                icon: Some((Icon::Symbol("ellipsis"), None, 15.0)),
-                style: ButtonStyle::Plain,
-                id: &format!("projects.more.{name}"),
-                label: "More",
-            },
+            Kind::Icon("ellipsis"),
+            "More",
             sel!(showMore:),
-            index as isize,
+            index,
             Some(self),
         );
-        // A sibling of the row, not a child: the row hides its own subviews from accessibility.
-        add(list, &more);
+        more.setAccessibilityIdentifier(Some(&NSString::from_str(&format!(
+            "projects.more.{name}"
+        ))));
+        add(&row, &more);
         eq(&row.trailingAnchor(), &more.trailingAnchor(), 10.0);
-        eq(&more.leadingAnchor(), &open.trailingAnchor(), 4.0);
         eq(&more.centerYAnchor(), &row.centerYAnchor(), 0.0);
 
         let name = text(mtm, &name, NSFont::boldSystemFontOfSize(13.0), INK);
@@ -300,7 +279,7 @@ impl ProjectsWindow {
             add(&row, label);
             eq(&label.leadingAnchor(), &color.trailingAnchor(), 10.0);
             eq(&label.centerYAnchor(), &row.topAnchor(), middle);
-            at_most(&label.trailingAnchor(), &open.leadingAnchor(), -10.0);
+            at_most(&label.trailingAnchor(), &more.leadingAnchor(), -10.0);
         }
         row
     }
