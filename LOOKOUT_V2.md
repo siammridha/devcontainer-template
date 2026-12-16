@@ -34,7 +34,7 @@ Use the latest macOS design language, particularly Apple's Liquid Glass aestheti
   - Keep the sidebar permanently hidden.
   - Remove the sidebar toggle button entirely.
   - Sidebar items: Files, Changes, Terminal and Ports. The container button is removed, since Start/Stop and Restart are on the toolbar. Rebuild container is removed with it.
-  - Sidebar icons are 20 pt, in 36 pt buttons, with a 5 pt gap between items.
+  - Sidebar icons are 20 pt, in 45 × 45 pt buttons, with a 5 pt gap between items.
   - The selected item looks and moves exactly as in the spike: a glass bubble slides to the clicked item, and the selected icon is blue (decided in V2-M0).
 - **Project window title:**
   - The project name sits at the top of the content area, above the current section, not in the title bar (the title bar holds the toolbar). Name only (no "Lookout", no project color dot), 16 pt bold, on one line, cut off with "…" when too long. A thin line separates it from the section below.
@@ -57,7 +57,7 @@ Use the latest macOS design language, particularly Apple's Liquid Glass aestheti
   - Only terminal windows, or only file windows: they fill all of the space to the right.
   - Two or more windows of the same kind sit side by side in their part, all the same width.
   - Only this project's windows move. Minimized windows stay where they are.
-  - Icon: a rounded square outline with filled rounded blocks inside, with gaps between them, like the macOS arrange icon. The blocks show the layout the click will make: a tall block on the left for the project window, and on the right one block per open file window (top) and terminal window (bottom). The icon updates when a window is opened, closed, minimized or restored. The icon is 22 pt, larger than the other toolbar icons (18 pt).
+  - Icon: a rounded square outline with filled rounded blocks inside, with gaps between them, like the macOS arrange icon. The blocks show the layout the click will make: a tall block on the left for the project window, and on the right one block per open file window (top) and terminal window (bottom). The icon updates when a window is opened, closed, minimized or restored. The icon is 22 pt, larger than the other toolbar icons (20 pt).
   - Accessibility: id `toolbar.arrange`, label "Arrange windows".
 - **Toasts:**
   - Every error message is shown in a toast. Container progress is shown in a toast too: "Container starting…", "Container stopping…", "Container restarting…".
@@ -167,6 +167,16 @@ V2 is built in the milestones below, in order. Testing is done once, in V2-M10, 
 
 Every color, font, size, radius, glass effect and motion comes from the spike, and replaces the v1 values in `lookout/src/app/style.rs`; v1 constants no longer used are deleted. Glass is the native Liquid Glass view (`NSGlassEffectView`, macOS 26+). Behind glass is always a solid window, never the desktop. Nothing moves on its own. With Reduce motion on, things move at once. Icons are SF Symbols, listed per milestone.
 
+**Built from the spike.** The spike (`spikes/liquid-glass`) decides the exact size, style, color and glass of every button, toolbar item, rail, control, status dot and toast, and each is built from the spike's shared code. The V2 demo decides the general design: what is there and where it goes. Nothing in the demo is dropped: a piece the spike does not have is built new in the spike's style.
+
+- **Sizes.** Every size comes from `spikes/liquid-glass/sizes.json`, the values tuned in the spike. Each icon size will be set one by one later.
+- **Glass buttons.** One shared glass button, used for every glass button: Glass bezel, Capsule shape, no icon scaling. Text buttons are 36 pt tall and as wide as their content, at Large control size, with the icon before the text. Icon buttons are 36 × 36 pt at Extra Large control size, icon only.
+- **Color buttons** (such as Start): the bezel is tinted blue, and the text and icon are white. In an inactive window the text and icon turn gray like the other buttons; the blue stays.
+- **Inactive window.** Colored icons (such as red Stop, green Start and the Claude logo) turn gray when the window is not active, and come back when it is.
+- **Toolbar.** Items, their icons and sizes, Icon Only / Icon and Text, Stop that switches to Start, and the claude item with its status dot are as in the spike. Items with no space between them become one segmented control with a line between the parts. While Customize Toolbar is open, every item is shown on its own.
+- **Rail.** As in the spike: 45 × 45 pt buttons with 20 pt icons, and a glass bubble that slides to the clicked item.
+- **Segmented controls** (such as Inline / Side by side): 36 pt tall, with a selection that slides, as in the spike.
+
 ### V2-M0 · Liquid Glass spike (done)
 
 **Objective.** Prove the native pieces before any UI work: Liquid Glass views from Rust, a sliding selection, and title bars that hide.
@@ -188,10 +198,12 @@ Every color, font, size, radius, glass effect and motion comes from the spike, a
 
 **Objective.** One set of styles that every later milestone uses, so the whole app looks the same.
 
+**Spike and demo.** Every button, toolbar item, control, status dot and toast uses the spike's shared code ("Built from the spike"), so the spike decides its exact size, style, color and glass. The V2 demo decides where it goes and the general design.
+
 **Component changes** (`lookout/src/app/style.rs`):
 
 - The spike's colors replace the v1 colors; v1 constants that are no longer used are deleted.
-- New components, each styled as in the spike: `GlassTextButton` (plain and primary), `GlassIconGroup` with `GlassIconButton`, `GlassSegment` (sliding), `StatusDot`, `Pill` (attached, working, exited and plain).
+- New components, each built from the spike's code (see "Built from the spike"): `GlassTextButton` (plain and primary), `GlassIconGroup` with `GlassIconButton`, `GlassSegment` (sliding), `StatusDot`, `Pill` (attached, working, exited and plain).
 - Each component reports a role, label, value and press action for accessibility.
 - The Projects window (`.pw`) gets the new style: a header with the icon and title, rows with a color dot, and a footer with the Open Project… glass text button.
 
@@ -202,6 +214,8 @@ Every color, font, size, radius, glass effect and motion comes from the spike, a
 ### V2-M2 · Project window shell
 
 **Objective.** The new project window frame: no sidebar, a glass rail, the name and status in the content area, a fixed width and a short footer.
+
+**Spike and demo.** Every button, toolbar item, control, status dot and toast uses the spike's shared code ("Built from the spike"), so the spike decides its exact size, style, color and glass. The V2 demo decides where it goes and the general design.
 
 **UI/UX decisions** (section 1): the sidebar, its toggle, the container block, Rebuild and the sidebar labels are removed. Views are Files, Changes, Terminal and Ports, on the rail only. Width is fixed at 500 pt; only the height changes.
 
@@ -231,6 +245,8 @@ Every color, font, size, radius, glass effect and motion comes from the spike, a
 
 **Objective.** Container controls and tasks in the title bar, one click away, arranged by the user.
 
+**Spike and demo.** Every button, toolbar item, control, status dot and toast uses the spike's shared code ("Built from the spike"), so the spike decides its exact size, style, color and glass. The V2 demo decides where it goes and the general design.
+
 **UI/UX decisions** (section 1, "Pin Terminal Tasks to the Top Toolbar"): the default set, grouping by spaces, separators, short names, icon-only mode, and the Customize panel with its own drag.
 
 **Layout.**
@@ -257,6 +273,8 @@ Every color, font, size, radius, glass effect and motion comes from the spike, a
 
 **Objective.** One click puts a project's windows in a set layout.
 
+**Spike and demo.** Every button, toolbar item, control, status dot and toast uses the spike's shared code ("Built from the spike"), so the spike decides its exact size, style, color and glass. The V2 demo decides where it goes and the general design.
+
 **UI/UX decisions.** Section 1, "Arrange windows button": the layout, the icon, and the icon updating as windows open and close.
 
 **Component changes.** A new `arrange.rs`: the layout math (pure Rust) and the icon drawing.
@@ -272,6 +290,8 @@ Every color, font, size, radius, glass effect and motion comes from the spike, a
 ### V2-M5 · Changes and History together
 
 **Objective.** One view for current changes and history.
+
+**Spike and demo.** Every button, toolbar item, control, status dot and toast uses the spike's shared code ("Built from the spike"), so the spike decides its exact size, style, color and glass. The V2 demo decides where it goes and the general design.
 
 **UI/UX decisions** (section 1): top part details, bottom part graph, a drag line between; changes are always against HEAD; clicking a commit shows it, clicking it again goes back to the changes.
 
@@ -294,6 +314,8 @@ Every color, font, size, radius, glass effect and motion comes from the spike, a
 ### V2-M6 · Terminal section
 
 **Objective.** Tasks and other terminals in one section, with clear states.
+
+**Spike and demo.** Every button, toolbar item, control, status dot and toast uses the spike's shared code ("Built from the spike"), so the spike decides its exact size, style, color and glass. The V2 demo decides where it goes and the general design.
 
 **UI/UX decisions.** Section 1, "Combine Tasks and Sessions" and "Terminal section rows".
 
@@ -321,6 +343,8 @@ Every color, font, size, radius, glass effect and motion comes from the spike, a
 
 **Objective.** Glass controls in Files and Ports, and creating files and folders in place.
 
+**Spike and demo.** Every button, toolbar item, control, status dot and toast uses the spike's shared code ("Built from the spike"), so the spike decides its exact size, style, color and glass. The V2 demo decides where it goes and the general design.
+
 **Layout.**
 
 - **Files bar.** Title "Files"; on the right a glass icon group: New file (`doc.badge.plus`), New folder (`folder.badge.plus`), Collapse folders (`rectangle.compress.vertical`).
@@ -338,6 +362,8 @@ Every color, font, size, radius, glass effect and motion comes from the spike, a
 ### V2-M8 · Terminal, file and diff windows
 
 **Objective.** Quiet windows: no title bar until you need it, glass controls in the diff bar.
+
+**Spike and demo.** Every button, toolbar item, control, status dot and toast uses the spike's shared code ("Built from the spike"), so the spike decides its exact size, style, color and glass. The V2 demo decides where it goes and the general design.
 
 **Layout.**
 
@@ -357,6 +383,8 @@ Every color, font, size, radius, glass effect and motion comes from the spike, a
 
 **Objective.** Every message in one place, in plain words that don't name the tools behind Lookout.
 
+**Spike and demo.** Every button, toolbar item, control, status dot and toast uses the spike's shared code ("Built from the spike"), so the spike decides its exact size, style, color and glass. The V2 demo decides where it goes and the general design.
+
 **Layout** (`.toast`). Glass, with a bar on the inside left and a dot in the toast's color: green ok, yellow notice, red error. The title; under it the description. An error's description is monospace, two lines, then "Show full error" / "Show less". Placed at the bottom right of the project window, above the footer; with no project window, at the screen's bottom right. Slides in from the right edge.
 
 **Interaction.** Section 1, "Toasts". Ok and notice toasts stay 3 s, errors 6 s; an opened error stays until closed. The v1 red strip is removed.
@@ -372,6 +400,8 @@ Every color, font, size, radius, glass effect and motion comes from the spike, a
 ### V2-M10 · Tests, budget and final check
 
 **Objective.** Test the whole app once, after every other milestone is built. V2 ships when every check passes and the v1 budget still passes.
+
+**Spike and demo.** Every button, toolbar item, control, status dot and toast uses the spike's shared code ("Built from the spike"), so the spike decides its exact size, style, color and glass. The V2 demo decides where it goes and the general design.
 
 **Tasks.**
 

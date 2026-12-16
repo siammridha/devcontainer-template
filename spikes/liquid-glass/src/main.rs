@@ -2548,25 +2548,17 @@ mod app {
                     let own = self.size("icon_buttons", what);
                     let side = own.icon.unwrap_or(ICON);
                     let icon = demo_icon_at(what, color, side);
-                    let b = unsafe {
-                        NSButton::buttonWithTitle_target_action(
-                            &ns(""),
-                            Some(self.target()),
-                            Some(sel!(noop:)),
-                            mtm,
-                        )
+                    let fixed = Size {
+                        width: Some(own.width.unwrap_or(size.width)),
+                        height: Some(own.height.unwrap_or(size.height)),
+                        icon: Some(side),
                     };
-                    b.setImage(Some(&icon));
-                    b.setImagePosition(NSCellImagePosition::ImageOnly);
-                    b.setBezelStyle(NSBezelStyle::Glass);
-                    b.setBorderShape(NSControlBorderShape::Capsule);
-                    b.setControlSize(NSControlSize::ExtraLarge);
-                    b.setImageScaling(NSImageScaling::ScaleNone);
+                    let b = self.capsule(fixed, None, Some(&|_| icon.clone()), None);
                     b.widthAnchor()
-                        .constraintEqualToConstant(own.width.unwrap_or(size.width))
+                        .constraintEqualToConstant(b.frame().size.width)
                         .setActive(true);
                     b.heightAnchor()
-                        .constraintEqualToConstant(own.height.unwrap_or(size.height))
+                        .constraintEqualToConstant(b.frame().size.height)
                         .setActive(true);
                     b.setToolTip(Some(&ns(what)));
                     name_it(&b, what);
@@ -2926,18 +2918,11 @@ mod app {
         }
 
         fn toasts(&self, page: &NSView, y: f64) -> f64 {
-            let mtm = self.mtm();
             let mut x = LEFT;
             for (i, (_, title, _, _)) in TOASTS.iter().enumerate() {
                 page.addSubview(&self.make_toast(i, NSPoint::new(x, y), false).holder);
-                let b = unsafe {
-                    NSButton::buttonWithTitle_target_action(
-                        &ns("Slide in"),
-                        Some(self.target()),
-                        Some(sel!(toastSlide:)),
-                        mtm,
-                    )
-                };
+                let b = self.glass_button("Slide in", None, None);
+                unsafe { b.setAction(Some(sel!(toastSlide:))) };
                 b.setTag(i as isize);
                 name_it(&b, &format!("Slide in: {title}"));
                 b.setFrameOrigin(NSPoint::new(x, y + 96.0 + 12.0));
