@@ -304,7 +304,7 @@ pub fn open_terminal(
         w.show();
         return;
     }
-    let title = format!("{}: {session} — abduco — {command}", project.name());
+    let title = format!("{}: {session} — {command}", project.name());
     let size = NSSize::new(640.0, if claude { 460.0 } else { 430.0 });
     match TerminalWindow::new(mtm, key.clone(), &title, size, attach) {
         Ok(w) => {

@@ -12,12 +12,11 @@ use objc2_app_kit::{
     NSAttributedStringNSStringDrawing, NSBackingStoreType, NSBezierPath, NSControl,
     NSControlTextEditingDelegate, NSCursor, NSEvent, NSEventMask, NSEventModifierFlags,
     NSEventTrackingRunLoopMode, NSEventType, NSFocusRingType, NSFont, NSFontAttributeName,
-    NSFontManager, NSFontTraitMask, NSFontWeightBold, NSFontWeightSemibold,
-    NSForegroundColorAttributeName, NSGraphicsContext, NSLayoutAttribute, NSLayoutConstraint,
-    NSPasteboard, NSPasteboardTypeString, NSResponder, NSScrollView, NSShadow, NSTableColumn,
-    NSTableView, NSTableViewColumnAutoresizingStyle, NSTableViewDataSource, NSTableViewDelegate,
-    NSTableViewGridLineStyle, NSTableViewSelectionHighlightStyle, NSTableViewStyle,
-    NSTextAlignment, NSTextField, NSTitlebarAccessoryViewController, NSView,
+    NSFontManager, NSFontTraitMask, NSFontWeightBold, NSForegroundColorAttributeName,
+    NSGlassEffectView, NSGraphicsContext, NSLayoutConstraint, NSPasteboard, NSPasteboardTypeString,
+    NSResponder, NSScrollView, NSTableColumn, NSTableView, NSTableViewColumnAutoresizingStyle,
+    NSTableViewDataSource, NSTableViewDelegate, NSTableViewGridLineStyle,
+    NSTableViewSelectionHighlightStyle, NSTableViewStyle, NSTextAlignment, NSTextField, NSView,
     NSViewFrameDidChangeNotification, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
@@ -34,9 +33,9 @@ use lookout::syntax::{self, Span};
 use super::in_background;
 use super::list_view::empty_view;
 use super::style::{
-    ACC, ADD_BG, CODE_BG, CODE_SEL, DEL_BG, DIM, FlatButton, GREEN, HATCH, INK, Kind, LINE,
-    LINE_NO, Panel, RED, Rgba, SEG_SELECTED, SEG_TRACK, WIN, add, at_most, dress, eq, fill,
-    fill_width, height_of, hex, panel, shrinks, text, track_hover,
+    ACC, ADD_BG, CODE_BG, CODE_SEL, DEL_BG, DIM, GREEN, GlassSegment, GroupItem, HATCH, INK, Icon,
+    LINE, LINE_NO, Panel, RED, Rgba, WIN, add, at_most, eq, fill_width, glass_icon_group,
+    glass_segment, height_of, hex, panel, quiet_window, set_group_target, shrinks, text,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -675,131 +674,6 @@ impl CodeTable {
     }
 }
 
-pub struct SegmentIvars {
-    selected: Cell<bool>,
-    label: Retained<NSTextField>,
-}
-
-define_class!(
-    #[unsafe(super(NSControl, NSView))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "LookoutSegment"]
-    #[ivars = SegmentIvars]
-    struct Segment;
-
-    impl Segment {
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty: NSRect) {
-            if !self.ivars().selected.get() {
-                return;
-            }
-            NSGraphicsContext::saveGraphicsState_class();
-            let shadow = NSShadow::new();
-            shadow.setShadowOffset(NSSize::new(0.0, -1.0));
-            shadow.setShadowBlurRadius(2.0);
-            shadow.setShadowColor(Some(&hex(Rgba(0x000000, 0.2))));
-            shadow.set();
-            hex(SEG_SELECTED).setFill();
-            let b = self.bounds();
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, 5.0, 5.0).fill();
-            NSGraphicsContext::restoreGraphicsState_class();
-        }
-
-        #[unsafe(method(acceptsFirstMouse:))]
-        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
-            true
-        }
-
-        #[unsafe(method(mouseDown:))]
-        fn mouse_down(&self, _event: &NSEvent) {}
-
-        #[unsafe(method(isAccessibilityElement))]
-        fn is_accessibility_element(&self) -> bool {
-            true
-        }
-
-        #[unsafe(method_id(accessibilityRole))]
-        fn accessibility_role(&self) -> Option<Retained<NSString>> {
-            Some(NSString::from_str("AXRadioButton"))
-        }
-
-        #[unsafe(method_id(accessibilityLabel))]
-        fn accessibility_label(&self) -> Option<Retained<NSString>> {
-            Some(self.ivars().label.stringValue())
-        }
-
-        #[unsafe(method_id(accessibilityValue))]
-        fn accessibility_value(&self) -> Option<Retained<NSString>> {
-            Some(NSString::from_str(if self.ivars().selected.get() { "1" } else { "0" }))
-        }
-
-        // The action rebuilds the rows, so it runs after System Events gets its answer.
-        #[unsafe(method(accessibilityPerformPress))]
-        fn accessibility_perform_press(&self) -> bool {
-            let _: () = unsafe {
-                msg_send![self, performSelector: sel!(lookoutPress), withObject: None::<&AnyObject>, afterDelay: 0.0f64]
-            };
-            true
-        }
-
-        #[unsafe(method(lookoutPress))]
-        fn lookout_press(&self) {
-            let target = self.target();
-            unsafe { self.sendAction_to(self.action(), target.as_deref()) };
-        }
-
-        #[unsafe(method(mouseUp:))]
-        fn mouse_up(&self, event: &NSEvent) {
-            let point = self.convertPoint_fromView(event.locationInWindow(), None);
-            let b = self.bounds();
-            let inside = point.x >= 0.0
-                && point.y >= 0.0
-                && point.x < b.size.width
-                && point.y < b.size.height;
-            if inside {
-                let target = self.target();
-                unsafe { self.sendAction_to(self.action(), target.as_deref()) };
-            }
-        }
-    }
-);
-
-impl Segment {
-    fn new(mtm: MainThreadMarker, title: &str, tag: isize) -> Retained<Self> {
-        let label = text(mtm, title, NSFont::systemFontOfSize(12.0), INK);
-        let this = Self::alloc(mtm).set_ivars(SegmentIvars {
-            selected: Cell::new(false),
-            label: label.clone(),
-        });
-        let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
-        unsafe { this.setAction(Some(sel!(setLayout:))) };
-        this.setTag(tag);
-        track_hover(&this);
-        add(&this, &label);
-        eq(&label.centerYAnchor(), &this.centerYAnchor(), 0.0);
-        eq(&label.leadingAnchor(), &this.leadingAnchor(), 10.0);
-        eq(&this.trailingAnchor(), &label.trailingAnchor(), 10.0);
-        this.heightAnchor()
-            .constraintGreaterThanOrEqualToConstant(22.0)
-            .setActive(true);
-        this
-    }
-
-    fn set_selected(&self, selected: bool) {
-        let ivars = self.ivars();
-        ivars.selected.set(selected);
-        let weight = if selected {
-            unsafe { NSFontWeightSemibold }
-        } else {
-            0.0
-        };
-        ivars
-            .label
-            .setFont(Some(&NSFont::systemFontOfSize_weight(12.0, weight)));
-        NSView::setNeedsDisplay(self, true);
-    }
-}
-
 pub struct Ivars {
     key: Key,
     git_dir: RefCell<Option<PathBuf>>,
@@ -809,8 +683,8 @@ pub struct Ivars {
     column: Retained<NSTableColumn>,
     empty: Retained<Panel>,
     status: Retained<NSTextField>,
-    segments: Vec<Retained<Segment>>,
-    open_button: Option<Retained<FlatButton>>,
+    segment: Option<Retained<GlassSegment>>,
+    open_button: Option<Retained<NSGlassEffectView>>,
     versus: Option<Retained<NSTextField>>,
     /// The switch ends at the Open file button, or at the bar's edge while the button is hidden.
     switch_ends: Option<(Retained<NSLayoutConstraint>, Retained<NSLayoutConstraint>)>,
@@ -866,8 +740,8 @@ define_class!(
 
     impl FileWindow {
         #[unsafe(method(setLayout:))]
-        fn set_layout(&self, sender: Option<&NSControl>) {
-            let split = sender.is_some_and(|s| s.tag() == 1);
+        fn set_layout(&self, sender: &GlassSegment) {
+            let split = sender.selected() == 1;
             let ivars = self.ivars();
             if ivars.split.replace(split) != split {
                 ivars.selection.set(None);
@@ -926,8 +800,8 @@ define_class!(
 
 struct DiffBar {
     versus: Retained<NSTextField>,
-    segments: Vec<Retained<Segment>>,
-    open: Retained<FlatButton>,
+    segment: Retained<GlassSegment>,
+    open: Retained<NSGlassEffectView>,
     to_button: Retained<NSLayoutConstraint>,
     to_edge: Retained<NSLayoutConstraint>,
 }
@@ -939,40 +813,44 @@ impl DiffBar {
         eq(&vs.leadingAnchor(), &path_label.trailingAnchor(), 8.0);
         eq(&vs.centerYAnchor(), &bar.centerYAnchor(), 0.0);
 
-        let track = panel(mtm, Some(hex(SEG_TRACK)), 7.0);
-        add(bar, &track);
-        eq(&track.centerYAnchor(), &bar.centerYAnchor(), 0.0);
-        let segments = vec![
-            Segment::new(mtm, "Inline", 0),
-            Segment::new(mtm, "Side by side", 1),
-        ];
-        let mut left = track.leadingAnchor();
-        for segment in &segments {
-            add(&track, segment);
-            eq(&segment.leadingAnchor(), &left, 2.0);
-            eq(&segment.topAnchor(), &track.topAnchor(), 2.0);
-            eq(&track.bottomAnchor(), &segment.bottomAnchor(), 2.0);
-            left = segment.trailingAnchor();
-        }
-        eq(&track.trailingAnchor(), &left, 2.0);
-        segments[0].set_selected(true);
-        at_most(&vs.trailingAnchor(), &track.leadingAnchor(), -8.0);
+        let segment = glass_segment(
+            mtm,
+            "diff.layout",
+            &[("Inline", "diff.inline"), ("Side by side", "diff.split")],
+            0,
+            sel!(setLayout:),
+            None,
+        );
+        add(bar, &segment);
+        eq(&segment.centerYAnchor(), &bar.centerYAnchor(), 0.0);
+        at_most(&vs.trailingAnchor(), &segment.leadingAnchor(), -8.0);
 
-        let open = FlatButton::new(mtm, Kind::Plain, "Open file", sel!(openFile:), 0, None);
+        let open = glass_icon_group(
+            mtm,
+            &[GroupItem {
+                icon: Icon::Symbol("doc.text"),
+                action: sel!(openFile:),
+                side: 15.0,
+                label: "Open file",
+                id: "diff.openFile",
+                tag: 0,
+            }],
+            None,
+        );
         add(bar, &open);
         eq(&bar.trailingAnchor(), &open.trailingAnchor(), 10.0);
         eq(&open.centerYAnchor(), &bar.centerYAnchor(), 0.0);
         open.setHidden(true);
-        let to_button = track
+        let to_button = segment
             .trailingAnchor()
             .constraintEqualToAnchor_constant(&open.leadingAnchor(), -8.0);
-        let to_edge = track
+        let to_edge = segment
             .trailingAnchor()
             .constraintEqualToAnchor_constant(&bar.trailingAnchor(), -10.0);
         to_edge.setActive(true);
         Self {
             versus: vs,
-            segments,
+            segment,
             open,
             to_button,
             to_edge,
@@ -1009,15 +887,12 @@ impl FileWindow {
             )
         };
         unsafe { window.setReleasedWhenClosed(false) };
-        let kind = match view {
-            View::Diff => "working tree",
-            View::File => "viewer",
-            View::Commit(hash) => history::short(hash),
+        let title = match view {
+            View::Commit(hash) => format!("{name} — {project_name} · {}", history::short(hash)),
+            _ => format!("{name} — {project_name}"),
         };
-        window.setTitle(&NSString::from_str(&format!(
-            "{name} — {project_name} · {kind}"
-        )));
         window.setFrame_display(frame, false);
+        let quiet = quiet_window(mtm, &window, WIN, &title);
 
         let status = text(
             mtm,
@@ -1026,29 +901,22 @@ impl FileWindow {
             INK,
         );
         status.setAlignment(NSTextAlignment::Center);
-        let accessory = NSTitlebarAccessoryViewController::new(mtm);
-        let holder = NSView::initWithFrame(
-            NSView::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(24.0, 28.0)),
-        );
-        add(&holder, &status);
-        eq(&status.centerYAnchor(), &holder.centerYAnchor(), 0.0);
-        eq(&status.leadingAnchor(), &holder.leadingAnchor(), 4.0);
-        eq(&holder.trailingAnchor(), &status.trailingAnchor(), 4.0);
-        accessory.setView(&holder);
-        accessory.setLayoutAttribute(NSLayoutAttribute::Right);
-        window.addTitlebarAccessoryViewController(&accessory);
+        add(&quiet.bar, &status);
+        eq(&status.centerYAnchor(), &quiet.bar.centerYAnchor(), 0.0);
+        eq(&quiet.bar.trailingAnchor(), &status.trailingAnchor(), 12.0);
 
-        let body = dress(mtm, &window, WIN);
+        let body = quiet.body;
         let root = panel(mtm, None, 0.0);
         add(&body, &root);
-        fill(&root, &body);
+        eq(&root.topAnchor(), &body.topAnchor(), quiet.top);
+        eq(&root.bottomAnchor(), &body.bottomAnchor(), 0.0);
+        fill_width(&root, &body);
 
         let bar = panel(mtm, None, 0.0);
         add(&root, &bar);
         eq(&bar.topAnchor(), &root.topAnchor(), 0.0);
         fill_width(&bar, &root);
-        height_of(&bar, if diff { 40.0 } else { 29.0 });
+        height_of(&bar, if diff { 52.0 } else { 29.0 });
         let path_label = text(
             mtm,
             path,
@@ -1109,14 +977,14 @@ impl FileWindow {
         if !diff {
             eq(&bar.trailingAnchor(), &path_label.trailingAnchor(), 10.0);
         }
-        let (versus, segments, open_button, switch_ends) = match diff_bar {
+        let (versus, segment, open_button, switch_ends) = match diff_bar {
             Some(b) => (
                 Some(b.versus),
-                b.segments,
+                Some(b.segment),
                 Some(b.open),
                 Some((b.to_button, b.to_edge)),
             ),
-            None => (None, Vec::new(), None, None),
+            None => (None, None, None, None),
         };
         let this = Self::alloc(mtm).set_ivars(Ivars {
             key,
@@ -1127,7 +995,7 @@ impl FileWindow {
             column,
             empty,
             status,
-            segments,
+            segment,
             open_button,
             versus,
             switch_ends,
@@ -1142,11 +1010,11 @@ impl FileWindow {
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         let target: &AnyObject = this.as_ref();
-        for segment in &this.ivars().segments {
+        if let Some(segment) = &this.ivars().segment {
             unsafe { segment.setTarget(Some(target)) };
         }
         if let Some(open) = &this.ivars().open_button {
-            unsafe { open.setTarget(Some(target)) };
+            set_group_target(open, target);
         }
 
         let ivars = this.ivars();
@@ -1293,8 +1161,10 @@ impl FileWindow {
     fn show_layout(&self) {
         let ivars = self.ivars();
         let split = ivars.split.get();
-        for (i, segment) in ivars.segments.iter().enumerate() {
-            segment.set_selected((i == 1) == split);
+        if let Some(segment) = &ivars.segment
+            && segment.selected() != usize::from(split)
+        {
+            segment.select(usize::from(split), false);
         }
         ivars.scroll.setHasHorizontalScroller(!split);
         self.size_column();
