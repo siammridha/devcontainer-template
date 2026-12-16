@@ -4,23 +4,21 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSAccessibilityGroupRole, NSColor, NSEvent, NSFont, NSFontWeightSemibold,
+    NSAccessibility, NSAccessibilityGroupRole, NSEvent, NSFont, NSFontWeightSemibold,
     NSLayoutYAxisAnchor, NSScrollView, NSTextAlignment, NSTextField, NSView,
 };
 use objc2_foundation::{NSRect, NSString};
 
-use lookout::lists::{Body, PortRow, Primary, Row, State};
+use lookout::lists::{Body, PortRow, Primary, Row, State, TaskRows};
 
 use super::style::{
-    AMBER, ButtonStyle, DIM, FlatButton, GREEN, GlassButtonSpec, HOVER, INK, Icon, Kind, LINE,
-    Panel, PillKind, RED, Rgba, SOFT, TAG_GRAY, TILE, WHITE, WIN, add, at_most, eq, fill_width,
-    glass_icon_button, glass_text_button, hex, panel, pill as glass_pill, rounded, shrinks, size,
+    AMBER, ButtonStyle, DIM, GREEN, GlassButtonSpec, GroupItem, HOVER, INK, Icon, LINE, Panel,
+    PillKind, RED, Rgba, SOFT, WHITE, WIN, add, at_most, eq, fill_width, glass_icon_button,
+    glass_icon_group, glass_text_button, hex, panel, pill as glass_pill, rounded, shrinks, size,
     status_dot, symbol_view, text, track_hover,
 };
 
-const ROW_HEIGHT: f64 = 62.0;
-const ROW_MIDDLE: f64 = 30.5;
-const TERM_ROW: f64 = 52.0;
+const ROW: f64 = 52.0;
 const NOTE_INK: Rgba = Rgba(SOFT, 0.32);
 
 /// A bar button: title, accessibility label, accessibility id and action.
@@ -91,54 +89,27 @@ pub fn build(
     eq(&doc.topAnchor(), &clip.topAnchor(), 0.0);
     fill_width(&doc, &clip);
 
-    let views: Vec<Retained<Panel>> = match body {
-        Body::Terminal { tasks, others } => {
-            terminal(mtm, &doc, tasks, others, note.unwrap_or_default(), target);
-            return Retained::into_super(root);
-        }
-        Body::Ports(rows) => rows.iter().map(|row| port_view(mtm, row, target)).collect(),
-        Body::Empty(title, detail) => {
-            empty_view(mtm, &doc, title, detail);
-            return Retained::into_super(root);
-        }
-    };
-    let mut bottom: Retained<NSLayoutYAxisAnchor> = doc.topAnchor();
-    for view in views {
-        add(&doc, &view);
-        eq(&view.topAnchor(), &bottom, 0.0);
-        fill_width(&view, &doc);
-        view.heightAnchor()
-            .constraintEqualToConstant(ROW_HEIGHT)
-            .setActive(true);
-        bottom = view.bottomAnchor();
+    let note = note.unwrap_or_default();
+    match body {
+        Body::Terminal { tasks, others } => terminal(mtm, &doc, tasks, others, note, target),
+        Body::Ports(rows) => ports(mtm, &doc, rows, note, target),
+        Body::Empty(title, detail) => empty_view(mtm, &doc, title, detail),
     }
-    let mut gap = 0.0;
-    if let Some(note) = note {
-        let label = text(mtm, note, NSFont::systemFontOfSize(12.0), DIM);
-        shrinks(&label);
-        add(&doc, &label);
-        eq(&label.topAnchor(), &bottom, 12.0);
-        eq(&label.leadingAnchor(), &doc.leadingAnchor(), 14.0);
-        at_most(&label.trailingAnchor(), &doc.trailingAnchor(), -14.0);
-        bottom = label.bottomAnchor();
-        gap = 12.0;
-    }
-    eq(&doc.bottomAnchor(), &bottom, gap);
     Retained::into_super(root)
 }
 
-pub struct TermRowIvars {
+pub struct ListRowIvars {
     hover: Cell<bool>,
 }
 
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
-    #[name = "LookoutTermRow"]
-    #[ivars = TermRowIvars]
-    pub struct TermRow;
+    #[name = "LookoutListRow"]
+    #[ivars = ListRowIvars]
+    pub struct ListRow;
 
-    impl TermRow {
+    impl ListRow {
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             true
@@ -165,23 +136,48 @@ define_class!(
     }
 );
 
+struct Stack<'a> {
+    doc: &'a Panel,
+    bottom: Retained<NSLayoutYAxisAnchor>,
+}
+
+impl<'a> Stack<'a> {
+    fn new(doc: &'a Panel) -> Self {
+        Stack {
+            doc,
+            bottom: doc.topAnchor(),
+        }
+    }
+
+    fn place(&mut self, view: &NSView) {
+        add(self.doc, view);
+        eq(&view.topAnchor(), &self.bottom, 0.0);
+        eq(&view.leadingAnchor(), &self.doc.leadingAnchor(), 12.0);
+        eq(&self.doc.trailingAnchor(), &view.trailingAnchor(), 12.0);
+        self.bottom = view.bottomAnchor();
+    }
+
+    fn end(self, mtm: MainThreadMarker, note: &str) {
+        let label = NSTextField::wrappingLabelWithString(&NSString::from_str(note), mtm);
+        label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        label.setTextColor(Some(&hex(NOTE_INK)));
+        add(self.doc, &label);
+        eq(&label.topAnchor(), &self.bottom, 12.0);
+        eq(&label.leadingAnchor(), &self.doc.leadingAnchor(), 16.0);
+        eq(&self.doc.trailingAnchor(), &label.trailingAnchor(), 16.0);
+        eq(&self.doc.bottomAnchor(), &label.bottomAnchor(), 24.0);
+    }
+}
+
 fn terminal(
     mtm: MainThreadMarker,
     doc: &Panel,
-    tasks: &Result<Vec<Row>, (String, String)>,
+    tasks: &TaskRows,
     others: &[Row],
     note: &str,
     target: &AnyObject,
 ) {
-    let mut bottom: Retained<NSLayoutYAxisAnchor> = doc.topAnchor();
-    let mut place = |view: &NSView, gap: f64| {
-        add(doc, view);
-        eq(&view.topAnchor(), &bottom, gap);
-        eq(&view.leadingAnchor(), &doc.leadingAnchor(), 12.0);
-        eq(&doc.trailingAnchor(), &view.trailingAnchor(), 12.0);
-        bottom = view.bottomAnchor();
-    };
-
+    let mut stack = Stack::new(doc);
     let edit = glass_icon_button(
         mtm,
         GlassButtonSpec {
@@ -195,40 +191,38 @@ fn terminal(
         0,
         Some(target),
     );
-    place(&header(mtm, "Tasks", Some(&edit)), 0.0);
+    stack.place(&header(mtm, "Tasks", Some(&edit)));
     let mut index = 0;
     match tasks {
         Ok(rows) => {
             for (i, row) in rows.iter().enumerate() {
-                place(&row_view(mtm, row, index, i > 0, target), 0.0);
+                stack.place(&terminal_row(mtm, row, index, i > 0, target));
                 index += 1;
             }
         }
-        Err((title, detail)) => place(&inline_empty(mtm, Some(title), detail), 0.0),
+        Err((title, detail)) => stack.place(&inline_empty(mtm, Some(title), detail)),
     }
-    place(&header(mtm, "Other terminals", None), 0.0);
+    stack.place(&header(mtm, "Other terminals", None));
     if others.is_empty() {
-        place(
-            &inline_empty(
-                mtm,
-                None,
-                "No other terminals. Use + New terminal to open one.",
-            ),
-            0.0,
-        );
+        stack.place(&inline_empty(
+            mtm,
+            None,
+            "No other terminals. Use + New terminal to open one.",
+        ));
     }
     for (i, row) in others.iter().enumerate() {
-        place(&row_view(mtm, row, index, i > 0, target), 0.0);
+        stack.place(&terminal_row(mtm, row, index, i > 0, target));
         index += 1;
     }
-    let label = NSTextField::wrappingLabelWithString(&NSString::from_str(note), mtm);
-    label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
-    label.setTextColor(Some(&hex(NOTE_INK)));
-    add(doc, &label);
-    eq(&label.topAnchor(), &bottom, 12.0);
-    eq(&label.leadingAnchor(), &doc.leadingAnchor(), 16.0);
-    eq(&doc.trailingAnchor(), &label.trailingAnchor(), 16.0);
-    eq(&doc.bottomAnchor(), &label.bottomAnchor(), 24.0);
+    stack.end(mtm, note);
+}
+
+fn ports(mtm: MainThreadMarker, doc: &Panel, rows: &[PortRow], note: &str, target: &AnyObject) {
+    let mut stack = Stack::new(doc);
+    for (i, row) in rows.iter().enumerate() {
+        stack.place(&port_row(mtm, row, i > 0, target));
+    }
+    stack.end(mtm, note);
 }
 
 fn header(mtm: MainThreadMarker, title: &str, button: Option<&NSView>) -> Retained<Panel> {
@@ -281,29 +275,32 @@ fn inline_empty(mtm: MainThreadMarker, title: Option<&str>, detail: &str) -> Ret
     view
 }
 
-fn row_view(
-    mtm: MainThreadMarker,
-    row: &Row,
-    index: usize,
-    line_above: bool,
-    target: &AnyObject,
-) -> Retained<TermRow> {
-    let view = TermRow::alloc(mtm).set_ivars(TermRowIvars {
+/// What one row of the Terminal or Ports section shows.
+struct RowParts<'a> {
+    ax: &'a str,
+    label: &'a str,
+    symbol: &'a str,
+    dot: Option<(u32, &'a str)>,
+    name: &'a str,
+    after_name: &'a [&'a NSView],
+    trailing: &'a NSView,
+    cmd: &'a str,
+}
+
+fn list_row(mtm: MainThreadMarker, parts: RowParts, line_above: bool) -> Retained<ListRow> {
+    let view = ListRow::alloc(mtm).set_ivars(ListRowIvars {
         hover: Cell::new(false),
     });
-    let view: Retained<TermRow> = unsafe { msg_send![super(view), initWithFrame: NSRect::ZERO] };
+    let view: Retained<ListRow> = unsafe { msg_send![super(view), initWithFrame: NSRect::ZERO] };
     view.setTranslatesAutoresizingMaskIntoConstraints(false);
     view.heightAnchor()
-        .constraintEqualToConstant(TERM_ROW)
+        .constraintEqualToConstant(ROW)
         .setActive(true);
     track_hover(&view);
-    let kind = if row.task { "task" } else { "session" };
-    let ax = format!("terminal.{kind}.{}", row.name);
-    let state = row.state.text();
     view.setAccessibilityElement(true);
     view.setAccessibilityRole(Some(unsafe { NSAccessibilityGroupRole }));
-    view.setAccessibilityLabel(Some(&NSString::from_str(&format!("{}, {state}", row.name))));
-    view.setAccessibilityIdentifier(Some(&NSString::from_str(&ax)));
+    view.setAccessibilityLabel(Some(&NSString::from_str(parts.label)));
+    view.setAccessibilityIdentifier(Some(&NSString::from_str(parts.ax)));
 
     if line_above {
         let line = panel(mtm, Some(hex(LINE)), 0.0);
@@ -320,27 +317,66 @@ fn row_view(
     size(&tile, 32.0, 32.0);
     eq(&tile.leadingAnchor(), &view.leadingAnchor(), 10.0);
     eq(&tile.centerYAnchor(), &view.centerYAnchor(), 0.0);
-    let image = symbol_view(mtm, row.symbol, DIM, 18.0, 32.0);
+    let image = symbol_view(mtm, parts.symbol, DIM, 18.0, 32.0);
     add(&tile, &image);
     eq(&image.centerXAnchor(), &tile.centerXAnchor(), 0.0);
     eq(&image.centerYAnchor(), &tile.centerYAnchor(), 0.0);
-    let dot = match row.state {
-        State::Stopped => None,
-        State::Exited => Some(RED),
-        State::Attached | State::Detached => Some(GREEN),
-    };
-    if let Some(color) = dot {
+    if let Some((color, state)) = parts.dot {
         let ring = panel(mtm, Some(hex(WIN)), 6.5);
         add(&view, &ring);
         size(&ring, 13.0, 13.0);
         eq(&ring.trailingAnchor(), &tile.trailingAnchor(), 5.0);
         eq(&ring.bottomAnchor(), &tile.bottomAnchor(), 5.0);
+        let ax = parts.ax;
         let dot = status_dot(mtm, 9.0, color, state, &format!("{ax}.status"));
         add(&ring, &dot);
         eq(&dot.centerXAnchor(), &ring.centerXAnchor(), 0.0);
         eq(&dot.centerYAnchor(), &ring.centerYAnchor(), 0.0);
     }
 
+    let trailing = parts.trailing;
+    add(&view, trailing);
+    eq(&view.trailingAnchor(), &trailing.trailingAnchor(), 10.0);
+    eq(&trailing.centerYAnchor(), &view.centerYAnchor(), 0.0);
+
+    let label = text(mtm, parts.name, NSFont::boldSystemFontOfSize(13.0), INK);
+    shrinks(&label);
+    add(&view, &label);
+    eq(&label.leadingAnchor(), &tile.trailingAnchor(), 12.0);
+    eq(&label.centerYAnchor(), &view.topAnchor(), 18.0);
+    let mut after = label.trailingAnchor();
+    for part in parts.after_name {
+        add(&view, part);
+        eq(&part.leadingAnchor(), &after, 8.0);
+        eq(&part.centerYAnchor(), &label.centerYAnchor(), 0.0);
+        after = part.trailingAnchor();
+    }
+    at_most(&after, &trailing.leadingAnchor(), -12.0);
+
+    let cmd = text(
+        mtm,
+        parts.cmd,
+        NSFont::monospacedSystemFontOfSize_weight(11.0, 0.0),
+        DIM,
+    );
+    shrinks(&cmd);
+    add(&view, &cmd);
+    eq(&cmd.leadingAnchor(), &label.leadingAnchor(), 0.0);
+    eq(&cmd.centerYAnchor(), &view.topAnchor(), 35.0);
+    at_most(&cmd.trailingAnchor(), &trailing.leadingAnchor(), -12.0);
+    view
+}
+
+fn terminal_row(
+    mtm: MainThreadMarker,
+    row: &Row,
+    index: usize,
+    line_above: bool,
+    target: &AnyObject,
+) -> Retained<ListRow> {
+    let kind = if row.task { "task" } else { "session" };
+    let ax = format!("terminal.{kind}.{}", row.name);
+    let state = row.state.text();
     let name = &row.name;
     let spec = match row.primary {
         Primary::Start => GlassButtonSpec {
@@ -370,185 +406,102 @@ fn row_view(
         Primary::Open | Primary::Show => sel!(openRow:),
     };
     let button = glass_text_button(mtm, spec, action, index as isize, Some(target));
-    add(&view, &button);
-    eq(&view.trailingAnchor(), &button.trailingAnchor(), 10.0);
-    eq(&button.centerYAnchor(), &view.centerYAnchor(), 0.0);
-
-    let label = text(mtm, name, NSFont::boldSystemFontOfSize(13.0), INK);
-    shrinks(&label);
-    add(&view, &label);
-    eq(&label.leadingAnchor(), &tile.trailingAnchor(), 12.0);
-    eq(&label.centerYAnchor(), &view.topAnchor(), 18.0);
-    let mut after = label.trailingAnchor();
-    let pill = match row.state {
+    let dot = match row.state {
+        State::Stopped => None,
+        State::Exited => Some((RED, state)),
+        State::Attached | State::Detached => Some((GREEN, state)),
+    };
+    let kind = match row.state {
         State::Stopped => None,
         State::Attached => Some(PillKind::Attached),
         State::Detached => Some(PillKind::Plain),
         State::Exited => Some(PillKind::Exited),
     };
-    if let Some(kind) = pill {
-        let pill = glass_pill(mtm, kind, state, &format!("{ax}.state"));
-        add(&view, &pill);
-        eq(&pill.leadingAnchor(), &after, 8.0);
-        eq(&pill.centerYAnchor(), &label.centerYAnchor(), 0.0);
-        after = pill.trailingAnchor();
-    }
-    at_most(&after, &button.leadingAnchor(), -12.0);
-
-    let cmd = text(
+    let pill = kind.map(|kind| glass_pill(mtm, kind, state, &format!("{ax}.state")));
+    let after: Vec<&NSView> = pill.iter().map(|p| -> &NSView { p }).collect();
+    list_row(
         mtm,
-        &row.cmd,
-        NSFont::monospacedSystemFontOfSize_weight(11.0, 0.0),
-        DIM,
-    );
-    shrinks(&cmd);
-    add(&view, &cmd);
-    eq(&cmd.leadingAnchor(), &label.leadingAnchor(), 0.0);
-    eq(&cmd.centerYAnchor(), &view.topAnchor(), 35.0);
-    at_most(&cmd.trailingAnchor(), &button.leadingAnchor(), -12.0);
-    view
+        RowParts {
+            ax: &ax,
+            label: &format!("{name}, {state}"),
+            symbol: row.symbol,
+            dot,
+            name,
+            after_name: &after,
+            trailing: &button,
+            cmd: &row.cmd,
+        },
+        line_above,
+    )
 }
 
-fn port_view(mtm: MainThreadMarker, row: &PortRow, target: &AnyObject) -> Retained<Panel> {
-    let view = panel(mtm, None, 0.0);
-    let tile = tile(mtm, &view, "globe", row.listening.then_some(GREEN));
-    let host = usize::from(row.host);
-    let buttons = [
-        FlatButton::new(
-            mtm,
-            Kind::Icon("doc.on.doc"),
-            "Copy URL",
-            sel!(copyURL:),
-            host,
-            Some(target),
-        ),
-        FlatButton::new(
-            mtm,
-            Kind::Icon("arrow.up.right.square"),
-            "Open in browser",
-            sel!(openURL:),
-            host,
-            Some(target),
-        ),
-    ];
-    let tag = if row.listening {
-        pill(mtm, "listening", hex(Rgba(GREEN, 0.18)), GREEN)
+fn port_row(
+    mtm: MainThreadMarker,
+    row: &PortRow,
+    line_above: bool,
+    target: &AnyObject,
+) -> Retained<ListRow> {
+    let host = row.host;
+    let ax = format!("ports.{host}");
+    let state = if row.listening {
+        "listening"
     } else {
-        pill(mtm, "not listening", hex(TAG_GRAY), DIM)
+        "not listening"
     };
-    let name = format!("localhost:{}", row.host);
-    if row.remapped {
-        let remap = text(
+    let copy = format!("{ax}.copy");
+    let open = format!("{ax}.open");
+    let item = |symbol, action, label, id| GroupItem {
+        icon: Icon::Symbol(symbol),
+        action,
+        side: 15.0,
+        label,
+        id,
+        tag: host as isize,
+    };
+    let group = glass_icon_group(
+        mtm,
+        &[
+            item("doc.on.doc", sel!(copyURL:), "Copy URL", &copy),
+            item(
+                "arrow.up.right.square",
+                sel!(openURL:),
+                "Open in browser",
+                &open,
+            ),
+        ],
+        Some(target),
+    );
+    let kind = if row.listening {
+        PillKind::Attached
+    } else {
+        PillKind::Plain
+    };
+    let pill = glass_pill(mtm, kind, state, &format!("{ax}.state"));
+    let remap = row.remapped.then(|| {
+        text(
             mtm,
             &format!("→ :{} in container", row.container),
             NSFont::monospacedSystemFontOfSize_weight(11.0, 0.0),
             AMBER,
-        );
-        let after: [(&NSView, f64); 2] = [(&remap, 10.0), (&tag, 8.0)];
-        lines(mtm, &view, &tile, &buttons, &name, &after, &row.line);
-    } else {
-        let after: [(&NSView, f64); 1] = [(&tag, 8.0)];
-        lines(mtm, &view, &tile, &buttons, &name, &after, &row.line);
-    }
-    view
-}
-
-fn tile(mtm: MainThreadMarker, view: &Panel, symbol: &str, dot: Option<u32>) -> Retained<Panel> {
-    let tile = panel(mtm, Some(hex(TILE)), 8.0);
-    add(view, &tile);
-    size(&tile, 30.0, 30.0);
-    eq(&tile.leadingAnchor(), &view.leadingAnchor(), 14.0);
-    eq(&tile.centerYAnchor(), &view.topAnchor(), ROW_MIDDLE);
-    let image = symbol_view(mtm, symbol, DIM, 18.0, 30.0);
-    add(&tile, &image);
-    eq(&image.centerXAnchor(), &tile.centerXAnchor(), 0.0);
-    eq(&image.centerYAnchor(), &tile.centerYAnchor(), 0.0);
-    if let Some(color) = dot {
-        let ring = panel(mtm, Some(hex(WIN)), 6.5);
-        add(view, &ring);
-        size(&ring, 13.0, 13.0);
-        eq(&ring.trailingAnchor(), &tile.trailingAnchor(), 5.0);
-        eq(&ring.bottomAnchor(), &tile.bottomAnchor(), 5.0);
-        let inner = panel(mtm, Some(hex(color)), 4.5);
-        add(&ring, &inner);
-        size(&inner, 9.0, 9.0);
-        eq(&inner.centerXAnchor(), &ring.centerXAnchor(), 0.0);
-        eq(&inner.centerYAnchor(), &ring.centerYAnchor(), 0.0);
-    }
-    tile
-}
-
-fn lines(
-    mtm: MainThreadMarker,
-    view: &Panel,
-    tile: &Panel,
-    buttons: &[Retained<FlatButton>],
-    name: &str,
-    after_name: &[(&NSView, f64)],
-    cmd: &str,
-) {
-    let mut trailing = view.trailingAnchor();
-    let mut gap = 14.0;
-    for button in buttons.iter().rev() {
-        add(view, button);
-        eq(&trailing, &button.trailingAnchor(), gap);
-        eq(&button.centerYAnchor(), &view.topAnchor(), ROW_MIDDLE);
-        trailing = button.leadingAnchor();
-        gap = 4.0;
-    }
-
-    let name = text(mtm, name, NSFont::boldSystemFontOfSize(14.0), INK);
-    shrinks(&name);
-    add(view, &name);
-    eq(&name.leadingAnchor(), &tile.trailingAnchor(), 12.0);
-    eq(&name.centerYAnchor(), &view.topAnchor(), 22.0);
-
-    let mut after = name.trailingAnchor();
-    for &(part, gap) in after_name {
-        add(view, part);
-        eq(&part.leadingAnchor(), &after, gap);
-        eq(&part.centerYAnchor(), &name.centerYAnchor(), 0.0);
-        after = part.trailingAnchor();
-    }
-    at_most(&after, &trailing, -12.0);
-
-    let cmd = text(
+        )
+    });
+    let mut after: Vec<&NSView> = remap.iter().map(|r| -> &NSView { r }).collect();
+    after.push(&pill);
+    let name = format!("localhost:{host}");
+    list_row(
         mtm,
-        cmd,
-        NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0),
-        DIM,
-    );
-    shrinks(&cmd);
-    add(view, &cmd);
-    eq(&cmd.leadingAnchor(), &name.leadingAnchor(), 0.0);
-    eq(&cmd.centerYAnchor(), &view.topAnchor(), 40.5);
-    at_most(&cmd.trailingAnchor(), &trailing, -12.0);
-
-    let line = panel(mtm, Some(hex(LINE)), 0.0);
-    add(view, &line);
-    fill_width(&line, view);
-    eq(&line.bottomAnchor(), &view.bottomAnchor(), 0.0);
-    line.heightAnchor()
-        .constraintEqualToConstant(1.0)
-        .setActive(true);
-}
-
-fn pill(
-    mtm: MainThreadMarker,
-    label: &str,
-    fill: Retained<NSColor>,
-    color: impl Into<Rgba>,
-) -> Retained<Panel> {
-    let pill = panel(mtm, Some(fill), 9.0);
-    let label = text(mtm, label, NSFont::systemFontOfSize(11.0), color);
-    add(&pill, &label);
-    pill.heightAnchor()
-        .constraintEqualToConstant(18.0)
-        .setActive(true);
-    eq(&label.leadingAnchor(), &pill.leadingAnchor(), 7.0);
-    eq(&pill.trailingAnchor(), &label.trailingAnchor(), 7.0);
-    eq(&label.centerYAnchor(), &pill.centerYAnchor(), 0.0);
-    pill
+        RowParts {
+            ax: &ax,
+            label: &format!("{name}, {state}"),
+            symbol: "globe",
+            dot: row.listening.then_some((GREEN, state)),
+            name: &name,
+            after_name: &after,
+            trailing: &group,
+            cmd: &row.line,
+        },
+        line_above,
+    )
 }
 
 pub fn empty_view(mtm: MainThreadMarker, doc: &NSView, title: &str, detail: &str) {

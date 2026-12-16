@@ -380,6 +380,8 @@ Parts with no user yet carry `#[allow(dead_code)]` naming the milestone that fir
 
 **Dependencies.** V2-M2.
 
+**Built.** Only the Ports rows and the shared glass icon group. New file, New folder and Collapse folders (with `files.rename`) are left out: v1 has none of them, and V2 is UI and organization only, with no new features. So the Files bar keeps only its title. Ports rows use the same row builder as Terminal rows, and the glass icon group now takes one action per item (Copy and Open need different ones). The note is the plan's text.
+
 ### V2-M8 · Terminal, file and diff windows
 
 **Objective.** Quiet windows: no title bar until you need it, glass controls in the diff bar.
