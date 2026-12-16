@@ -1,20 +1,28 @@
 use std::cell::{Cell, RefCell};
 
+use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObjectProtocol, Sel};
+use objc2::runtime::{AnyObject, Bool, NSObjectProtocol, Sel};
 use objc2::{
     AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
     msg_send, sel,
 };
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSControl, NSEvent, NSFont,
-    NSFontWeightSemibold, NSGradient, NSImage, NSImageScaling, NSImageSymbolConfiguration,
-    NSImageView, NSLayoutAnchor, NSLayoutConstraintOrientation, NSLineBreakMode, NSLineCapStyle,
-    NSLineJoinStyle, NSMenuItem, NSTextAlignment, NSTextField, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow,
+    NSAccessibility, NSAnimationContext, NSAutoresizingMaskOptions, NSBezelStyle, NSBezierPath,
+    NSButton, NSCellImagePosition, NSColor, NSControl, NSControlBorderShape, NSControlSize,
+    NSEvent, NSFont, NSFontAttributeName, NSFontWeightBold, NSFontWeightSemibold,
+    NSForegroundColorAttributeName, NSGlassEffectView, NSGlassEffectViewStyle, NSGradient, NSImage,
+    NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLayoutAnchor,
+    NSLayoutConstraintOrientation, NSLineBreakMode, NSLineCapStyle, NSLineJoinStyle, NSMenuItem,
+    NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification, NSWorkspace,
 };
-use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSArray, NSAttributedString, NSCopying, NSData, NSDictionary, NSNotification,
+    NSNotificationCenter, NSPoint, NSRect, NSSize, NSString,
+};
+use objc2_quartz_core::CAMediaTimingFunction;
 
 pub const WIN: u32 = 0x161618;
 pub const TB: u32 = 0x1c1c1f;
@@ -956,4 +964,309 @@ pub fn icon(symbol: &str, description: &str) -> Retained<NSImage> {
         Some(&NSString::from_str(description)),
     )
     .unwrap_or_default()
+}
+
+#[derive(Clone, Copy)]
+pub enum Icon<'a> {
+    Symbol(&'a str),
+    Claude,
+}
+
+// claude.svg is the Claude mark from Bootstrap Icons (MIT), filled with the Claude color.
+fn claude_logo() -> Retained<NSImage> {
+    let data = NSData::with_bytes(include_bytes!("claude.svg"));
+    NSImage::initWithData(NSImage::alloc(), &data).expect("claude.svg is a valid SVG")
+}
+
+// Glass bezels ignore contentTintColor, so a color goes into the symbol itself; without one it is a template.
+fn icon_source(source: Icon, color: Option<u32>) -> Retained<NSImage> {
+    let Icon::Symbol(name) = source else {
+        let logo = claude_logo();
+        logo.setTemplate(color.is_none());
+        return logo;
+    };
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str(name),
+        None,
+    )
+    .unwrap_or_else(|| icon("questionmark.square.dashed", name));
+    let mut config = NSImageSymbolConfiguration::configurationWithPointSize_weight(
+        NSFont::systemFontSize(),
+        unsafe { NSFontWeightBold },
+    );
+    // A palette set on its own drops the bold weight, so the two are merged.
+    if let Some(color) = color {
+        let palette =
+            NSImageSymbolConfiguration::configurationWithPaletteColors(&NSArray::from_slice(&[
+                &*hex(color),
+            ]));
+        config = config.configurationByApplyingConfiguration(&palette);
+    }
+    let image = image.imageWithSymbolConfiguration(&config).unwrap_or(image);
+    image.setTemplate(color.is_none());
+    image
+}
+
+pub fn icon_image(icon: Icon, color: Option<u32>, side: f64) -> Retained<NSImage> {
+    let name = match icon {
+        Icon::Symbol(name) => name,
+        Icon::Claude => "Claude logo",
+    };
+    fit_icon(icon_source(icon, color), side, name)
+}
+
+// AppKit draws a symbol at its own point size and ignores setSize, so the symbol is redrawn into a plain image whose shorter side is `side`.
+fn fit_icon(image: Retained<NSImage>, side: f64, name: &str) -> Retained<NSImage> {
+    let template = image.isTemplate();
+    let native = image.size();
+    let point = NSFont::systemFontSize() * side / native.width.min(native.height);
+    let config = image
+        .symbolConfiguration()
+        .configurationByApplyingConfiguration(
+            &NSImageSymbolConfiguration::configurationWithPointSize_weight(point, unsafe {
+                NSFontWeightBold
+            }),
+        );
+    let image = image.imageWithSymbolConfiguration(&config).unwrap_or(image);
+    let own = image.size();
+    let scale = side / own.width.min(own.height);
+    let size = NSSize::new((own.width * scale).round(), (own.height * scale).round());
+    let draw = RcBlock::new(move |to: NSRect| {
+        let fit = (to.size.width / own.width).min(to.size.height / own.height);
+        let (w, h) = (own.width * fit, own.height * fit);
+        image.drawInRect(NSRect::new(
+            NSPoint::new((to.size.width - w) / 2.0, (to.size.height - h) / 2.0),
+            NSSize::new(w, h),
+        ));
+        Bool::YES
+    });
+    let fitted = NSImage::imageWithSize_flipped_drawingHandler(size, false, &draw);
+    fitted.setTemplate(template);
+    fitted.setAccessibilityDescription(Some(&NSString::from_str(name)));
+    fitted
+}
+
+pub fn glass(mtm: MainThreadMarker, radius: f64) -> (Retained<NSGlassEffectView>, Retained<Panel>) {
+    let view = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::ZERO);
+    view.setTranslatesAutoresizingMaskIntoConstraints(false);
+    view.setStyle(NSGlassEffectViewStyle::Clear);
+    view.setCornerRadius(radius);
+    let content = panel(mtm, None, 0.0);
+    content.setTranslatesAutoresizingMaskIntoConstraints(false);
+    view.setContentView(Some(&content));
+    fill(&content, &view);
+    (view, content)
+}
+
+fn animator(view: &NSView) -> Retained<NSView> {
+    unsafe { msg_send![view, animator] }
+}
+
+fn animate(duration: f64, curve: [f32; 4], changes: impl FnOnce()) {
+    NSAnimationContext::beginGrouping();
+    let context = NSAnimationContext::currentContext();
+    context.setDuration(duration);
+    context.setTimingFunction(Some(&CAMediaTimingFunction::functionWithControlPoints(
+        curve[0], curve[1], curve[2], curve[3],
+    )));
+    changes();
+    NSAnimationContext::endGrouping();
+}
+
+pub fn slide(view: &NSView, to: NSRect) {
+    if NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() {
+        view.setFrame(to);
+        return;
+    }
+    animate(0.38, [0.34, 1.3, 0.64, 1.0], || animator(view).setFrame(to));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ButtonStyle {
+    Plain,
+    Primary,
+}
+
+pub struct GlassButtonSpec<'a> {
+    pub title: Option<&'a str>,
+    pub icon: Option<(Icon<'a>, Option<u32>, f64)>,
+    pub style: ButtonStyle,
+    pub id: &'a str,
+    pub label: &'a str,
+}
+
+pub struct GlassButtonIvars {
+    active: Option<Retained<NSImage>>,
+    inactive: Option<Retained<NSImage>>,
+    title: String,
+    white: bool,
+}
+
+define_class!(
+    #[unsafe(super(NSButton, NSControl, NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LookoutGlassButton"]
+    #[ivars = GlassButtonIvars]
+    pub struct GlassButton;
+
+    impl GlassButton {
+        #[unsafe(method(viewWillMoveToWindow:))]
+        fn view_will_move_to_window(&self, window: Option<&NSWindow>) {
+            unsafe {
+                NSNotificationCenter::defaultCenter().removeObserver(self);
+                let _: () = msg_send![super(self), viewWillMoveToWindow: window];
+            }
+        }
+
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn view_did_move_to_window(&self) {
+            unsafe {
+                let _: () = msg_send![super(self), viewDidMoveToWindow];
+            }
+            let ivars = self.ivars();
+            let Some(window) = self.window().filter(|_| ivars.inactive.is_some() || ivars.white)
+            else {
+                return;
+            };
+            let center = NSNotificationCenter::defaultCenter();
+            for name in unsafe { [NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification] } {
+                unsafe {
+                    center.addObserver_selector_name_object(
+                        self,
+                        sel!(keyChanged:),
+                        Some(name),
+                        Some(&window),
+                    );
+                }
+            }
+            self.show_active(window.isKeyWindow());
+        }
+
+        #[unsafe(method(keyChanged:))]
+        fn key_changed(&self, _note: &NSNotification) {
+            if let Some(window) = self.window() {
+                self.show_active(window.isKeyWindow());
+            }
+        }
+    }
+);
+
+impl GlassButton {
+    // Colored glass and colored symbols turn gray in an inactive window, like the system's own.
+    fn show_active(&self, active: bool) {
+        let ivars = self.ivars();
+        if let (Some(color), Some(gray)) = (&ivars.active, &ivars.inactive) {
+            self.setImage(Some(if active { color } else { gray }));
+        }
+        if ivars.white {
+            white_title(self, &ivars.title, active);
+        }
+    }
+}
+
+fn white_title(button: &NSButton, title: &str, white: bool) {
+    let Some(font) = button.font().filter(|_| white) else {
+        button.setTitle(&NSString::from_str(title));
+        return;
+    };
+    let color = hex(WHITE);
+    let keys = unsafe { [NSForegroundColorAttributeName, NSFontAttributeName] };
+    let values: [&AnyObject; 2] = [&color, &font];
+    let attrs = NSDictionary::from_slices(&keys, &values);
+    let text = unsafe {
+        NSAttributedString::initWithString_attributes(
+            NSAttributedString::alloc(),
+            &NSString::from_str(title),
+            Some(&attrs),
+        )
+    };
+    button.setAttributedTitle(&text);
+}
+
+fn glass_button(
+    mtm: MainThreadMarker,
+    spec: GlassButtonSpec,
+    action: Sel,
+    tag: isize,
+    target: Option<&AnyObject>,
+) -> Retained<GlassButton> {
+    let primary = spec.style == ButtonStyle::Primary;
+    let active = spec.icon.map(|(icon, color, side)| {
+        let color = if primary { Some(WHITE) } else { color };
+        icon_image(icon, color, side)
+    });
+    let inactive = active
+        .as_ref()
+        .filter(|image| !image.isTemplate())
+        .map(|image| {
+            let gray = image.copy();
+            gray.setTemplate(true);
+            gray
+        });
+    let title = match spec.title {
+        Some(title) if primary => format!(" {title}"),
+        title => title.unwrap_or_default().to_string(),
+    };
+    let this = GlassButton::alloc(mtm).set_ivars(GlassButtonIvars {
+        active: active.clone(),
+        inactive,
+        title: title.clone(),
+        white: primary && spec.title.is_some(),
+    });
+    let button: Retained<GlassButton> =
+        unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+    button.setTranslatesAutoresizingMaskIntoConstraints(false);
+    button.setBezelStyle(NSBezelStyle::Glass);
+    button.setBorderShape(NSControlBorderShape::Capsule);
+    button.setTitle(&NSString::from_str(&title));
+    if let Some(image) = &active {
+        button.setImage(Some(image));
+        button.setImagePosition(if spec.title.is_some() {
+            NSCellImagePosition::ImageLeading
+        } else {
+            NSCellImagePosition::ImageOnly
+        });
+        button.setImageScaling(NSImageScaling::ScaleNone);
+    }
+    if primary {
+        button.setBezelColor(Some(&hex(ACC)));
+        white_title(&button, &title, true);
+    }
+    unsafe {
+        button.setTarget(target);
+        button.setAction(Some(action));
+    }
+    button.setTag(tag);
+    button.setAccessibilityIdentifier(Some(&NSString::from_str(spec.id)));
+    button.setAccessibilityLabel(Some(&NSString::from_str(spec.label)));
+    button
+}
+
+pub fn glass_text_button(
+    mtm: MainThreadMarker,
+    spec: GlassButtonSpec,
+    action: Sel,
+    tag: isize,
+    target: Option<&AnyObject>,
+) -> Retained<GlassButton> {
+    let button = glass_button(mtm, spec, action, tag, target);
+    button.setControlSize(NSControlSize::Large);
+    button.sizeToFit();
+    size(&button, button.frame().size.width, 36.0);
+    button
+}
+
+pub fn glass_icon_button(
+    mtm: MainThreadMarker,
+    spec: GlassButtonSpec,
+    action: Sel,
+    tag: isize,
+    target: Option<&AnyObject>,
+) -> Retained<GlassButton> {
+    let tip = NSString::from_str(spec.label);
+    let button = glass_button(mtm, spec, action, tag, target);
+    button.setControlSize(NSControlSize::ExtraLarge);
+    button.setToolTip(Some(&tip));
+    size(&button, 36.0, 36.0);
+    button
 }
