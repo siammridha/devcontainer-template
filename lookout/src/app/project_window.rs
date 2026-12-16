@@ -521,7 +521,8 @@ impl ProjectWindow {
             .iter()
             .enumerate()
             .map(|(i, (title, symbol))| {
-                let row = RowControl::new(mtm, 0.07, 6.0, Some(sel!(selectView:)), None, i, None);
+                let row =
+                    RowControl::new(mtm, 0.07, 6.0, Some(sel!(selectView:)), None, None, i, None);
                 add(&sidebar, &row);
                 eq(&row.topAnchor(), &top, gap);
                 eq(&row.leadingAnchor(), &sidebar.leadingAnchor(), 6.0);
@@ -567,7 +568,7 @@ impl ProjectWindow {
             .collect();
 
         let rail_button = |click: Sel, tag: usize, symbol: &str, tip: &str| {
-            let button = RowControl::new(mtm, 0.08, 8.0, Some(click), None, tag, None);
+            let button = RowControl::new(mtm, 0.08, 8.0, Some(click), None, None, tag, None);
             add(&rail, &button);
             size(&button, 34.0, 34.0);
             eq(&button.centerXAnchor(), &rail.centerXAnchor(), 0.0);

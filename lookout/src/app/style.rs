@@ -47,7 +47,6 @@ pub const BADGE_GREEN_INK: u32 = 0x06210f;
 pub const GRAY: u32 = 0x787880;
 pub const BADGE_GRAY: Rgba = Rgba(GRAY, 0.6);
 pub const LINE: Rgba = Rgba(WHITE, 0.08);
-#[allow(dead_code)] // V2-M1 Task 5 Projects rows
 pub const HOVER: Rgba = Rgba(WHITE, 0.08);
 pub const SEL: Rgba = Rgba(WHITE, 0.14);
 pub const CODE_BG: u32 = 0x111113;
@@ -545,6 +544,7 @@ pub struct RowIvars {
     hover_alpha: f64,
     radius: f64,
     double: Option<Sel>,
+    menu: Option<Sel>,
 }
 
 define_class!(
@@ -579,7 +579,8 @@ define_class!(
         fn hit_test(&self, point: NSPoint) -> *mut NSView {
             let hit: *mut NSView = unsafe { msg_send![super(self), hitTest: point] };
             if let Some(view) = unsafe { hit.as_ref() }
-                && view.isKindOfClass(FlatButton::class())
+                && (view.isKindOfClass(FlatButton::class())
+                    || view.isKindOfClass(GlassButton::class()))
             {
                 return hit;
             }
@@ -612,6 +613,11 @@ define_class!(
             self.send(action);
         }
 
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, _event: &NSEvent) {
+            self.send(self.ivars().menu);
+        }
+
         #[unsafe(method(lookoutPress))]
         fn lookout_press(&self) {
             self.send(self.ivars().double.or(self.action()));
@@ -642,7 +648,9 @@ define_class!(
 
         #[unsafe(method_id(accessibilityLabel))]
         fn accessibility_label(&self) -> Option<Retained<NSString>> {
-            ax_label(self)
+            let own: Option<Retained<NSString>> =
+                unsafe { msg_send![super(self), accessibilityLabel] };
+            own.or_else(|| ax_label(self))
         }
 
         #[unsafe(method_id(accessibilityValue))]
@@ -680,6 +688,7 @@ impl RowControl {
         radius: f64,
         click: Option<Sel>,
         double: Option<Sel>,
+        menu: Option<Sel>,
         tag: usize,
         target: Option<&AnyObject>,
     ) -> Retained<Self> {
@@ -689,6 +698,7 @@ impl RowControl {
             hover_alpha,
             radius,
             double,
+            menu,
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         unsafe {
@@ -969,6 +979,7 @@ pub fn icon(symbol: &str, description: &str) -> Retained<NSImage> {
 }
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)] // V2-M6 Edit tasks.toml button
 pub enum Icon<'a> {
     Symbol(&'a str),
     Claude,
@@ -1048,6 +1059,7 @@ fn fit_icon(image: Retained<NSImage>, side: f64, name: &str) -> Retained<NSImage
     fitted
 }
 
+#[allow(dead_code)] // V2-M2 status dot
 pub fn glass(mtm: MainThreadMarker, radius: f64) -> (Retained<NSGlassEffectView>, Retained<Panel>) {
     let view = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::ZERO);
     view.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -1060,10 +1072,12 @@ pub fn glass(mtm: MainThreadMarker, radius: f64) -> (Retained<NSGlassEffectView>
     (view, content)
 }
 
+#[allow(dead_code)] // V2-M8 diff segment
 fn animator(view: &NSView) -> Retained<NSView> {
     unsafe { msg_send![view, animator] }
 }
 
+#[allow(dead_code)] // V2-M8 diff segment
 fn animate(duration: f64, curve: [f32; 4], changes: impl FnOnce()) {
     NSAnimationContext::beginGrouping();
     let context = NSAnimationContext::currentContext();
@@ -1075,6 +1089,7 @@ fn animate(duration: f64, curve: [f32; 4], changes: impl FnOnce()) {
     NSAnimationContext::endGrouping();
 }
 
+#[allow(dead_code)] // V2-M8 diff segment
 pub fn slide(view: &NSView, to: NSRect) {
     if NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() {
         view.setFrame(to);
@@ -1258,6 +1273,7 @@ pub fn glass_text_button(
     button
 }
 
+#[allow(dead_code)] // V2-M6 Edit tasks.toml button
 pub fn glass_icon_button(
     mtm: MainThreadMarker,
     spec: GlassButtonSpec,
@@ -1273,6 +1289,7 @@ pub fn glass_icon_button(
     button
 }
 
+#[allow(dead_code)] // V2-M7 Files bar
 pub struct GroupItem<'a> {
     pub icon: Icon<'a>,
     pub side: f64,
@@ -1281,6 +1298,7 @@ pub struct GroupItem<'a> {
     pub tag: isize,
 }
 
+#[allow(dead_code)] // V2-M7 Files bar
 pub fn glass_icon_group(
     mtm: MainThreadMarker,
     items: &[GroupItem],
@@ -1318,6 +1336,7 @@ pub fn glass_icon_group(
     group
 }
 
+#[allow(dead_code)] // V2-M8 diff segment
 pub struct MarkIvars {
     fill: Retained<NSColor>,
     border: Retained<NSColor>,
@@ -1360,6 +1379,7 @@ define_class!(
     }
 );
 
+#[allow(dead_code)] // V2-M8 diff segment
 pub struct SegmentIvars {
     buttons: Vec<Retained<NSButton>>,
     mark: Retained<SegmentMark>,
@@ -1382,6 +1402,7 @@ define_class!(
     }
 );
 
+#[allow(dead_code)] // V2-M8 diff segment
 impl GlassSegment {
     pub fn selected(&self) -> usize {
         self.ivars().selected.get()
@@ -1410,6 +1431,7 @@ impl GlassSegment {
     }
 }
 
+#[allow(dead_code)] // V2-M8 diff segment
 pub fn glass_segment(
     mtm: MainThreadMarker,
     id: &str,
@@ -1484,6 +1506,7 @@ pub fn glass_segment(
     this
 }
 
+#[allow(dead_code)] // V2-M2 status dot
 fn static_text(view: &NSView, id: &str, value: &str) {
     view.setAccessibilityElement(true);
     view.setAccessibilityRole(Some(unsafe { NSAccessibilityStaticTextRole }));
@@ -1492,6 +1515,7 @@ fn static_text(view: &NSView, id: &str, value: &str) {
 }
 
 // Tinted glass turns gray in an inactive window, so the color sits under clear glass instead.
+#[allow(dead_code)] // V2-M2 status dot
 fn under_glass(
     mtm: MainThreadMarker,
     parent: &NSView,
@@ -1506,6 +1530,7 @@ fn under_glass(
     content
 }
 
+#[allow(dead_code)] // V2-M2 status dot
 pub struct StatusDotIvars {
     color: Retained<Panel>,
 }
@@ -1525,6 +1550,7 @@ define_class!(
     }
 );
 
+#[allow(dead_code)] // V2-M2 status dot
 impl StatusDot {
     pub fn set(&self, color: u32, label: &str) {
         self.ivars().color.set_fill(color);
@@ -1532,6 +1558,7 @@ impl StatusDot {
     }
 }
 
+#[allow(dead_code)] // V2-M2 status dot
 pub fn status_dot(
     mtm: MainThreadMarker,
     diameter: f64,
@@ -1551,6 +1578,7 @@ pub fn status_dot(
     this
 }
 
+#[allow(dead_code)] // V2-M6 terminal rows
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PillKind {
     Attached,
@@ -1559,6 +1587,7 @@ pub enum PillKind {
     Plain,
 }
 
+#[allow(dead_code)] // V2-M6 terminal rows
 impl PillKind {
     fn colors(self) -> (Option<Rgba>, Rgba) {
         match self {
@@ -1570,6 +1599,7 @@ impl PillKind {
     }
 }
 
+#[allow(dead_code)] // V2-M6 terminal rows
 pub struct PillIvars {
     tint: Retained<Panel>,
     label: Retained<NSTextField>,
@@ -1590,6 +1620,7 @@ define_class!(
     }
 );
 
+#[allow(dead_code)] // V2-M6 terminal rows
 impl Pill {
     pub fn set(&self, kind: PillKind, text: &str) {
         let ivars = self.ivars();
@@ -1604,6 +1635,7 @@ impl Pill {
     }
 }
 
+#[allow(dead_code)] // V2-M6 terminal rows
 pub fn pill(mtm: MainThreadMarker, kind: PillKind, value: &str, id: &str) -> Retained<Pill> {
     let label = text(mtm, value, NSFont::systemFontOfSize(11.0), DIM);
     let height = label.fittingSize().height + 6.0;
