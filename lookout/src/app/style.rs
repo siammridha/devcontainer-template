@@ -16,33 +16,43 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString};
 
-pub const WIN: u32 = 0x0c0c0d;
-pub const TB: u32 = 0x18181a;
-pub const GLASS: u32 = 0x0e0e10;
-pub const LINE: u32 = 0x2a2a2e;
-pub const INK: u32 = 0xececf0;
-pub const DIM: u32 = 0x9a9aa0;
-pub const ACC: u32 = 0x0a7cff;
-pub const AMBER: u32 = 0xf0b429;
-pub const GREEN: u32 = 0x5fd07a;
-pub const RED: u32 = 0xff6b6b;
+pub const WIN: u32 = 0x161618;
+pub const TB: u32 = 0x1c1c1f;
+pub const TERM: u32 = 0x0e0e10;
+#[allow(dead_code)] // V2-M6 terminal section
+pub const TERM_INK: u32 = 0xe6e6ea;
+pub const INK: u32 = 0xf2f2f7;
+pub const SOFT: u32 = 0xebebf5;
+pub const DIM: Rgba = Rgba(SOFT, 0.62);
+pub const ACC: u32 = 0x0a84ff;
+pub const AMBER: u32 = 0xff9f0a;
+pub const GREEN: u32 = 0x30d158;
+pub const RED: u32 = 0xff453a;
+#[allow(dead_code)] // V2-M9 toasts
+pub const YELLOW: u32 = 0xffd60a;
+pub const WHITE: u32 = 0xffffff;
+pub const BADGE_DARK: u32 = 0x1d1d1f;
+#[allow(dead_code)] // V2-M2 rail badges
+pub const BADGE_GREEN_INK: u32 = 0x06210f;
+pub const GRAY: u32 = 0x787880;
+pub const BADGE_GRAY: Rgba = Rgba(GRAY, 0.6);
+pub const LINE: Rgba = Rgba(WHITE, 0.08);
+#[allow(dead_code)] // V2-M1 Task 5 Projects rows
+pub const HOVER: Rgba = Rgba(WHITE, 0.08);
+pub const SEL: Rgba = Rgba(WHITE, 0.14);
+pub const CODE_BG: u32 = 0x111113;
+pub const HATCH: u32 = 0x19191c;
+pub const ADD_BG: Rgba = Rgba(GREEN, 0.12);
+pub const DEL_BG: Rgba = Rgba(RED, 0.13);
+pub const CHIP: Rgba = Rgba(ACC, 0.18);
 pub const TAG_GRAY: u32 = 0x38383c;
 pub const BUTTON_FILL: u32 = 0x3a3a3e;
 pub const TILE: u32 = 0x1c1c1f;
-pub const WHITE: u32 = 0xffffff;
-pub const SEL: u32 = 0x13304f;
-pub const BADGE_GRAY: u32 = 0x4a4a4e;
-pub const BADGE_INK: u32 = 0x1d1d1f;
-pub const CODE_BG: u32 = 0x050506;
-pub const ADD_BG: u32 = 0x0f2617;
-pub const DEL_BG: u32 = 0x2c1214;
-pub const HATCH: u32 = 0x141416;
 pub const LINE_NO: u32 = 0x7a7a82;
 pub const SEG_TRACK: u32 = 0x3a3a3e;
 pub const SEG_SELECTED: u32 = 0x636366;
 pub const CODE_SEL: u32 = 0x264f78;
 pub const SIDE: u32 = 0x121214;
-pub const CHIP: u32 = 0x22324a;
 pub const LANES: [u32; 6] = [0x0a7cff, 0xe8590c, 0x2b9a4a, 0xae3ec9, 0xd6336c, 0x1098ad];
 // VS Code's dark theme gitDecoration colors.
 pub const GIT_MODIFIED: u32 = 0xe2c08d;
@@ -56,11 +66,17 @@ pub const VS_FOREGROUND: u32 = 0xcccccc;
 
 const BUTTON_ICON: f64 = 16.0;
 
-pub fn hex(rgb: u32) -> Retained<NSColor> {
-    hex_alpha(rgb, 1.0)
+#[derive(Clone, Copy, PartialEq)]
+pub struct Rgba(pub u32, pub f64);
+
+impl From<u32> for Rgba {
+    fn from(rgb: u32) -> Self {
+        Rgba(rgb, 1.0)
+    }
 }
 
-pub fn hex_alpha(rgb: u32, alpha: f64) -> Retained<NSColor> {
+pub fn hex(color: impl Into<Rgba>) -> Retained<NSColor> {
+    let Rgba(rgb, alpha) = color.into();
     let part = |shift: u32| f64::from((rgb >> shift) & 0xff) / 255.0;
     NSColor::colorWithSRGBRed_green_blue_alpha(part(16), part(8), part(0), alpha)
 }
@@ -162,7 +178,7 @@ pub fn panel(
 }
 
 impl Panel {
-    pub fn set_fill(&self, color: u32) {
+    pub fn set_fill(&self, color: impl Into<Rgba>) {
         self.set_fill_color(hex(color));
     }
 
@@ -181,8 +197,8 @@ impl Badge {
     pub fn new(
         mtm: MainThreadMarker,
         font: Retained<NSFont>,
-        color: u32,
-        fill: u32,
+        color: impl Into<Rgba>,
+        fill: impl Into<Rgba>,
         pad: f64,
     ) -> Self {
         let pill = panel(mtm, Some(hex(fill)), 7.5);
@@ -212,13 +228,13 @@ impl Badge {
         self.pill.setHidden(text.is_none());
     }
 
-    pub fn set_colors(&self, color: u32, fill: Retained<NSColor>) {
+    pub fn set_colors(&self, color: impl Into<Rgba>, fill: Retained<NSColor>) {
         self.label.setTextColor(Some(&hex(color)));
         self.pill.set_fill_color(fill);
     }
 }
 
-pub fn dot(mtm: MainThreadMarker, color: u32, diameter: f64) -> Retained<Panel> {
+pub fn dot(mtm: MainThreadMarker, color: impl Into<Rgba>, diameter: f64) -> Retained<Panel> {
     let view = panel(mtm, Some(hex(color)), diameter / 2.0);
     size(&view, diameter, diameter);
     view
@@ -256,12 +272,12 @@ define_class!(
             let bounds = self.bounds();
             match ivars.kind {
                 Kind::Plain => {
-                    let border = hex(if hover { ACC } else { LINE });
+                    let border = hex(if hover { ACC.into() } else { LINE });
                     rounded(bounds, Some(&hex(BUTTON_FILL)), Some(&border), 6.0);
                 }
                 Kind::Primary => rounded(bounds, Some(&hex(ACC)), Some(&hex(ACC)), 6.0),
                 Kind::Icon(_) if hover => {
-                    rounded(bounds, Some(&hex_alpha(WHITE, 0.1)), None, 6.0);
+                    rounded(bounds, Some(&hex(Rgba(WHITE, 0.1))), None, 6.0);
                 }
                 Kind::Icon(_) => {}
                 Kind::Chip => rounded(bounds, Some(&hex(CHIP)), None, 4.0),
@@ -465,12 +481,12 @@ impl FlatButton {
         let lit = hover && self.isEnabled();
         match (ivars.kind, &ivars.icon) {
             (Kind::Icon(_), Some(icon)) => {
-                icon.setContentTintColor(Some(&hex(if lit { INK } else { DIM })));
+                icon.setContentTintColor(Some(&hex(if lit { INK.into() } else { DIM })));
             }
             (Kind::Sync(_), Some(icon)) => {
                 let color = hex(match (ivars.hot.get(), lit) {
-                    (true, _) => ACC,
-                    (false, true) => INK,
+                    (true, _) => ACC.into(),
+                    (false, true) => INK.into(),
                     (false, false) => DIM,
                 });
                 icon.setContentTintColor(Some(&color));
@@ -538,9 +554,9 @@ define_class!(
         fn draw_rect(&self, _dirty: NSRect) {
             let ivars = self.ivars();
             let fill = if ivars.selected.get() {
-                Some(hex_alpha(ACC, 0.3))
+                Some(hex(Rgba(ACC, 0.3)))
             } else if ivars.hover.get() {
-                Some(hex_alpha(WHITE, ivars.hover_alpha))
+                Some(hex(Rgba(WHITE, ivars.hover_alpha)))
             } else {
                 None
             };
@@ -865,7 +881,7 @@ pub fn text(
     mtm: MainThreadMarker,
     value: &str,
     font: Retained<NSFont>,
-    color: u32,
+    color: impl Into<Rgba>,
 ) -> Retained<NSTextField> {
     let label = NSTextField::labelWithString(&NSString::from_str(value), mtm);
     label.setFont(Some(&font));
@@ -906,7 +922,7 @@ fn ax_badge(view: &NSView) -> Option<Retained<NSString>> {
 pub fn symbol_view(
     mtm: MainThreadMarker,
     symbol: &str,
-    color: u32,
+    color: impl Into<Rgba>,
     point: f64,
     side: f64,
 ) -> Retained<NSImageView> {

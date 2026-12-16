@@ -10,8 +10,8 @@ use objc2_foundation::{NSRect, NSString};
 use lookout::lists::{Body, PortRow, Primary, Row, Tag};
 
 use super::style::{
-    AMBER, DIM, FlatButton, GREEN, INK, Kind, LINE, Panel, RED, TAG_GRAY, TILE, WIN, add, at_most,
-    eq, fill_width, hex, hex_alpha, panel, shrinks, size, symbol_view, text,
+    AMBER, DIM, FlatButton, GREEN, INK, Kind, LINE, Panel, RED, Rgba, TAG_GRAY, TILE, WIN, add,
+    at_most, eq, fill_width, hex, panel, shrinks, size, symbol_view, text,
 };
 
 const BAR_HEIGHT: f64 = 40.0;
@@ -189,8 +189,8 @@ fn row_view(mtm: MainThreadMarker, row: &Row, index: usize, target: &AnyObject) 
         ));
     }
     let (fill, color) = match row.tag {
-        Tag::Open | Tag::Running => (hex_alpha(GREEN, 0.18), GREEN),
-        Tag::Exited => (hex_alpha(RED, 0.18), RED),
+        Tag::Open | Tag::Running => (hex(Rgba(GREEN, 0.18)), Rgba::from(GREEN)),
+        Tag::Exited => (hex(Rgba(RED, 0.18)), Rgba::from(RED)),
         Tag::Detached | Tag::Stopped => (hex(TAG_GRAY), DIM),
     };
     let tag = pill(mtm, row.tag.text(), fill, color);
@@ -222,7 +222,7 @@ fn port_view(mtm: MainThreadMarker, row: &PortRow, target: &AnyObject) -> Retain
         ),
     ];
     let tag = if row.listening {
-        pill(mtm, "listening", hex_alpha(GREEN, 0.18), GREEN)
+        pill(mtm, "listening", hex(Rgba(GREEN, 0.18)), GREEN)
     } else {
         pill(mtm, "not listening", hex(TAG_GRAY), DIM)
     };
@@ -327,7 +327,7 @@ fn pill(
     mtm: MainThreadMarker,
     label: &str,
     fill: Retained<NSColor>,
-    color: u32,
+    color: impl Into<Rgba>,
 ) -> Retained<Panel> {
     let pill = panel(mtm, Some(fill), 9.0);
     let label = text(mtm, label, NSFont::systemFontOfSize(11.0), color);

@@ -25,8 +25,8 @@ use lookout::tree::{FileRow, Kind as TreeKind, change_rows};
 use super::file_list;
 use super::file_window::{View, git_stamp};
 use super::style::{
-    ACC, AMBER, DIM, FlatButton, INK, Kind, LANES, LINE, Panel, SEL, SIDE, WHITE, add, at_most, eq,
-    fill_width, height_of, hex, hex_alpha, panel, shrinks, text, track_hover,
+    ACC, AMBER, DIM, FlatButton, INK, Kind, LANES, LINE, Panel, Rgba, SEL, SIDE, WHITE, add,
+    at_most, eq, fill_width, height_of, hex, panel, shrinks, text, track_hover,
 };
 use super::{in_background, list_view};
 
@@ -119,7 +119,7 @@ define_class!(
             let fill = if ivars.selected {
                 Some(hex(SEL))
             } else if ivars.hover.get() {
-                Some(hex_alpha(WHITE, 0.05))
+                Some(hex(Rgba(WHITE, 0.05)))
             } else {
                 None
             };
@@ -269,7 +269,7 @@ define_class!(
             let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 3.5, 3.5);
             let fill = match style {
                 PillStyle::Head => Some(hex(color)),
-                PillStyle::Plain => Some(hex_alpha(color, 0.18)),
+                PillStyle::Plain => Some(hex(Rgba(color, 0.18))),
                 PillStyle::Remote => None,
             };
             if let Some(fill) = fill {
@@ -280,7 +280,7 @@ define_class!(
             if style == PillStyle::Remote {
                 dashed(&path, &[3.0, 2.0]);
             }
-            hex_alpha(color, 0.45).setStroke();
+            hex(Rgba(color, 0.45)).setStroke();
             path.stroke();
         }
     }

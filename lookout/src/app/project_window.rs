@@ -39,9 +39,9 @@ use super::file_window::View;
 use super::history_view::{self, HistoryView};
 use super::list_view::Button;
 use super::style::{
-    ACC, AMBER, BADGE_GRAY, BADGE_INK, BUTTON_FILL, Badge, DIM, FlatButton, GLASS, GREEN, INK,
-    Kind, Panel, RED, RowControl, WHITE, WIN, add, at_most, dot, eq, fill, fill_width, frosted,
-    height_of, hex, hex_alpha, line, panel, shrinks, size, symbol_view, text,
+    ACC, AMBER, BADGE_DARK, BADGE_GRAY, BUTTON_FILL, Badge, DIM, FlatButton, GREEN, INK, Kind,
+    Panel, RED, Rgba, RowControl, TERM, WHITE, WIN, add, at_most, dot, eq, fill, fill_width,
+    frosted, height_of, hex, line, panel, shrinks, size, symbol_view, text,
 };
 use super::watch::Watcher;
 use super::{
@@ -434,7 +434,7 @@ impl ProjectWindow {
             .constraintEqualToConstant(RAIL_WIDTH)
             .setActive(true);
         rail.setHidden(true);
-        let divider = panel(mtm, Some(hex_alpha(WHITE, 0.1)), 0.0);
+        let divider = panel(mtm, Some(hex(Rgba(WHITE, 0.1))), 0.0);
         add(&body, &divider);
         let sidebar_shown = divider
             .leadingAnchor()
@@ -541,7 +541,7 @@ impl ProjectWindow {
                     let font = NSFont::monospacedSystemFontOfSize_weight(11.0, unsafe {
                         NSFontWeightSemibold
                     });
-                    let color = if i == PORTS { DIM } else { INK };
+                    let color = if i == PORTS { DIM } else { INK.into() };
                     Badge::new(mtm, font, color, BUTTON_FILL, 6.0)
                 });
                 match &badge {
@@ -580,7 +580,7 @@ impl ProjectWindow {
         };
         let (rail_container, _) = rail_button(sel!(toggleSidebar:), 0, "shippingbox", "");
         eq(&rail_container.topAnchor(), &rail.topAnchor(), 6.0);
-        let ring = panel(mtm, Some(hex(GLASS)), 5.5);
+        let ring = panel(mtm, Some(hex(TERM)), 5.5);
         add(&rail_container, &ring);
         size(&ring, 11.0, 11.0);
         eq(
@@ -617,7 +617,7 @@ impl ProjectWindow {
                         NSFontWeightBold
                     });
                     let badge = match i {
-                        CHANGES => Badge::new(mtm, font, BADGE_INK, AMBER, 3.0),
+                        CHANGES => Badge::new(mtm, font, BADGE_DARK, AMBER, 3.0),
                         PORTS => Badge::new(mtm, font, WHITE, GREEN, 3.0),
                         _ => Badge::new(mtm, font, INK, BADGE_GRAY, 3.0),
                     };
@@ -820,13 +820,13 @@ impl ProjectWindow {
         for (i, item) in ivars.nav.iter().enumerate() {
             let on = i == index;
             item.row.set_selected(on);
-            let color = hex(if on { ACC } else { DIM });
+            let color = hex(if on { ACC.into() } else { DIM });
             item.icon.setContentTintColor(Some(&color));
         }
         for (i, item) in ivars.rail_views.iter().enumerate() {
             item.button.set_selected(i == index);
             item.icon
-                .setContentTintColor(Some(&hex(if i == index { ACC } else { DIM })));
+                .setContentTintColor(Some(&hex(if i == index { ACC.into() } else { DIM })));
         }
         self.show_selected_view();
         let repo_read = matches!(*ivars.repo.borrow(), Some(Some(_)));
@@ -1102,7 +1102,7 @@ impl ProjectWindow {
         let any = counts.is_some_and(|(listening, _)| listening > 0);
         if let Some(badge) = &ivars.nav[PORTS].badge {
             let (color, fill) = if any {
-                (GREEN, hex_alpha(GREEN, 0.22))
+                (Rgba::from(GREEN), hex(Rgba(GREEN, 0.22)))
             } else {
                 (DIM, hex(BUTTON_FILL))
             };
@@ -1163,7 +1163,7 @@ impl ProjectWindow {
         );
         footer
             .claude_dot
-            .set_fill(if running { GREEN } else { DIM });
+            .set_fill(if running { GREEN.into() } else { DIM });
         let word = if running {
             "claude running"
         } else {
@@ -1229,9 +1229,9 @@ impl ProjectWindow {
         let state = ivars.state.borrow();
         let doing = ivars.doing.get();
         let (color, line) = match (doing, state.as_ref()) {
-            (Some(doing), _) => (AMBER, doing.to_string()),
-            (None, Some(s @ State::Running { .. })) => (GREEN, s.line()),
-            (None, Some(s)) => (RED, s.line()),
+            (Some(doing), _) => (Rgba::from(AMBER), doing.to_string()),
+            (None, Some(s @ State::Running { .. })) => (GREEN.into(), s.line()),
+            (None, Some(s)) => (RED.into(), s.line()),
             (None, None) => (DIM, "reading…".to_string()),
         };
         ivars.dot.set_fill(color);
