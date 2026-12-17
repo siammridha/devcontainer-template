@@ -135,7 +135,7 @@ mem_mb() {
 mem_detail() {
 	footprint "$1" 2>&1 | sed -n '/Dirty/,/TOTAL/p' | sed 's/^/  fp| /' >>"$RESULTS"
 	vmmap --summary "$1" 2>&1 | sed -n '/^REGION TYPE/,/^TOTAL, minus/p' | sed 's/^/  vm| /' >>"$RESULTS"
-	heap -sortBySize "$1" 2>&1 | sed -n '/COUNT *BYTES/,$p' | head -30 | sed 's/^/  hp| /' >>"$RESULTS"
+	heap -sortBySize "$1" 2>&1 | sed -n '/^All zones: .*bytes)/p; /COUNT *BYTES/,$p' | head -31 | sed 's/^/  hp| /' >>"$RESULTS"
 	leaks "$1" >"$HERE/build/leaks.txt" 2>&1
 	{ grep -E "leaks for" "$HERE/build/leaks.txt"; awk '/^Leak: / { t = $0; sub(/^.*zone: [^ ]+ +/, "", t); n[t]++ } END { for (k in n) print n[k], k }' "$HERE/build/leaks.txt" | sort -rn | head -20; } | sed 's/^/  lk| /' >>"$RESULTS"
 	[ -z "$STACKS" ] && return
@@ -587,6 +587,10 @@ changes_badge() {
 }
 app_pid() {
 	pgrep -x Lookout
+}
+# On a locked screen a new app does not finish launching, so it shows no window.
+screen_locked() {
+	ioreg -n Root -d1 -a | grep -A1 CGSSessionScreenIsLocked | grep -q true
 }
 front_window() {
 	osascript -e 'tell application "System Events"' -e 'set p to first process whose frontmost is true' -e 'if name of p is not "Lookout" then return ""' -e 'try' -e 'return name of window 1 of p' -e 'end try' -e 'return ""' -e 'end tell' 2>/dev/null
@@ -1249,7 +1253,7 @@ case "$ONLY" in m6 | m6-budget) ;; *)
 	echo "== M1 smoke checks"
 	check "the fixture is clean and Lookout is opened" 'clean_fixture; open $STACKS "$APP"'
 	check "the app is running" 'wait_until 10 "Lookout to start" "[ -n \"\$(app_pid)\" ]"'
-	check "the Projects window opened" 'lk_wait Projects 20'
+	check "the Projects window opened" 'lk_wait Projects 20 || { says "screen locked" "$(screen_locked && echo yes || echo no)"; false; }'
 	if check "the fixture window opened" '{ lk_windows | grep -qxF "$FW" || lk_open_project "$FIX"; } && lk_wait "$FW" 10'; then
 		if check "the fixture container is running" 'start_container "$FW" && running "$FW"'; then
 			FIX_UP=true
