@@ -472,3 +472,22 @@ The heap fell at every gate, the same in both runs: M4 32.56 → 32.18 MB, one w
 Full run 72 (all steps, this change): 348 passed, no FAIL.
 
 Total change against the v2 baseline (73 / 43 / 65): about 49 / 26 / 40.5 MB (medians of 2 runs), that is −33% / −40% / −38%.
+
+Run 73 (a third memory run of this change): 53 / 31 / 41 MB, heap 32.18 / 20.05 / 28.69 MB, the same heap as runs 70 and 71. The memory step now also logs the live windows by class (`wn|` lines in `build/results.txt`, from the saved `build/heap.txt`). They show the closed Projects window is freed: no `LookoutProjectsWindow` is left at any gate. The about 2 MB charged to it is one-time framework setup paid by the first window, not a leak.
+
+### 27. Buttons drawn as capsules instead of glass bezels (kept)
+
+Cause: on macOS 26 a glass-bezel `NSButton` is drawn by a SwiftUI hosting view, so each one keeps its own SwiftUI graph (run 69; see [Apple forum 807274](https://developer.apple.com/forums/thread/807274), where the button shows as `_NSCoreHostingView<AppKitButton>`).
+
+Change: `glass_button` makes a borderless button and draws the capsule on its own layer: white at 14% with a white 18% border, 18 pt radius; Primary (Start) is filled blue and keeps its white title. Text buttons get 32 pt more width, as the bezel's padding. Buttons inside a glass icon group stay without a capsule, on the group's glass. The look changes slightly: the capsule is a drawn shape, not glass. A new check, "Start is a blue button", reads the Start button's color on screen.
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| 74 | 50 MB | 24 MB | 40 MB |
+| 75 | 50 MB | 24 MB | 40 MB |
+
+Heap, the same in both runs: M4 32.18 → 32.04 MB, one window 20.05 → 19.39 MB, budget 5 28.69 → 29.27 MB. The budget 5 heap rose in large non-object blocks (fewer blocks, larger in all), but its footprint did not rise (40 MB against 40–41 MB). One window fell 2 MB or more in footprint (24 against 26–31 MB). Run 74 paused on the burst check (memory only).
+
+Full run 76 (all steps, this change): 349 passed, no FAIL.
+
+Total change against the v2 baseline (73 / 43 / 65): about 50 / 24 / 40 MB (medians of 2 runs), that is −32% / −44% / −38%.

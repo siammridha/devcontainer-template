@@ -9,10 +9,10 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityRadioButtonRole, NSBackingStoreType, NSButton, NSControl,
     NSControlSize, NSFloatingWindowLevel, NSFont, NSFontWeightBold, NSFontWeightSemibold,
-    NSImageScaling, NSImageView, NSLayoutYAxisAnchor, NSMenuItem,
-    NSNormalWindowLevel, NSPasteboard, NSPasteboardTypeString, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSScreen, NSTableView, NSTextField, NSTitlebarSeparatorStyle, NSView,
-    NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSImageScaling, NSImageView, NSLayoutYAxisAnchor, NSMenuItem, NSNormalWindowLevel,
+    NSPasteboard, NSPasteboardTypeString, NSProgressIndicator, NSProgressIndicatorStyle, NSScreen,
+    NSTableView, NSTextField, NSTitlebarSeparatorStyle, NSView, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_foundation::{
     NSFileManager, NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL,
@@ -46,8 +46,9 @@ use lookout::toast::commits;
 
 use super::style::{
     ACC, AMBER, BADGE_DARK, BADGE_GRAY, BADGE_GREEN_INK, Badge, DIM, FlatButton, GRAY, GREEN, INK,
-    Icon, Kind, Panel, RED, SegmentMark, StatusDot, WIN, add, at_most, eq, fill, fill_width, glass, height_of,
-    hex, icon_image, line, panel, pressed_row, selection_mark, shrinks, size, slide, status_dot, symbol_view, text,
+    Icon, Kind, Panel, RED, SegmentMark, StatusDot, WIN, add, at_most, eq, fill, fill_width, glass,
+    height_of, hex, icon_image, line, panel, pressed_row, selection_mark, shrinks, size, slide,
+    status_dot, symbol_view, text,
 };
 use super::toast::{Toaster, Tone};
 use super::toolbar::{Bar, Look, TaskLook, TaskStatus};

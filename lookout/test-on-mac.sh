@@ -135,7 +135,10 @@ mem_mb() {
 mem_detail() {
 	footprint "$1" 2>&1 | sed -n '/Dirty/,/TOTAL/p' | sed 's/^/  fp| /' >>"$RESULTS"
 	vmmap --summary "$1" 2>&1 | sed -n '/^REGION TYPE/,/^TOTAL, minus/p; /^MALLOC ZONE/,/^TOTAL/p' | sed 's/^/  vm| /' >>"$RESULTS"
-	heap -sortBySize "$1" 2>&1 | sed -n '/^All zones: .*bytes)/p; /COUNT *BYTES/,$p' | head -31 | sed 's/^/  hp| /' >>"$RESULTS"
+	heap -sortBySize "$1" >"$HERE/build/heap.txt" 2>&1
+	sed -n '/^All zones: .*bytes)/p; /COUNT *BYTES/,$p' "$HERE/build/heap.txt" | head -31 | sed 's/^/  hp| /' >>"$RESULTS"
+	# Live windows by class, so a closed window that is never freed shows.
+	grep -E ' (Lookout[A-Za-z]*|NSWindow|NSThemeFrame|NSScrollView) ' "$HERE/build/heap.txt" | sed 's/^/  wn| /' >>"$RESULTS"
 	leaks "$1" >"$HERE/build/leaks.txt" 2>&1
 	{ grep -E "leaks for" "$HERE/build/leaks.txt"; awk '/^Leak: / { t = $0; sub(/^.*zone: [^ ]+ +/, "", t); n[t]++ } END { for (k in n) print n[k], k }' "$HERE/build/leaks.txt" | sort -rn | head -20; } | sed 's/^/  lk| /' >>"$RESULTS"
 	[ -z "$STACKS" ] && return
@@ -1328,6 +1331,7 @@ elif [ -z "$ONLY" ]; then
 	for t in claude server ticker check; do
 		check "Terminal lists $t, stopped, with Start" 'wait_until 15 "$t, stopped" "[ \"\$(row_state \"\$FW\" task \"\$t\")\" = stopped ]" && ! has_session "$t" && lk_find "$FW" AXButton "terminal.task.$t.start" | grep -q .'
 	done
+	check "Start is a blue button" 'lk_front "$FW"; r=$(lk_rect "$FW" AXButton terminal.task.ticker.start); says rect "$r"; has_color "$r" 0a84ff'
 	check "ticker shows its command" 'lk_has "$FW" "while true; do date; sleep 5; done"'
 	check "a note is under the list" 'lk_has "$FW" "Tasks and terminals keep running in the background."'
 	check "ticker turns detached when started" '{ [ -z "$(lk_find "$FW" AXButton terminal.task.ticker.start)" ] || lk_press "$FW" terminal.task.ticker.start; } && wait_until 15 "ticker to run" "has_session ticker && [ \"\$(row_state \"\$FW\" task ticker)\" = detached ]"'
