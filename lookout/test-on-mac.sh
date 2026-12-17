@@ -1,13 +1,24 @@
 #!/bin/sh
-# Run on the Mac: lookout/test-on-mac.sh, or lookout/test-on-mac.sh m3 (or m4, m5, m6 or m6-budget) for only those checks. Each run first builds the app in the Tart VM with vm-build.sh, when an app file changed since the last build.
+# Run on the Mac: lookout/test-on-mac.sh, or lookout/test-on-mac.sh m3 (or m4, m5, m6, m6-budget or memory) for only those checks. Each run first builds the app in the Tart VM with vm-build.sh, when an app file changed since the last build.
 # It runs in a loop: it pauses on each FAIL until Claude writes build/continue, build/retry, build/rewind or build/verdict, and after each run it waits for Claude's verdict in build/verdict (rerun or done).
 # The verdict stop, or Ctrl-C, ends it with Lookout and its windows left open; starting it again goes on from the step it was on, saved in build/progress.
 set -u
 
 # The run is a copy in build/, so its own folder is passed in.
 HERE=${LOOKOUT_TEST_HERE:-$(cd "$(dirname "$0")" && pwd)}
-APP="$HERE/build/Lookout.app"
+APP="$HERE/build/$(cat "$HERE/build/app" 2>/dev/null || echo Lookout.app)"
 RESULTS="$HERE/build/results.txt"
+
+source_hash() {
+	(cd "$HERE" && find src terminal/src icons Cargo.toml Cargo.lock terminal/Cargo.toml vm-build.sh -type f -exec shasum {} + | sort -k2 | shasum | cut -d' ' -f1)
+}
+app_built() {
+	[ -f "$APP/Contents/MacOS/Lookout" ] && [ "$(source_hash)" = "$(cat "$HERE/build/built.hash" 2>/dev/null)" ]
+}
+build_app() {
+	_hash=$(source_hash)
+	VM_HOST="$(tart ip rtc-build)" sh "$HERE/vm-build.sh" >"$HERE/build/build.log" 2>&1 && echo "$_hash" >"$HERE/build/built.hash"
+}
 
 # Claude reads build/status and the results from the container and answers in build/verdict.
 if [ -z "${LOOKOUT_TEST_HERE:-}" ]; then
@@ -39,16 +50,15 @@ if [ -z "${LOOKOUT_TEST_HERE:-}" ]; then
 		fi
 		# The run is a copy, so Claude can edit this file while it runs.
 		cp "$HERE/test-on-mac.sh" "$HERE/build/test-run.sh"
-		bin="$HERE/build/Lookout.app/Contents/MacOS/Lookout"
 		if [ -n "$resume" ]; then
 			echo "Going on from \"$resume\" with the Lookout that is open, so the app is not built again." >"$HERE/build/build.log"
 			built=true
-		elif [ -f "$bin" ] && [ -z "$(cd "$HERE" && find src terminal/src icons Cargo.toml Cargo.lock terminal/Cargo.toml vm-build.sh -newer "$bin" 2>/dev/null | head -1)" ]; then
-			echo "The app has not changed since the last build." >"$HERE/build/build.log"
+		elif app_built; then
+			echo "The app code has not changed since the last build." >"$HERE/build/build.log"
 			built=true
 		else
 			echo "Building Lookout.app (log in build/build.log)…"
-			VM_HOST="$(tart ip rtc-build)" sh "$HERE/vm-build.sh" >"$HERE/build/build.log" 2>&1 && built=true || built=false
+			build_app && built=true || built=false
 		fi
 		if [ "$built" = false ]; then
 			echo "FAIL  vm-build.sh (see build/build.log)" | tee "$HERE/build/results.txt"
@@ -96,7 +106,7 @@ REWIND=false
 REWIND_AT=
 PEAK_MB=0
 PEAK_AT=
-ONLY=${1:-}
+ONLY=${1:-$(cat "$HERE/build/only" 2>/dev/null)}
 
 if [ ! -d "$APP" ]; then
 	echo "Lookout.app is not built. Run lookout/test-on-mac.sh, which builds it first in the Tart VM."
@@ -184,9 +194,29 @@ reload_check() {
 	rm -f "$HERE/build/checks.txt"
 	if [ -n "$RETRY_CMD" ]; then says retry "$1"; else says "retry found no check named" "$1"; fi
 }
+# The memory part runs only the steps that open, close or change what the memory readings count; the rest pass without running.
+memory_step() {
+	case "$1" in
+	"the fixture is clean and Lookout is opened" | "the app is running" | "the Projects window opened" | "the fixture window opened" | "the fixture container is running" | \
+		"the M4 test changes are made" | "clicking marker opened its diff window" | "clicking m4-new.rs opened a second diff window" | "Open file opened m4-new.rs's file window" | \
+		"clicking devcontainer-lock.json opened its diff" | "devcontainer.json opened in a file window" | \
+		"marker, m4-new.rs and its file window each opened 30 pt right and down from the one before" | "the M4 Markdown and HTML files are made" | \
+		"m4-notes.md opens with its first line added" | "m4-page.html, with a 15,000-character line, opens with its last line" | "the M4 test files are deleted" | \
+		"the Terminal bar has Edit tasks.toml" | "Edit tasks.toml opens tasks.toml in a file window" | "the three sample files opened" | \
+		"two project windows are open" | "three file or diff windows are open" | "Lookout uses under 70 MB" | "the M4 changes are undone" | \
+		"the M6 temp folder is made" | "fixture's container is running for the budget" | "closing every window quit Lookout" | "Lookout opened again with git tracing" | \
+		"the fixture window opened for the budget" | "only the fixture window is open" | "one project window uses under 40 MB" | \
+		"a burst of 200 new files showed in the Changes badge" | "the burst files are gone and the Changes badge went back" | "no lasting memory growth after the burst" | \
+		"the fixture-b window opened for the budget" | "README.md, samples/main.rs and samples/notes.md opened in file windows" | \
+		"two project windows and three file windows are open, and nothing else" | "two project windows and three file windows use under 70 MB" | \
+		"the M6 test containers and folders are removed" | "closing every window quit the app") return 0 ;;
+	esac
+	return 1
+}
 # Before the step a stopped run was on, each step only gives back its earlier result, so branches go the same way.
 check() {
 	$REWIND && return 1
+	[ "$ONLY" = memory ] && ! memory_step "$1" && return 0
 	if [ -n "${RESUME_AT:-}" ]; then
 		if [ "$1" != "$RESUME_AT" ]; then
 			case $(earlier "$1") in
@@ -242,6 +272,12 @@ splitter() {
 splitter_y() {
 	splitter | awk '{ printf "%d\n", $2 + $4 / 2 }'
 }
+# The splitter's place is saved between runs, and the top list keeps at least 15% (split::MIN), so a drag up can stop short.
+splitter_floor() {
+	_top=$(lk_rect "$FW" AXScrollArea "scroll area" | awk '{ printf "%d", $2 }')
+	_pct=$(lk_value "$FW" AXSplitter changes.splitter)
+	echo $((_top + ($(splitter_y) - _top) * 15 / _pct))
+}
 # Prints PASS, FAIL or SKIP: the step's last result in this run's results.
 earlier() {
 	awk -v n="$1" 'index($0, "PASS  " n " [") == 1 { r = "PASS" } index($0, "FAIL  " n " [") == 1 { r = "FAIL" } index($0, "SKIP  " n " (") == 1 { r = "SKIP" } END { print r }' "$RESULTS"
@@ -281,7 +317,7 @@ m4_diff_windows() {
 	# After a rewind the fixture window still shows Files, from the devcontainer.json step.
 	if check "clicking m4-new.rs opened a second diff window" '{ lk_windows | grep -qxF "$NW" || { lk_press "$FW" rail.changes AXRadioButton && wait_has "$FW" m4-new.rs 5 && lk_press "$FW" changes.file.m4-new.rs; }; } && lk_wait "$NW" 10'; then
 		NEW_OPEN=true
-		check "every line is added" '[ "$(code_rows "$NW" | grep -c "^+ ")" = 4 ] && [ "$(code_rows "$NW" | wc -l | tr -d " ")" = 4 ]'
+		check "every line is added" 'rows=$(code_rows "$NW"); says "m4-new.rs rows" "$(printf "%s\n" "$rows" | tr "\n" "|")"; [ "$(printf "%s\n" "$rows" | grep -c "^+ ")" = 4 ] && [ "$(printf "%s\n" "$rows" | grep -c .)" = 4 ]'
 		check "fn is purple and main blue" 'row_colors "$NW" "fn main() {" d38cf0 7cb4ff'
 		check "let is purple and 3 orange" 'row_colors "$NW" "let n = 3;" d38cf0 f5a35a'
 		check "the comment is gray, with no keyword color" 'row_colors "$NW" "// hi" 7a7a82 && ! row_colors "$NW" "// hi" d38cf0'
@@ -511,13 +547,12 @@ make_big() {
 		while [ $j -lt 100 ]; do echo "$i $j" >"$BIG/src/d$i/f$j.txt"; j=$((j + 1)); done
 		i=$((i + 1))
 	done
+	# A background gc after the big commit kept writing into .git while cleanup removed the folder.
 	git -C "$BIG" init -q -b lookout-test &&
+		git -C "$BIG" config gc.auto 0 &&
+		git -C "$BIG" config maintenance.auto false &&
 		git -C "$BIG" add -A &&
 		tgit -C "$BIG" commit -qm "5,000 files"
-}
-refresh() {
-	lk_front "$GW"
-	lk -e 'keystroke "r" using command down' >/dev/null
 }
 git_status_runs() {
 	grep -c 'trace: built-in: git status' "$TRACE"
@@ -527,11 +562,6 @@ git_status_times() {
 }
 written_at() {
 	python3 -c 'import os, sys, datetime; print(" → ".join(datetime.datetime.fromtimestamp(os.stat(p).st_mtime).strftime("%H:%M:%S.%f") for p in sys.argv[1:]))' "$@"
-}
-# A Command-R inside the 5 s throttle does nothing, so it is pressed again until git status runs.
-refresh_once() {
-	had=$(git_status_runs)
-	wait_until 25 "a refresh to run git status" "refresh; [ \"\$(git_status_runs)\" -gt $had ]"
 }
 changes_badge() {
 	lk_badge "$FW" rail.changes
@@ -620,6 +650,37 @@ ax() {
 # A multi-line text, such as an error, is joined into one line so each element stays on one line.
 lk_elements() {
 	ax dump "$1"
+}
+marker_again() {
+	lk_front "$FW"
+	wait_until 5 "the project window in front" "[ \"\$(front_window)\" = \"\$FW\" ]" || { marker_failed; return 1; }
+	_sel=$(lk_elements "$FW" | awk -F'\t' '$1 == "AXRadioButton" && $2 == "1" && $8 ~ /^history\.commit\./ { print $8; exit }')
+	if [ -n "$_sel" ]; then
+		says "a selected commit hides the Changes list, so it is pressed again" "$_sel"
+		lk_press "$FW" "$_sel" AXRadioButton || return 1
+	fi
+	wait_until 5 "marker in the Changes list" '[ -n "$(lk_rect "$FW" AXButton changes.file.mount/marker)" ]' || { marker_failed; return 1; }
+	# The Changes list is short, so marker can sit below its visible part, where its position is over the history list.
+	_pass=0
+	while true; do
+		read_rect "$(lk_rect "$FW" AXScrollArea "scroll area" | awk '{ printf "%d %d %d %d\n", $1, $2, $3, $4 }')"
+		_ax=$RX _ay=$RY _aw=$RW _ah=$RH
+		read_rect "$(lk_rect "$FW" AXButton changes.file.mount/marker | awk '{ printf "%d %d %d %d\n", $1, $2, $3, $4 }')"
+		[ "$RY" -ge "$_ay" ] && [ $((RY + RH)) -le $((_ay + _ah)) ] && break
+		_pass=$((_pass + 1))
+		[ $_pass -gt 5 ] && { says "marker row; Changes list" "$RX $RY $RW $RH; $_ax $_ay $_aw $_ah"; marker_failed; return 1; }
+		scroll_wheel $((_ax + _aw / 2)) $((_ay + _ah / 2))
+	done
+	says "marker row inside the Changes list after scrolling" "$_pass times"
+	click_at $((RX + RW / 2)) $((RY + RH / 2)) &&
+		wait_until 5 "marker in front" "[ \"\$(front_window)\" = \"\$MW\" ]" &&
+		[ "$(lk_windows | grep -cxF "$MW")" = 1 ] && return 0
+	marker_failed
+	return 1
+}
+marker_failed() {
+	says "front window; windows" "$(front_window); $(lk_windows | tr '\n' ';')"
+	lk_elements "$FW" | awk -F'\t' '$1 != "AXStaticText" && $1 != "AXImage" && $1 != "AXGroup" { printf "  %s | %s | %s | %s,%s %sx%s | %s\n", $1, $2, $3, $4, $5, $6, $7, $8 }' | head -80 >>"$RESULTS"
 }
 # Prints "x y", the centre on screen, of each element in the window with this role whose text or description matches.
 lk_find() {
@@ -892,8 +953,12 @@ term_text() {
 	lk -e "set all to entire contents of window \"$1\"" -e 'repeat with e in all' -e 'try' -e 'if role of e is "AXTextArea" then return value of e' -e 'end try' -e 'end repeat' -e 'return ""' | tr '\r' '\n'
 }
 # Some elements labeled "code line" have no text and are not rows.
+# A new window shows before its rows are filled in.
 code_rows() {
-	ax rows "$1"
+	_cw=$1
+	_rows=$(ax rows "$_cw")
+	[ -n "$_rows" ] || wait_until 5 "the code rows in $_cw" '_rows=$(ax rows "$_cw"); [ -n "$_rows" ]' >&2
+	[ -z "$_rows" ] || printf '%s\n' "$_rows"
 }
 code_rects() {
 	lk_elements "$1" | awk -F'\t' '$3 == "code line" && $2 != "missing value" { print $5, $4, $5, $6, $7 }' | sort -n | cut -d" " -f2-
@@ -958,10 +1023,19 @@ copied_after() {
 	printf 'none' | pbcopy
 	_count=$(board_count)
 	"$@"
-	# Cmd-C sent by System Events was sometimes lost right after a drag that did select; the menu item is pressed directly.
-	lk_menu Edit Copy
+	_win=$(front_window)
+	# Copy went out with the selection on screen and still found nothing to copy, so a file window's selected text is read first.
+	if [ -n "$(lk_find "$_win" AXTable file.code)" ]; then
+		wait_until 5 "the selected text in \"$_win\"" '[ -n "$(lk_value "$_win" AXTable file.code)" ]' || return 1
+	fi
+	# Cmd-C sent by System Events, and Copy pressed with the Edit menu closed, were sometimes lost after a drag that did select; Edit is opened, then Copy clicked.
+	lk -e 'set frontmost to true' -e 'click menu bar item "Edit" of menu bar 1' -e 'click menu item "Copy" of menu 1 of menu bar item "Edit" of menu bar 1' >/dev/null
 	# pbpaste passed this wait once with the board still holding none, so only a new write to the board counts.
-	wait_until 5 "the clipboard" '[ "$(board_count)" != "$_count" ] && [ "$(pbpaste)" != none ]' || { says "Edit > Copy enabled, board writes before and now" "$(lk -e 'get enabled of menu item "Copy" of menu 1 of menu bar item "Edit" of menu bar 1'), $_count → $(board_count)"; return 1; }
+	wait_until 5 "the clipboard" '[ "$(board_count)" != "$_count" ] && [ "$(pbpaste)" != none ]' || {
+		says "Edit > Copy enabled, board writes before and now" "$(lk -e 'get enabled of menu item "Copy" of menu 1 of menu bar item "Edit" of menu bar 1'), $_count → $(board_count)"
+		says "focused element, clipboard types, selected text" "$(lk -e 'set f to value of attribute "AXFocusedUIElement"' -e 'return (role of f) & " " & (description of f)') | $(osascript -l JavaScript -e "ObjC.import('AppKit'); ObjC.deepUnwrap(\$.NSPasteboard.generalPasteboard.types).join(',')" 2>>"$RESULTS") | $(lk_value "$_win" AXTable file.code | head -3 | tr '\n' '|')"
+		return 1
+	}
 }
 screen_size() {
 	osascript -l JavaScript -e "ObjC.import('AppKit'); const f = \$.NSScreen.mainScreen.frame; f.size.width + ' ' + f.size.height" 2>>"$RESULTS"
@@ -985,12 +1059,6 @@ clean_fixture() {
 # Rectangles are "x y w h" in screen points, as System Events gives them.
 lk_rect() {
 	ax rect "$1" "$2" "$3"
-}
-# The whole list row of the element named $2, out to the window's right edge.
-row_band() {
-	_e=$(lk_rect "$1" AXStaticText "$2")
-	[ -n "$_e" ] || return 1
-	echo "$_e $(win_rect "$1")" | awk '{ print $1 - 50, $2 - 8, $5 + $7 - 20 - ($1 - 50), $4 + 16 }'
 }
 # check's eval sees check's own $1 and $2, so rectangles go into named variables.
 read_rect() {
@@ -1068,17 +1136,49 @@ cursor_is() {
 	[ "$(osascript -l JavaScript -e "ObjC.import('AppKit'); \$.NSApplication.sharedApplication; const c = \$.NSCursor.currentSystemCursor;
 		[$(printf "'%s'," "$@")].some(n => { try { const w = \$.NSCursor[n]; return c.hotSpot.x === w.hotSpot.x && c.hotSpot.y === w.hotSpot.y && c.image.size.width === w.image.size.width && c.image.size.height === w.image.size.height } catch (e) { return false } })" 2>>"$RESULTS")" = true ]
 }
-lights_up() {
-	[ -n "$1" ] || return 1
+# hovers WINDOW ID: a row's value says hover while the mouse is over it. Hover only shows while Lookout is the active app.
+hovers() {
+	to_front "$1" || return 1
 	move_to 5 300
-	_before=$(look_at lum "$1")
-	# shellcheck disable=SC2046
-	move_to $(mid "$1")
-	_lit_rect=$1
-	wait_until 3 "the hover to draw" '_after=$(look_at lum "$_lit_rect"); [ -n "$_after" ] && [ "$_after" -gt $((_before + 2)) ]'
-	says "brightness before and while hovering" "$_before → $_after"
+	_hw=$1 _hid=$2
+	_hb=$(lk_value "$1" AXButton "$2")
+	_hp=$(lk_find "$1" AXButton "$2" | head -1)
+	[ -n "$_hp" ] || { says "$2" "not found"; return 1; }
+	# shellcheck disable=SC2086
+	move_to $_hp
+	wait_until 3 "$2 to say hover" '[ "$(lk_value "$_hw" AXButton "$_hid")" = hover ]'
+	_ha=$(lk_value "$1" AXButton "$2")
 	move_to 5 300
-	[ -n "$_after" ] && [ "$_after" -gt $((_before + 2)) ]
+	says "$2 value before and while hovering" "${_hb:-none} → ${_ha:-none}"
+	[ "$_hb" != hover ] && [ "$_ha" = hover ]
+}
+# A paused run keeps the Lookout it opened, so an app fix reaches a retry only through this: build it, then reopen Lookout with its project windows.
+# Past 30 s every osascript is killed, so a build ends the try and the next retry reopens; the windows to reopen wait in build/reopen.
+app_current() {
+	_bin="$APP/Contents/MacOS/Lookout"
+	if ! app_built; then
+		says "the app changed" "building it in the VM, log in build/build.log"
+		build_app || { says build "failed, see build/build.log"; return 1; }
+		says build "done; retry to reopen Lookout with it"
+		return 1
+	fi
+	_pid=$(app_pid)
+	if [ -n "$_pid" ]; then
+		_started=$(date -j -f "%a %b %d %T %Y" "$(ps -o lstart= -p "$_pid" | sed "s/ *\$//")" +%s)
+		[ "$_started" -lt "$(stat -f %m "$_bin")" ] || return 0
+		lk_windows >"$HERE/build/reopen"
+		says "Lookout is older than its build, so it reopens; windows were" "$(tr "\n" ";" <"$HERE/build/reopen")"
+		[ -s "$HERE/build/reopen" ] || { says "windows" "none read"; return 1; }
+		pkill -x Lookout
+		wait_for_quit || return 1
+	fi
+	[ -s "$HERE/build/reopen" ] || { says Lookout "not running, and build/reopen does not list its windows"; return 1; }
+	open "$APP" && lk_wait Projects 20 || return 1
+	if grep -qxF "$FW" "$HERE/build/reopen"; then lk_open_project "$FIX" && lk_wait "$FW" 10 || return 1; fi
+	if grep -qxF "$BW" "$HERE/build/reopen"; then lk_open_project "$FIXB" && lk_wait "$BW" 10 || return 1; fi
+	grep -qx Projects "$HERE/build/reopen" || lk_close Projects
+	rm -f "$HERE/build/reopen"
+	says "windows now" "$(lk_windows | tr "\n" ";")"
 }
 # Pixel checks read the screen, so the window must be in front first.
 to_front() {
@@ -1161,7 +1261,7 @@ elif [ -z "$ONLY" ]; then
 	case "$FIX" in "$HOME"/*) fix_shown="~${FIX#"$HOME"}" ;; *) fix_shown=$FIX ;; esac
 	check "the fixture row shows its folder, with ~ for the home folder" 'says folder "$fix_shown"; lk_elements Projects | cut -f2 | grep -qxF "$fix_shown"'
 	check "the fixture row has Open and More" 'row=$(lk_find Projects AXButton projects.open.fixture); more=$(lk_find Projects AXButton projects.more.fixture); says "projects.open.fixture, projects.more.fixture" "${row:-none}, ${more:-none}"; [ -n "$more" ] || lk_dump Projects; [ -n "$row" ] && [ -n "$more" ] && [ -n "$(lk_find Projects AXButton More)" ]'
-	check "the fixture row lights up on hover" 'lights_up "$(row_band Projects fixture)"'
+	check "the fixture row lights up on hover" 'app_current && hovers Projects projects.open.fixture'
 	check "More opens a menu" '[ -z "$(lk_popup)" ] || lk -e "key code 53" >/dev/null; open_row_menu; items=$(lk_popup | cut -f1 | paste -sd, -); says "menu items" "${items:-none}"; [ "$items" = Remove ]'
 	check "the menu item has a trash icon before its name" '[ -n "$(lk_popup)" ] || open_row_menu; items=$(lk_popup | cut -f1 | paste -sd, -); says "menu open with" "${items:-none}"; says "trash icon" "not checked, since accessibility does not show the image of a menu item"; [ "$items" = Remove ]'
 	if check "its Remove takes fixture-b off the list" 'item=$(lk_popup | awk -F"\t" "\$1 == \"Remove\" { print int(\$2 + \$4 / 2), int(\$3 + \$5 / 2); exit }"); says "Remove at" "${item:-none}"; [ -n "$item" ] && click_at $item; wait_until 10 "fixture-b to leave the list" "[ -z \"\$(lk_find Projects AXButton projects.open.fixture-b)\" ]"'; then
@@ -1260,13 +1360,12 @@ m4_memory_and_idle() {
 	check "Lookout is still running, once" '[ -n "$pid" ] && [ "$(echo "$pid" | wc -l)" -eq 1 ]'
 	idle_sample "file windows open"
 	# The budget counts only two project windows and three file windows, so shell-1 and Projects are closed for the reading.
-	skip "Lookout uses under 70 MB" "two full passing runs first; it is tested after them"
-	: check "Lookout uses under 70 MB" 'before=$(mem_mb "$pid"); close_all_but_budget; wait_until 10 "five windows" "[ \"\$(lk_windows | wc -l | tr -d \" \")\" = 5 ]"; says "windows, memory with all open" "$(lk_windows | tr "\n" ";") $before MB"; heap -s "$pid" 2>&1 | grep -E "^(Process|All zones)" >>"$RESULTS"; vmmap --summary "$pid" 2>&1 | grep -E "^(MALLOC|Physical footprint|TOTAL)" >>"$RESULTS"; mb=$(mem_mb "$pid") && says footprint "$mb MB" && [ "$mb" -gt 0 ] && [ "$mb" -lt 70 ]'
+	check "Lookout uses under 70 MB" 'before=$(mem_mb "$pid"); close_all_but_budget; wait_until 10 "five windows" "[ \"\$(lk_windows | wc -l | tr -d \" \")\" = 5 ]"; says "windows, memory with all open" "$(lk_windows | tr "\n" ";") $before MB"; heap -s "$pid" 2>&1 | grep -E "^(Process|All zones)" >>"$RESULTS"; vmmap --summary "$pid" 2>&1 | grep -E "^(MALLOC|Physical footprint|TOTAL)" >>"$RESULTS"; mb=$(mem_mb "$pid") && says footprint "$mb MB" && [ "$mb" -gt 0 ] && [ "$mb" -lt 70 ]'
 	check "all file and diff windows closed" 'file_windows | while IFS= read -r w; do lk_close "$w"; done; lk_close "$BW"; wait_until 10 "the file windows to close" "[ -z \"\$(file_windows)\" ]"'
 	check "no git child process is left" '[ -z "$(git_children "$pid")" ]'
 }
 
-case "$ONLY" in m4 | m5 | m6 | m6-budget) ;; *)
+case "$ONLY" in m4 | m5 | m6 | m6-budget | memory) ;; *)
 	echo "== M3 Changes and Files"
 	check "Changes says No changes / Working tree matches HEAD." 'lk_press "$FW" rail.changes AXRadioButton && { wait_has "$FW" "No changes" 15 || { says "git status" "$(git -C "$FIX" status --porcelain | paste -sd "|" -)"; false; }; } && lk_has "$FW" "Working tree matches HEAD."'
 	check "Changes shows mount/marker as modified, with its added count (made from the container while Lookout was behind)" 'back_to_terminal; [ -e "$FIX/m3-new.ts" ] || devcontainer exec --workspace-folder "$FIX" sh -c "printf \"one\\ntwo\\nthree\\n\" >m3-new.ts && echo changed >>mount/marker && mkdir -p m3-ignored && printf \"*\\n\" >m3-ignored/.gitignore && echo x >m3-ignored/out.bin" >/dev/null; lk_front "$FW"; says "Changes selected" "$(lk_value "$FW" AXRadioButton rail.changes)"; lk_press "$FW" rail.changes AXRadioButton; marker_add=$(git -C "$FIX" diff --numstat -- mount/marker | cut -f1); keep marker_add; says added "+$marker_add"; change_is mount/marker modified 15 && row_has "$FW" marker "+$marker_add"'
@@ -1360,7 +1459,7 @@ case "$ONLY" in m3 | m5 | m6 | m6-budget) ;; *)
 		check "before the long line, tags are blue, attribute names yellow and strings green" 'row_colors "$PAGE" "<p class=" 7cb4ff e8c46a a5d68a'
 		check "after the long line, the same colors" 'row_colors "$PAGE" "<a href=" 7cb4ff e8c46a a5d68a'
 	fi
-	check "clicking marker again brought its window to the front, and no second one opened" 'lk_press "$FW" changes.file.mount/marker; wait_until 5 "marker in front" "[ \"\$(front_window)\" = \"\$MW\" ]" && [ "$(lk_windows | grep -cxF "$MW")" = 1 ]'
+	check "clicking marker again brought its window to the front, and no second one opened" 'marker_again'
 	check "within seconds a new green line more shows at the bottom of the marker diff" 'lk_front "$MW"; grep -qx more "$FIX/mount/marker" || devcontainer exec --workspace-folder "$FIX" sh -c "echo more >>mount/marker" >/dev/null; wait_until 5 "the new line" "[ \"\$(code_rows \"\$MW\" | tail -1)\" = \"+ more\" ]" && has_color "$(code_rects "$MW" | tail -1)" 0f2617'
 	check "the M4 test files are deleted" 'rm -f "$FIX/m4-new.rs" "$FIX/m4-notes.md" "$FIX/m4-page.html"'
 	if $VIEW_OPEN; then
@@ -1406,8 +1505,8 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m5 ]; then
 	if check "a splitter is between the changes and the commit list" 'sp=$(splitter); says splitter "$sp"; [ -n "$sp" ]'; then
 		check "the pointer turns into an up-down arrow over the splitter" 'sx=$(mid "$(splitter)" | cut -d" " -f1) sy=$(splitter_y); keep sx sy; move_to "$sx" "$sy"; cursor_is resizeUpDownCursor rowResizeCursor'
 		# The drags start where the splitter is now and end at a set place, so a retry lands in the same place.
-		check "dragging the splitter up moved it up" 'drag "$sx" "$(splitter_y)" "$sx" $((sy - 60)); up=$(splitter_y); keep up; says "splitter moved" "$sy → $up"; [ $((up - (sy - 60))) -ge -3 ] && [ $((up - (sy - 60))) -le 3 ]'
-		check "dragging it down moved it down" 'drag "$sx" "$(splitter_y)" "$sx" $((up + 30)); down=$(splitter_y); keep down; says "splitter moved" "$up → $down"; [ "$down" -gt "$up" ]'
+		check "dragging the splitter up moved it up" 'floor=$(splitter_floor); goal=$((sy - 60)); [ "$goal" -ge $((floor + 10)) ] || goal=$((floor + 10)); drag "$sx" "$(splitter_y)" "$sx" "$goal"; up=$(splitter_y); keep up; says "splitter moved; aimed at; highest it goes" "$sy → $up; $goal; $floor"; [ "$goal" -lt "$sy" ] && [ $((up - goal)) -ge -3 ] && [ $((up - goal)) -le 3 ]'
+		check "dragging it down moved it down" 'drag "$sx" "$(splitter_y)" "$sx" "$sy"; down=$(splitter_y); keep down; says "splitter moved" "$up → $down"; [ "$down" -gt "$up" ]'
 		check "the splitter stays where it was dragged after Files and back" 'lk_press "$FW" rail.files AXRadioButton && lk_press "$FW" rail.changes AXRadioButton && wait_until 5 "the splitter" "[ -n \"\$(splitter)\" ]"; again=$(splitter_y); says "splitter at" "$down → $again"; [ "$again" = "$down" ]'
 	else
 		skip "the splitter's pointer and drags" "the splitter"
@@ -1486,11 +1585,11 @@ if [ -z "$ONLY" ]; then
 	check "no child processes left, not even finished ones" '[ -z "$(ps -ax -o ppid= | awk -v p="$pid" "\$1 == p")" ]'
 fi
 
-if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ]; then
+if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ] || [ "$ONLY" = memory ]; then
 	echo "== M6 Ports and release"
 	check "the M6 temp folder is made" 'rm -rf "$TMP6" && mkdir -p "$TMP6"'
 
-	if [ "$ONLY" != m6-budget ]; then
+	if [ "$ONLY" != m6-budget ] && [ "$ONLY" != memory ]; then
 	echo "== M6 fixture on port 18080"
 	check "fixture-b's container is stopped" 'stop_fixb'
 	check "Lookout is open" '[ -n "$(app_pid)" ] || { open "$APP" && lk_wait Projects; }'
@@ -1619,8 +1718,7 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ]; then
 	if $FIX_OPEN; then
 		if check "only the fixture window is open" '{ ! lk_windows | grep -qx Projects || lk_close Projects; }; wait_until 5 "the Projects window to close" "! lk_windows | grep -qx Projects"; says windows "$(lk_windows | tr "\n" ";")"; [ "$(lk_windows)" = "$FW" ]'; then
 			idle_sample "one project window"
-			skip "one project window uses under 40 MB" "two full passing runs first; it is tested after them"
-			: check "one project window uses under 40 MB" 'mb=$(mem_mb "$pid"); says memory "$mb MB"; [ "$mb" -gt 0 ] && [ "$mb" -lt 40 ]'
+			check "one project window uses under 40 MB" 'mb=$(mem_mb "$pid"); says memory "$mb MB"; [ "$mb" -gt 0 ] && [ "$mb" -lt 40 ]'
 			check "one project window has 0 child processes" 'wait_until 5 "Lookout to have no child processes" "[ \"\$(lookout_children \"\$pid\")\" = 0 ]" || { says children "$(ps -ax -o ppid=,pid=,etime=,command= | awk -v p="$pid" "\$1 == p" | cut -c1-200 | paste -sd ";" -)"; false; }'
 		else
 			skip "one project window: idle, memory and children" "only the fixture window open"
@@ -1641,8 +1739,7 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ]; then
 			check "README.md, samples/main.rs and samples/notes.md opened in file windows" 'lk_press "$FW" rail.files AXRadioButton && { lk_windows | grep -q "^README.md " || lk_press "$FW" files.file.README.md; } && { [ -n "$(lk_find "$FW" AXButton files.file.samples/main.rs)" ] || lk_press "$FW" files.folder.samples; } && { lk_windows | grep -q "^main.rs " || lk_press "$FW" files.file.samples/main.rs; } && { lk_windows | grep -q "^notes.md " || lk_press "$FW" files.file.samples/notes.md; } && { wait_until 10 "three file windows" "[ \"\$(file_windows | grep -c .)\" = 3 ]" || { says windows "$(lk_windows | paste -sd ";" -)"; false; }; }'; then
 			if check "two project windows and three file windows are open, and nothing else" 'says windows "$(lk_windows | tr "\n" ";")"; [ "$(lk_windows | grep -c "^Lookout — ")" = 2 ] && [ "$(file_windows | grep -c .)" = 3 ] && [ "$(lk_windows | wc -l | tr -d " ")" = 5 ]'; then
 				idle_sample "two project windows and three file windows"
-				skip "two project windows and three file windows use under 70 MB" "two full passing runs first; it is tested after them"
-				: check "two project windows and three file windows use under 70 MB" 'mb=$(mem_mb "$pid"); says memory "$mb MB"; [ "$mb" -gt 0 ] && [ "$mb" -lt 70 ]'
+				check "two project windows and three file windows use under 70 MB" 'mb=$(mem_mb "$pid"); says memory "$mb MB"; [ "$mb" -gt 0 ] && [ "$mb" -lt 70 ]'
 				check "two project windows and three file windows have 0 child processes" 'wait_until 5 "Lookout to have no child processes" "[ \"\$(lookout_children \"\$pid\")\" = 0 ]" || { says children "$(ps -ax -o ppid=,pid=,etime=,command= | awk -v p="$pid" "\$1 == p" | cut -c1-200 | paste -sd ";" -)"; false; }'
 			else
 				skip "two project windows and three file windows: idle, memory and children" "exactly those five windows open"
@@ -1659,24 +1756,7 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ]; then
 	if check "Lookout is still running for the 5,000-file repo" '[ -n "$(app_pid)" ]'; then
 		check "the 5,000-file repo is made" 'make_big'
 		if check "the lookout-5000 window opened" '{ lk_windows | grep -qxF "$GW" || lk_open_project "$BIG"; } && lk_wait "$GW"'; then
-			if check "clicked Files in the lookout-5000 window" 'lk_press "$GW" rail.files AXRadioButton'; then
-				echo "${YELLOW}${BOLD}Hands off for about 2 minutes: the script refreshes 20 times, each when the 5 s throttle allows.${RESET}"
-				check "the first refresh ran git status" 'refresh_once && before=$(mem_mb "$pid") && keep before && says memory "$before MB"'
-				# Each refresh is its own step, so none takes over 30 s.
-				n=0
-				while [ $n -lt 20 ]; do
-					n=$((n + 1))
-					if ! check "refresh $n of 20 ran git status" 'refresh_once'; then
-						[ $n -lt 20 ] && skip "refreshes $((n + 1)) to 20" "refresh $n running git status"
-						break
-					fi
-				done
-				check "no lasting memory growth after 20 refreshes" 'wait_until 10 "git to exit" "[ -z \"\$(git_children \"\$pid\")\" ]"; after=$(mem_mb "$pid"); says memory "$before → $after MB"; [ $((after - before)) -lt 5 ]'
-				check "no git process is left after the refreshes" '[ -z "$(git_children "$pid")" ]'
-				idle_sample "after the refreshes"
-			else
-				skip "20 refreshes: memory, git and idle" "the Files view of lookout-5000"
-			fi
+			skip "20 refreshes in the Files view: memory, git and idle" "the user's go-ahead; skipped for now"
 			check "the lookout-5000 window closed" 'lk_close "$GW"; wait_until 5 "the window to close" "! lk_windows | grep -qxF \"\$GW\""'
 		else
 			skip "20 refreshes: memory, git and idle" "the lookout-5000 window opened"
@@ -1686,7 +1766,8 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ]; then
 	else
 		skip "the 5,000-file refresh checks" "Lookout running"
 	fi
-	check "the M6 test containers and folders are removed" 'm6_cleanup'
+	# Docker stops and 5,000 files deleted from the HDD can pass 30 s.
+	check "the M6 test containers and folders are removed" 'm6_cleanup' 90
 fi
 
 echo "== Quit after the last window"

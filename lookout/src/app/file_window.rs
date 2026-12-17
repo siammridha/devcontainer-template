@@ -9,8 +9,8 @@ use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSAttributedStringNSStringDrawing, NSBackingStoreType, NSBezierPath, NSControl,
-    NSControlTextEditingDelegate, NSCursor, NSEvent, NSEventMask, NSEventModifierFlags,
+    NSAccessibility, NSAttributedStringNSStringDrawing, NSBackingStoreType, NSBezierPath,
+    NSControl, NSControlTextEditingDelegate, NSCursor, NSEvent, NSEventMask, NSEventModifierFlags,
     NSEventTrackingRunLoopMode, NSEventType, NSFocusRingType, NSFont, NSFontAttributeName,
     NSFontManager, NSFontTraitMask, NSFontWeightBold, NSForegroundColorAttributeName,
     NSGlassEffectView, NSGraphicsContext, NSLayoutConstraint, NSPasteboard, NSPasteboardTypeString,
@@ -611,6 +611,12 @@ define_class!(
             }
         }
 
+        #[unsafe(method_id(accessibilityValue))]
+        fn accessibility_value(&self) -> Option<Retained<NSString>> {
+            let text = self.owner().and_then(|o| o.selected_text());
+            Some(NSString::from_str(text.as_deref().unwrap_or_default()))
+        }
+
         #[unsafe(method(selectAll:))]
         fn select_all(&self, _sender: Option<&AnyObject>) {
             if let Some(owner) = self.owner() {
@@ -958,6 +964,7 @@ impl FileWindow {
         empty.setHidden(true);
 
         let table = Retained::into_super(CodeTable::new(mtm));
+        table.setAccessibilityIdentifier(Some(ns_string!("file.code")));
         let column =
             NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), ns_string!("code"));
         table.addTableColumn(&column);
@@ -1303,15 +1310,19 @@ impl FileWindow {
         }
     }
 
-    fn copy_selection(&self) {
-        let Some((a, b)) = self.ivars().selection.get() else {
-            return;
-        };
+    fn selected_text(&self) -> Option<String> {
+        let (a, b) = self.ivars().selection.get()?;
         let lines: Vec<Option<String>> = (a.min(b).row..=a.max(b).row)
             .map_while(|row| self.row_line(row))
             .collect();
         let rows: Vec<Option<&str>> = lines.iter().map(Option::as_deref).collect();
-        let text = selection::selected(&rows, a, b);
+        Some(selection::selected(&rows, a, b))
+    }
+
+    fn copy_selection(&self) {
+        let Some(text) = self.selected_text() else {
+            return;
+        };
         let board = NSPasteboard::generalPasteboard();
         board.clearContents();
         board.setString_forType(&NSString::from_str(&text), unsafe {

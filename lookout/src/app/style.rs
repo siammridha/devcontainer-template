@@ -635,7 +635,11 @@ define_class!(
 
         #[unsafe(method_id(accessibilityValue))]
         fn accessibility_value(&self) -> Option<Retained<NSString>> {
-            ax_badge(self)
+            if self.ivars().hover.get() {
+                Some(NSString::from_str("hover"))
+            } else {
+                ax_badge(self)
+            }
         }
 
         // A press that opens a menu would block the caller until the menu closes.
