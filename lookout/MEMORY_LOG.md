@@ -345,3 +345,16 @@ Change: `FileCell` placed its labels in `setFrameSize:`, with no constraints.
 | 52 | 54 MB | 28 MB | 41 MB |
 
 The heap at the M4 gate stayed at 33.5–33.6 MB, as before. The table makes the row engines whether or not the row has constraints. Reverted.
+
+### 19. One glass container per window (reverted)
+
+Cause tested: each glass view had its own SwiftUI host. At one window the SwiftUI state behind glass is about 2.9 MB.
+
+Change: each window's content was put inside one `NSGlassEffectContainerView`, so its glass views could share one host.
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| 53 | 54 MB | 28 MB | 41 MB |
+| 54 | 53 MB | 31 MB | 41 MB |
+
+Glass containers at the M4 gate fell from 12 to 7, but the heap at one window fell only from 20.65 to 20.58 MB, and the M4 heap stayed at 33.7 MB. Reverted.
