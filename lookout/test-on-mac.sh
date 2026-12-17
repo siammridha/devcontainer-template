@@ -311,6 +311,19 @@ keep() {
 dock_rect() {
 	osascript -e 'tell application "System Events" to tell process "Dock" to tell UI element "Lookout" of list 1' -e 'set {x, y} to position' -e 'set {w, h} to size' -e 'return (x as text) & " " & y & " " & w & " " & h' -e 'end tell' 2>>"$RESULTS"
 }
+primary_size() {
+	osascript -l JavaScript -e "ObjC.import('AppKit'); const f = \$.NSScreen.screens.objectAtIndex(0).frame; f.size.width + ' ' + f.size.height" 2>>"$RESULTS"
+}
+dock_on_screen() {
+	r=$(dock_rect) && set -- $r $(primary_size) && [ "$1" -ge 0 ] && [ $(($1 + $3)) -le "$5" ] && [ "$2" -ge 0 ] && [ $(($2 + $4)) -le "$6" ]
+}
+# With more than one display the Dock stays on the display where the pointer last rested at the bottom edge.
+dock_on_main() {
+	dock_on_screen && return
+	set -- $(primary_size)
+	mouse "for (let t = 0; t < 10; t++) { ev(5, $1 / 2, $2 - 1); delay(0.1); }"
+	wait_until 5 "the Dock on the main display" dock_on_screen || { says "Dock icon rect, main display size" "$(dock_rect); $(primary_size)"; false; }
+}
 shortcut_of() {
 	lk -e "tell menu item \"$2\" of menu 1 of menu bar item \"$1\" of menu bar 1 to get {value of attribute \"AXMenuItemCmdChar\", value of attribute \"AXMenuItemCmdModifiers\"}"
 }
@@ -1279,7 +1292,7 @@ elif [ -z "$ONLY" ]; then
 	check "the Lookout menu has Change Project List Location…" 'lk_menu_items Lookout | grep -q "^Change Project List Location…|"'
 
 	echo "== M1 look"
-	check "the Dock icon is purple to pink" 'hues=$(look_at hues "$(dock_rect)"); says hues "$hues"; echo "$hues" | grep -Eq "purple|pink"'
+	check "the Dock icon is purple to pink" 'dock_on_main && hues=$(look_at hues "$(dock_rect)"); says hues "$hues"; echo "$hues" | grep -Eq "purple|pink"'
 	check "the Projects window has a dark gray title bar with a thin line under it" 'title_bar_ok Projects'
 	check "the Projects window shows the binoculars icon left of Lookout" 'to_front Projects && hues=$(look_at hues "$(left_of "$(lk_rect Projects AXStaticText Lookout)" 44)"); says hues "$hues"; echo "$hues" | grep -Eq "purple|pink"'
 	check "a thin line is under the Projects header" 'to_front Projects && [ -n "$(look_at rowlines "$(at "$(lk_rect Projects AXStaticText Lookout)" x "y + h" 80 40)")" ]'
