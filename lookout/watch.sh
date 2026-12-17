@@ -12,7 +12,7 @@ while true; do
 			echo "status: $s"
 			grep -E "^FAIL|^SKIP" "$HERE/build/results.txt" | tail -6
 			tail -10 "$HERE/build/results.txt"
-			cat "$HERE/TEST_FAIL_PROMPT.md"
+			cat "$HERE/MEMORY_PROMPT.md"
 			;;
 		esac
 	fi
