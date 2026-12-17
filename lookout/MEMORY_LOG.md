@@ -192,3 +192,42 @@ Run 21 (call stacks, this change) against run 19: `CA::CG::Queue` went to 0, IOA
 Full runs: run 24 paused on "Files view open: no idle wakeups" (8 wakeups in 10 s, 0.0% CPU). A `sample` of 10 s found every thread blocked. A retry of that check read the same old sample, so `idle_sample` now clears the sample after the wakeups check uses it, and a retry samples again; the fresh sample also read 8. To compare, a retry rebuilt the app without this change and reopened it: 0 wakeups, but the reopen did not bring back the shell-1 terminal window that was open before, and the rest of run 24 ran the old build. Run 25 (full, this change, shell-1 open) read 0 wakeups in the Files view and at every other idle step, so the 8 wakeups were a state of run 24, not of this change. Run 25's FAILs: "double-click selects a word" (it copied nothing; the retry passed with no change, and run 24 passed it) and the M4 gate in a full run (77 MB). 347 checks passed.
 
 Total change against the v2 baseline: M4 gate 73 → 62.5 MB, one window 43 → 37.5 MB, budget 5 65 → 49 MB (medians of 2 runs).
+
+### 8. No cached snapshot of the Dock icon (reverted)
+
+Cause: run 21's call stacks show two 512 × 512 bitmaps of 1 MB each from `setApplicationIconImage`: one is AppKit's own copy, and one is a snapshot (`NSCGImageSnapshotRep`) cached on Lookout's drawing-handler image.
+
+Change: `setCacheMode(NSImageCacheMode::Never)` on the Dock image.
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| 26 | 75 MB | 39 MB | 54 MB |
+
+CG Image at one window stayed at 2624 KB, the same as run 23, so the snapshot is still made. Reverted.
+
+The M4 gate's 75 MB is not from this change: live heap at the gate is 32.1 MB in both run 23 and run 26, but malloc kept 24.3 MB of freed blocks in its dirty pages in run 26, against 15.2 MB in run 23. Freed memory that malloc keeps is the main spread of the M4 gate.
+
+### 9. Hand freed malloc pages back after each background job (reverted)
+
+Change: `malloc_zone_pressure_relief(NULL, 0)` on the main queue after each `in_background` job is done.
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| 27 | 75 MB | 39 MB | 54 MB |
+
+Freed space in malloc's dirty pages at the gate stayed at 24.2 MB. The free space is spread across pages that still hold live blocks, so malloc has no whole free pages to hand back. Reverted.
+
+Why the pages hold live blocks, measured in the container with a counting allocator: highlighting `samples/page.html` (1,171 lines, 135 KB) makes 38,279 blocks and peaks 5.6 MB above what it keeps. arborium returns 32,780 spans, each with its own small string for the capture name, and Lookout frees them after painting. Right after, Lookout makes what it keeps: one block per line of spans (2,221 blocks) and one string per line of text (1,171), which land in the holes the spans left and keep those pages from being handed back.
+
+### 10. One list of spans and one text per file window (reverted)
+
+Change: a file window kept one `String` and one `Vec` of spans per line. It now keeps the whole text with each line's range, and every line's spans in one list with each line's end.
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| 28 | 74 MB | 38 MB | 54 MB |
+| 30 | 62 MB | 38 MB | 49 MB |
+
+No drop beyond the spread against iteration 7 (62.5 / 37.5 / 49). Reverted.
+
+Run 28 at the M4 gate: live heap is 29.5 MB and malloc keeps 20.3 MB of freed space in the default zone (41%). Run 29 (call stacks, this change): of the live heap, Lookout's own Rust data is small; each file window's `NSWindow` and first layout take about 0.6 MB. The Files list keeps its icon fonts for the session: 545 KB of font bytes copied into `NSData` and 1.6 MB that CoreText makes when it unpacks the woff2 files. Drawing code rows keeps CoreText lines in the layers' display lists (2.2 MB at "the three sample files opened"). Color conversion caches hold 3.6 MB, half from drawn glyphs and half from glass backdrops. Apple's xzone malloc document says freed memory goes back to the system only as whole 16 KB pages, so a page with one live block stays dirty.
