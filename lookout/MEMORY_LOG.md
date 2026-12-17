@@ -455,3 +455,20 @@ The heap fell about 0.6 MB at the M4 gate (33.17 → 32.56–32.57 MB) and at bu
 Full run 68 (all steps, this change): 348 passed, no FAIL. The burst check passed (32 → 33 MB). Highest memory in the run: 107 MB.
 
 Total change against the v2 baseline (73 / 43 / 65): about 51 / 29 / 40.5 MB (medians of 2 runs).
+
+### 26. The rail's selection mark drawn instead of glass (kept)
+
+Cause: a stack-logged run (69) showed that each glass view and each glass-bezel button keeps its own SwiftUI graph (about 0.3 MB or more each under stack logging). The rail's selection mark was a second `NSGlassEffectView` inside the rail's glass.
+
+Change: the mark is now a drawn view (`selection_mark`, the same one the Inline / Side by side switch uses for its selected part), with the rail's 8 pt corner radius. It still slides to the selected view. The look changes slightly: the mark is a light rounded shape on the rail's glass, not a second glass shape.
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| 70 | 49 MB | 26 MB | 40 MB |
+| 71 | 49 MB | 26 MB | 41 MB |
+
+The heap fell at every gate, the same in both runs: M4 32.56 → 32.18 MB, one window 20.25 → 20.05 MB, budget 5 29.06 → 28.67 MB. Run 70 paused on the burst check (26 → 31 MB), the same memory-only FAIL as runs 62 and 63; run 71 passed it.
+
+Full run 72 (all steps, this change): 348 passed, no FAIL.
+
+Total change against the v2 baseline (73 / 43 / 65): about 49 / 26 / 40.5 MB (medians of 2 runs), that is −33% / −40% / −38%.

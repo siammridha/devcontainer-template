@@ -9,7 +9,7 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityRadioButtonRole, NSBackingStoreType, NSButton, NSControl,
     NSControlSize, NSFloatingWindowLevel, NSFont, NSFontWeightBold, NSFontWeightSemibold,
-    NSGlassEffectView, NSImageScaling, NSImageView, NSLayoutYAxisAnchor, NSMenuItem,
+    NSImageScaling, NSImageView, NSLayoutYAxisAnchor, NSMenuItem,
     NSNormalWindowLevel, NSPasteboard, NSPasteboardTypeString, NSProgressIndicator,
     NSProgressIndicatorStyle, NSScreen, NSTableView, NSTextField, NSTitlebarSeparatorStyle, NSView,
     NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
@@ -46,8 +46,8 @@ use lookout::toast::commits;
 
 use super::style::{
     ACC, AMBER, BADGE_DARK, BADGE_GRAY, BADGE_GREEN_INK, Badge, DIM, FlatButton, GRAY, GREEN, INK,
-    Icon, Kind, Panel, RED, StatusDot, WIN, add, at_most, eq, fill, fill_width, glass, height_of,
-    hex, icon_image, line, panel, pressed_row, shrinks, size, slide, status_dot, symbol_view, text,
+    Icon, Kind, Panel, RED, SegmentMark, StatusDot, WIN, add, at_most, eq, fill, fill_width, glass, height_of,
+    hex, icon_image, line, panel, pressed_row, selection_mark, shrinks, size, slide, status_dot, symbol_view, text,
 };
 use super::toast::{Toaster, Tone};
 use super::toolbar::{Bar, Look, TaskLook, TaskStatus};
@@ -105,7 +105,7 @@ pub struct Ivars {
     floating: Cell<bool>,
     status: Retained<StatusDot>,
     toaster: Retained<Toaster>,
-    rail_mark: Retained<NSGlassEffectView>,
+    rail_mark: Retained<SegmentMark>,
     rail_views: Vec<RailItem>,
     selected: Cell<usize>,
     detail_box: Retained<Panel>,
@@ -422,8 +422,7 @@ impl ProjectWindow {
         rail.widthAnchor()
             .constraintEqualToConstant(RAIL_BUTTON + 2.0 * RAIL_GAP)
             .setActive(true);
-        let (rail_mark, _) = glass(mtm, 8.0);
-        rail_mark.setTranslatesAutoresizingMaskIntoConstraints(true);
+        let rail_mark = selection_mark(mtm, Some(8.0));
         rail_content.addSubview(&rail_mark);
         let rail_views: Vec<RailItem> = VIEWS
             .iter()

@@ -1370,6 +1370,8 @@ pub fn set_group_target(group: &NSGlassEffectView, target: &AnyObject) {
 pub struct MarkIvars {
     fill: Retained<NSColor>,
     border: Retained<NSColor>,
+    /// `None` draws a capsule.
+    radius: Option<f64>,
 }
 
 define_class!(
@@ -1398,7 +1400,9 @@ define_class!(
                 NSPoint::new(b.origin.x + 0.25, b.origin.y + 0.25),
                 NSSize::new(b.size.width - 0.5, b.size.height - 0.5),
             );
-            let r = inner.size.width.min(inner.size.height) / 2.0;
+            let r = ivars
+                .radius
+                .unwrap_or(inner.size.width.min(inner.size.height) / 2.0);
             let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inner, r, r);
             ivars.fill.setFill();
             path.fill();
@@ -1408,6 +1412,15 @@ define_class!(
         }
     }
 );
+
+pub fn selection_mark(mtm: MainThreadMarker, radius: Option<f64>) -> Retained<SegmentMark> {
+    let mark = SegmentMark::alloc(mtm).set_ivars(MarkIvars {
+        fill: hex(Rgba(WHITE, 0.14)),
+        border: hex(Rgba(WHITE, 0.18)),
+        radius,
+    });
+    unsafe { msg_send![super(mark), initWithFrame: NSRect::ZERO] }
+}
 
 pub struct SegmentIvars {
     buttons: Vec<Retained<NSButton>>,
@@ -1510,12 +1523,7 @@ pub fn glass_segment(
             button
         })
         .collect();
-    let mark = SegmentMark::alloc(mtm).set_ivars(MarkIvars {
-        fill: hex(Rgba(WHITE, 0.14)),
-        border: hex(Rgba(WHITE, 0.18)),
-    });
-    let mark: Retained<SegmentMark> =
-        unsafe { msg_send![super(mark), initWithFrame: NSRect::ZERO] };
+    let mark = selection_mark(mtm, None);
     let this = GlassSegment::alloc(mtm).set_ivars(SegmentIvars {
         buttons,
         mark,
