@@ -423,3 +423,18 @@ Change: `in_background` called `malloc_zone_pressure_relief(NULL, 0)` on the mai
 The heap did not move (M4 33.0–33.2 MB, one window 20.2 MB, budget 5 29.7 MB). In run 63 the reclaimable malloc pages fell from 8.5 MB to 0.3 MB across the burst, the same as without the change. Reverted.
 
 Why: xzone malloc (the allocator macOS uses now) has no pressure relief of its own; its zone points `pressure_relief` at a fallback. It marks freed small blocks reclaimable only in chunks that are not the ones it is allocating from, and frees tiny chunks only when they are empty.
+
+### 24. Symbol icons kept only as bitmaps (reverted)
+
+Cause tested: `fit_icon` kept each SF Symbol image alive inside its drawing block, and run 49 put about 2.9 MB of the heap under symbol images, most of it parsed SVG data.
+
+Change: `fit_icon` drew the symbol once into a 1x and a 2x bitmap and kept only those.
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| 64 | 53 MB | 31 MB | 41 MB |
+| 65 | 53 MB | 31 MB | 41 MB |
+
+The heap fell only 0.1 MB at one window (20.09–20.15 MB) and not at all at the M4 gate (33.17 MB) or budget 5 (29.70 MB). The SVG objects stayed at about 2,900. The call stacks show why: the SVG document is loaded by `_CUIThemeVectorGlyphRendition svgDocument` when the symbol is first made, and CoreUI keeps that rendition in its own cache whether or not Lookout keeps the image. Reverted.
+
+Both runs passed the burst check (31 → 33 MB), because one window read 31 MB before it.
