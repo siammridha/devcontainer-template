@@ -905,8 +905,9 @@ idle_ready() {
 	wait_until 5 "the child processes to exit" "[ \"\$(ps -ax -o ppid=,command= | awk -v p=\"\$pid\" '\$1 == p && !/ abduco -A /' | wc -l | tr -d ' ')\" = 0 ]" ||
 		{ says "Lookout's child processes (pid, command)" "$(ps -ax -o pid=,ppid=,command= | awk -v p="$pid" '$2 == p { $2 = ""; print }' | tr '\n' ';')"; return 1; }
 }
+# Without -c d, top shows idle wakeups since Lookout started, not over the last 10 s.
 idle_take() {
-	hands_off 30 && idle_ready && g0=$(cat "$TRACE" 2>/dev/null | wc -l) && sample=$(top -l 3 -s 10 -pid "$pid" -stats cpu,idlew | tail -1) && g1=$(cat "$TRACE" 2>/dev/null | wc -l) && says "top, child processes after, git commands during" "$sample, $(lookout_children "$pid"), $((g1 - g0))" && keep sample
+	hands_off 30 && idle_ready && g0=$(cat "$TRACE" 2>/dev/null | wc -l) && sample=$(top -l 3 -s 10 -c d -pid "$pid" -stats cpu,idlew | tail -1) && g1=$(cat "$TRACE" 2>/dev/null | wc -l) && says "top, child processes after, git commands during" "$sample, $(lookout_children "$pid"), $((g1 - g0))" && keep sample
 }
 # idle_sample NAME [COMMAND]: COMMAND runs first, inside the step.
 idle_sample() {
