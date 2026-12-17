@@ -136,6 +136,8 @@ mem_detail() {
 	footprint "$1" 2>&1 | sed -n '/Dirty/,/TOTAL/p' | sed 's/^/  fp| /' >>"$RESULTS"
 	vmmap --summary "$1" 2>&1 | sed -n '/^REGION TYPE/,/^TOTAL, minus/p' | sed 's/^/  vm| /' >>"$RESULTS"
 	heap -sortBySize "$1" 2>&1 | sed -n '/COUNT *BYTES/,$p' | head -30 | sed 's/^/  hp| /' >>"$RESULTS"
+	leaks "$1" >"$HERE/build/leaks.txt" 2>&1
+	{ grep -E "leaks for" "$HERE/build/leaks.txt"; awk '/^Leak: / { t = $0; sub(/^.*zone: [^ ]+ +/, "", t); n[t]++ } END { for (k in n) print n[k], k }' "$HERE/build/leaks.txt" | sort -rn | head -20; } | sed 's/^/  lk| /' >>"$RESULTS"
 	[ -z "$STACKS" ] && return
 	STACKS_N=$((STACKS_N + 1))
 	malloc_history "$1" -allBySize >"$HERE/build/stacks-$STACKS_N.txt" 2>&1

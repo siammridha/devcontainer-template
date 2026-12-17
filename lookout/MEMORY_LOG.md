@@ -84,3 +84,21 @@ Change: `build-icons.rs` turns the theme into sorted tables in the binary at bui
 Budget 5 drops by more than the spread between runs, and the heap holds about 18,500 fewer blocks at M4 in both runs.
 
 Total change against the v2 baseline: M4 gate 73 → 71 MB, one window 43 → 42 MB, budget 5 65 → 58 MB (medians of 2 runs).
+
+### 4. Load the icon fonts from their files (reverted)
+
+Cause tested: Lookout read each woff2 font into a `Vec`, copied it into an `NSData` and handed that to CoreText, so the font bytes seemed to stay on the heap twice.
+
+Change: `CTFontManagerCreateFontDescriptorsFromURL` with the font's file URL, so CoreText reads the file itself.
+
+| Run | M4 gate | one window | budget 5 | CFData bytes at M4 |
+|---|---|---|---|---|
+| iteration 3 (median) | 71 MB | 42 MB | 58 MB | 1,889,600 |
+| 1 | 68 MB | 41 MB | 59 MB | 1,889,600 |
+| 2 | 72 MB | 42 MB | 55 MB | 1,889,600 |
+
+The CFData held at M4 is the same to the byte, and the totals stay inside the spread. A woff2 font is compressed, so CoreText reads the whole file and keeps the decoded font (1.55 MB, `WOFF2CFDataOut::Write` in the M4 call stacks) either way. Reverted.
+
+The same runs also took a `leaks` reading at each memory step: 2 to 4 blocks, 64 to 128 bytes. Closed windows are freed, so the memory at M4 is held by what is open.
+
+Total change against the v2 baseline: unchanged from iteration 3.
