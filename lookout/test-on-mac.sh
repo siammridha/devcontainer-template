@@ -204,6 +204,8 @@ memory_step() {
 		"m4-notes.md opens with its first line added" | "m4-page.html, with a 15,000-character line, opens with its last line" | "the M4 test files are deleted" | \
 		"the Terminal bar has Edit tasks.toml" | "Edit tasks.toml opens tasks.toml in a file window" | "the three sample files opened" | \
 		"two project windows are open" | "three file or diff windows are open" | "Lookout uses under 70 MB" | "the M4 changes are undone" | \
+		"file windows open: idle CPU is 0.0%" | "file windows open: no idle wakeups" | "one project window: idle CPU is 0.0%" | "one project window: no idle wakeups" | \
+		"two project windows and three file windows: idle CPU is 0.0%" | "two project windows and three file windows: no idle wakeups" | \
 		"the M6 temp folder is made" | "fixture's container is running for the budget" | "closing every window quit Lookout" | "Lookout opened again with git tracing" | \
 		"the fixture window opened for the budget" | "only the fixture window is open" | "one project window uses under 40 MB" | \
 		"a burst of 200 new files showed in the Changes badge" | "the burst files are gone and the Changes badge went back" | "no lasting memory growth after the burst" | \
