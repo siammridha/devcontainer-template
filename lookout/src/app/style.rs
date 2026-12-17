@@ -1343,6 +1343,8 @@ pub fn glass_icon_group(
             label: item.label,
         };
         let button = glass_icon_button(mtm, spec, item.action, item.tag, target);
+        // A glass bezel runs its own SwiftUI graph; the group's glass already sits under these buttons.
+        button.setBordered(false);
         button.setContentTintColor(Some(&hex(DIM)));
         add(&content, &button);
         eq(&button.leadingAnchor(), &content.leadingAnchor(), x);

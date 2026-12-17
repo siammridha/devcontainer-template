@@ -438,3 +438,20 @@ Change: `fit_icon` drew the symbol once into a 1x and a 2x bitmap and kept only 
 The heap fell only 0.1 MB at one window (20.09–20.15 MB) and not at all at the M4 gate (33.17 MB) or budget 5 (29.70 MB). The SVG objects stayed at about 2,900. The call stacks show why: the SVG document is loaded by `_CUIThemeVectorGlyphRendition svgDocument` when the symbol is first made, and CoreUI keeps that rendition in its own cache whether or not Lookout keeps the image. Reverted.
 
 Both runs passed the burst check (31 → 33 MB), because one window read 31 MB before it.
+
+### 25. Buttons inside a glass icon group without their own glass (kept)
+
+Cause: each button in a glass icon group (Files actions, Ports Copy URL and Open in browser, a file window's Open file) had a glass bezel of its own on top of the group's glass. A glass bezel runs its own SwiftUI graph, and those graphs keep heap state and AttributeGraph tables (the "Untagged" memory, about 4 MB at the M4 gate).
+
+Change: `glass_icon_group` makes its buttons borderless, the way `glass_segment` already does for its parts. The group keeps its glass. The look changes slightly: a button in a group no longer shows its own glass capsule inside the group's. This is needed for the memory drop, and nothing the user can do changes.
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| 66 | 50 MB | 27 MB | 41 MB |
+| 67 | 52 MB | 31 MB | 40 MB |
+
+The heap fell about 0.6 MB at the M4 gate (33.17 → 32.56–32.57 MB) and at budget 5 (29.70 → 29.05–29.06 MB), the same in both runs, and Untagged memory fell about 0.35 MB at the M4 gate. One window did not change (20.24–20.26 MB): no button group is built there.
+
+Full run 68 (all steps, this change): 348 passed, no FAIL. The burst check passed (32 → 33 MB). Highest memory in the run: 107 MB.
+
+Total change against the v2 baseline (73 / 43 / 65): about 51 / 29 / 40.5 MB (medians of 2 runs).
