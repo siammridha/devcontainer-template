@@ -716,45 +716,49 @@ define_class!(
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
-            let k = self.bounds().size.width / 64.0;
-            let p = |x: f64, y: f64| NSPoint::new(x * k, y * k);
-            let square = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                NSRect::new(p(2.0, 2.0), NSSize::new(60.0 * k, 60.0 * k)),
-                14.0 * k,
-                14.0 * k,
-            );
-            if let Some(gradient) = NSGradient::initWithStartingColor_endingColor(
-                NSGradient::alloc(),
-                &hex(0x3b1d3a),
-                &hex(0xc2546a),
-            ) {
-                gradient.drawInBezierPath_angle(&square, 90.0);
-            }
-            let path = NSBezierPath::bezierPath();
-            for x in [21.0, 43.0] {
-                path.appendBezierPathWithOvalInRect(NSRect::new(
-                    p(x - 9.0, 29.0),
-                    NSSize::new(18.0 * k, 18.0 * k),
-                ));
-            }
-            for line in [
-                &[(30.0, 38.0), (34.0, 38.0)][..],
-                &[(14.0, 30.0), (19.0, 17.0), (26.0, 17.0), (27.0, 28.0)],
-                &[(50.0, 30.0), (45.0, 17.0), (38.0, 17.0), (37.0, 28.0)],
-            ] {
-                path.moveToPoint(p(line[0].0, line[0].1));
-                for &(x, y) in &line[1..] {
-                    path.lineToPoint(p(x, y));
-                }
-            }
-            path.setLineWidth(4.0 * k);
-            path.setLineCapStyle(NSLineCapStyle::Round);
-            path.setLineJoinStyle(NSLineJoinStyle::Round);
-            hex(0xffd9a0).setStroke();
-            path.stroke();
+            draw_app_icon(self.bounds().size.width);
         }
     }
 );
+
+fn draw_app_icon(side: f64) {
+    let k = side / 64.0;
+    let p = |x: f64, y: f64| NSPoint::new(x * k, y * k);
+    let square = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+        NSRect::new(p(2.0, 2.0), NSSize::new(60.0 * k, 60.0 * k)),
+        14.0 * k,
+        14.0 * k,
+    );
+    if let Some(gradient) = NSGradient::initWithStartingColor_endingColor(
+        NSGradient::alloc(),
+        &hex(0x3b1d3a),
+        &hex(0xc2546a),
+    ) {
+        gradient.drawInBezierPath_angle(&square, 90.0);
+    }
+    let path = NSBezierPath::bezierPath();
+    for x in [21.0, 43.0] {
+        path.appendBezierPathWithOvalInRect(NSRect::new(
+            p(x - 9.0, 29.0),
+            NSSize::new(18.0 * k, 18.0 * k),
+        ));
+    }
+    for line in [
+        &[(30.0, 38.0), (34.0, 38.0)][..],
+        &[(14.0, 30.0), (19.0, 17.0), (26.0, 17.0), (27.0, 28.0)],
+        &[(50.0, 30.0), (45.0, 17.0), (38.0, 17.0), (37.0, 28.0)],
+    ] {
+        path.moveToPoint(p(line[0].0, line[0].1));
+        for &(x, y) in &line[1..] {
+            path.lineToPoint(p(x, y));
+        }
+    }
+    path.setLineWidth(4.0 * k);
+    path.setLineCapStyle(NSLineCapStyle::Round);
+    path.setLineJoinStyle(NSLineJoinStyle::Round);
+    hex(0xffd9a0).setStroke();
+    path.stroke();
+}
 
 pub fn app_icon(mtm: MainThreadMarker, side: f64) -> Retained<AppIcon> {
     let this: Retained<AppIcon> = unsafe { msg_send![AppIcon::alloc(mtm), init] };
@@ -762,14 +766,13 @@ pub fn app_icon(mtm: MainThreadMarker, side: f64) -> Retained<AppIcon> {
     this
 }
 
-pub fn dock_image(mtm: MainThreadMarker) -> Option<Retained<NSImage>> {
-    let view = app_icon(mtm, 512.0);
-    let rect = view.bounds();
-    let bitmap = view.bitmapImageRepForCachingDisplayInRect(rect)?;
-    view.cacheDisplayInRect_toBitmapImageRep(rect, &bitmap);
-    let image = NSImage::initWithSize(NSImage::alloc(), rect.size);
-    image.addRepresentation(&bitmap);
-    Some(image)
+// Drawn when asked, so no bitmap of it stays in memory.
+pub fn dock_image() -> Retained<NSImage> {
+    let draw = RcBlock::new(|to: NSRect| {
+        draw_app_icon(to.size.width);
+        Bool::YES
+    });
+    NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(512.0, 512.0), true, &draw)
 }
 
 pub fn dot_image(mtm: MainThreadMarker, color: u32, diameter: f64) -> Option<Retained<NSImage>> {

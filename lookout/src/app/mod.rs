@@ -160,9 +160,7 @@ pub fn run() {
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua });
     app.setAppearance(dark.as_deref());
-    if let Some(image) = style::dock_image(mtm) {
-        unsafe { app.setApplicationIconImage(Some(&image)) };
-    }
+    unsafe { app.setApplicationIconImage(Some(&style::dock_image())) };
 
     load_project_list(mtm, &home);
 
