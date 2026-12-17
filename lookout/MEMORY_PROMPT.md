@@ -102,6 +102,6 @@ Keep both watchers (`lookout/watch.sh` and `lookout/v1-test/watch.sh`) running. 
 
 ## Web search
 
-Web search is a real option. Use it whenever it can help: how macOS, AppKit, SwiftUI, CoreAnimation or malloc use memory, what a tool's output means, or why a step fails. Do not guess when a search can tell you.
+Do at least one web search on every run, before you choose the next change. Search for what the run's readings point at: how macOS, AppKit, SwiftUI, CoreAnimation or malloc use memory, what a tool's output means, or why a step fails. Also use it any other time it can help. Do not guess when a search can tell you.
 
 One small change at a time. Measure everything. Keep every feature. Repeat until memory is 50% lower.
