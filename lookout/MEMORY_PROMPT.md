@@ -4,6 +4,13 @@ Goal: Lookout v2 uses at least 50% less memory than the baseline, under the same
 
 v1 is the starting app and its test. v2 joins Changes and History into one view, and Tasks and Sessions into one Terminal view. Do not assume these UI changes are the cause. Find out why Lookout uses the memory it uses, and remove the cause at its source.
 
+## The two test runs
+
+The v1 test (`lookout/v1-test/test-on-mac.sh`) and the v2 test (`lookout/test-on-mac.sh`) are both running on the Mac. Both are yours to use as you wish. Never stop either of them: never write `stop` or `done` to either verdict file, even after the goal is met.
+
+- v2: its files are in `lookout/build/`, and `lookout/watch.sh` watches it.
+- v1: its files are in `lookout/v1-test/build/`, and `lookout/v1-test/watch.sh` watches it. It tests `lookout/v1-test/Lookout.app` as it is. Do not build v1.
+
 ## Rules
 
 - Change only how much memory and CPU Lookout uses. Do not remove a feature. Do not change what any control does. Do not make a feature simpler to save memory.
@@ -33,7 +40,7 @@ v1 is the starting app and its test. v2 joins Changes and History into one view,
 
 1. Run `cargo nextest run` in `lookout/` and record the result.
 2. Run 3 memory runs of the current v2 with no changes. This is the baseline. Record every reading of every run and the medians.
-3. v1: `lookout/v1-test/test-on-mac.sh` tests `lookout/v1-test/Lookout.app` with the same memory steps. Only the user can start it on the Mac. If v1 readings are not already in the log, write "v1 baseline: not measured yet, needs the user to run lookout/v1-test/test-on-mac.sh" and go on with the v2 baseline.
+3. v1: write `rerun` to `lookout/v1-test/build/verdict` to start a v1 run. It runs the same memory steps. Do 3 v1 runs and record every reading and the medians as the v1 baseline.
 4. List where the memory goes, from the heap and vmmap lines and the code: the biggest users first.
 
 ## The loop
@@ -74,7 +81,7 @@ Always measure the total change against the first baseline, not only against the
 
 ## Done
 
-Write `done` to `lookout/build/verdict` only when all of these are true:
+The goal is met only when all of these are true:
 
 - The median of 3 memory runs is at least 50% below the baseline, on the same steps.
 - `cargo nextest run` passes.
@@ -83,12 +90,12 @@ Write `done` to `lookout/build/verdict` only when all of these are true:
 - "no lasting memory growth after the burst" passes, and memory does not grow after windows, terminals or sessions close.
 - The log is complete, and `lookout/README.md` is updated for every change.
 
-Then open the pull request from `memory-optimize`.
+Then open the pull request from `memory-optimize`. Do not write `done` or `stop`. Leave both test runs running.
 
 Do not stop because better changes get hard to find. Keep looking at what still uses memory. If 50% cannot be reached, do not make up results and do not change how memory is measured. Keep going, and write in the log what still uses the memory and why it cannot be removed without changing a feature.
 
 ## The watcher
 
-Keep the watcher (`lookout/watch.sh`) running. Never stop it, even when the user says stop. If it stops or expires, start it again at once.
+Keep both watchers (`lookout/watch.sh` and `lookout/v1-test/watch.sh`) running. Never stop it, even when the user says stop. If it stops or expires, start it again at once.
 
 One small change at a time. Measure everything. Keep every feature. Repeat until memory is 50% lower.
