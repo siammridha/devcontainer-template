@@ -456,7 +456,7 @@ Full run 68 (all steps, this change): 348 passed, no FAIL. The burst check passe
 
 Total change against the v2 baseline (73 / 43 / 65): about 51 / 29 / 40.5 MB (medians of 2 runs).
 
-### 26. The rail's selection mark drawn instead of glass (kept)
+### 26. The rail's selection mark drawn instead of glass (kept, later reverted)
 
 Cause: a stack-logged run (69) showed that each glass view and each glass-bezel button keeps its own SwiftUI graph (about 0.3 MB or more each under stack logging). The rail's selection mark was a second `NSGlassEffectView` inside the rail's glass.
 
@@ -475,7 +475,7 @@ Total change against the v2 baseline (73 / 43 / 65): about 49 / 26 / 40.5 MB (me
 
 Run 73 (a third memory run of this change): 53 / 31 / 41 MB, heap 32.18 / 20.05 / 28.69 MB, the same heap as runs 70 and 71. The memory step now also logs the live windows by class (`wn|` lines in `build/results.txt`, from the saved `build/heap.txt`). They show the closed Projects window is freed: no `LookoutProjectsWindow` is left at any gate. The about 2 MB charged to it is one-time framework setup paid by the first window, not a leak.
 
-### 27. Buttons drawn as capsules instead of glass bezels (kept)
+### 27. Buttons drawn as capsules instead of glass bezels (kept, later reverted)
 
 Cause: on macOS 26 a glass-bezel `NSButton` is drawn by a SwiftUI hosting view, so each one keeps its own SwiftUI graph (run 69; see [Apple forum 807274](https://developer.apple.com/forums/thread/807274), where the button shows as `_NSCoreHostingView<AppKitButton>`).
 
@@ -491,3 +491,7 @@ Heap, the same in both runs: M4 32.18 → 32.04 MB, one window 20.05 → 19.39 M
 Full run 76 (all steps, this change): 349 passed, no FAIL.
 
 Total change against the v2 baseline (73 / 43 / 65): about 50 / 24 / 40 MB (medians of 2 runs), that is −32% / −44% / −38%.
+
+### Iterations 26 and 27 reverted
+
+The user asked to bring back the glass buttons and the rail's glass selection mark: both changes changed the look, and about 2 MB was not worth it. The code is back to iteration 25, so the totals are those of iteration 25: about 51 / 29 / 40.5 MB (medians of 2 runs) against 73 / 43 / 65. Lesson: do not replace Liquid Glass with drawn shapes, even when the look is close.

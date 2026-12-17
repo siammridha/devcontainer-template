@@ -10,14 +10,15 @@ use objc2::{
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityGroupRole, NSAccessibilityRadioButtonRole,
     NSAccessibilityRadioGroupRole, NSAccessibilityStaticTextRole, NSAnimationContext,
-    NSApplication, NSBezierPath, NSButton, NSCellImagePosition, NSColor, NSControl, NSControlSize,
-    NSEvent, NSFont, NSFontAttributeName, NSFontWeightBold, NSFontWeightSemibold,
-    NSForegroundColorAttributeName, NSGlassEffectView, NSGlassEffectViewStyle, NSGradient, NSImage,
-    NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLayoutAnchor,
-    NSLayoutConstraintOrientation, NSLineBreakMode, NSLineCapStyle, NSLineJoinStyle, NSMenuItem,
-    NSTableView, NSTextAlignment, NSTextField, NSTitlebarSeparatorStyle, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSWindow, NSWindowDidBecomeKeyNotification,
-    NSWindowDidResignKeyNotification, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSApplication, NSBezelStyle, NSBezierPath, NSButton, NSCellImagePosition, NSColor, NSControl,
+    NSControlBorderShape, NSControlSize, NSEvent, NSFont, NSFontAttributeName, NSFontWeightBold,
+    NSFontWeightSemibold, NSForegroundColorAttributeName, NSGlassEffectView,
+    NSGlassEffectViewStyle, NSGradient, NSImage, NSImageScaling, NSImageSymbolConfiguration,
+    NSImageView, NSLayoutAnchor, NSLayoutConstraintOrientation, NSLineBreakMode, NSLineCapStyle,
+    NSLineJoinStyle, NSMenuItem, NSTableView, NSTextAlignment, NSTextField,
+    NSTitlebarSeparatorStyle, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
+    NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification, NSWindowStyleMask,
+    NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSCopying, NSData, NSDictionary, NSIndexSet, NSNotification,
@@ -1204,19 +1205,9 @@ impl GlassButton {
             self.setImage(Some(if active { color } else { gray }));
         }
         if ivars.white {
-            capsule(self, active);
             white_title(self, &ivars.title, active);
         }
     }
-}
-
-fn capsule(button: &NSButton, blue: bool) {
-    let (fill, border) = if blue {
-        (hex(ACC), None)
-    } else {
-        (hex(Rgba(WHITE, 0.14)), Some(hex(Rgba(WHITE, 0.18))))
-    };
-    rounded(button, Some(&fill), border.as_deref(), 18.0);
 }
 
 fn white_title(button: &NSButton, title: &str, white: bool) {
@@ -1271,9 +1262,8 @@ fn glass_button(
     let button: Retained<GlassButton> =
         unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
     button.setTranslatesAutoresizingMaskIntoConstraints(false);
-    // A glass bezel runs its own SwiftUI graph, so the capsule is the button's own layer.
-    button.setBordered(false);
-    button.setWantsLayer(true);
+    button.setBezelStyle(NSBezelStyle::Glass);
+    button.setBorderShape(NSControlBorderShape::Capsule);
     button.setTitle(&NSString::from_str(&title));
     if let Some(image) = &active {
         button.setImage(Some(image));
@@ -1284,8 +1274,8 @@ fn glass_button(
         });
         button.setImageScaling(NSImageScaling::ScaleNone);
     }
-    capsule(&button, primary);
     if primary {
+        button.setBezelColor(Some(&hex(ACC)));
         white_title(&button, &title, true);
     }
     unsafe {
@@ -1308,7 +1298,7 @@ pub fn glass_text_button(
     let button = glass_button(mtm, spec, action, tag, target);
     button.setControlSize(NSControlSize::Large);
     button.sizeToFit();
-    size(&button, button.frame().size.width + 32.0, 36.0);
+    size(&button, button.frame().size.width, 36.0);
     button
 }
 
@@ -1353,8 +1343,8 @@ pub fn glass_icon_group(
             label: item.label,
         };
         let button = glass_icon_button(mtm, spec, item.action, item.tag, target);
-        // The group's glass is these buttons' capsule.
-        rounded(&button, None, None, 0.0);
+        // A glass bezel runs its own SwiftUI graph; the group's glass already sits under these buttons.
+        button.setBordered(false);
         button.setContentTintColor(Some(&hex(DIM)));
         add(&content, &button);
         eq(&button.leadingAnchor(), &content.leadingAnchor(), x);
@@ -1380,8 +1370,6 @@ pub fn set_group_target(group: &NSGlassEffectView, target: &AnyObject) {
 pub struct MarkIvars {
     fill: Retained<NSColor>,
     border: Retained<NSColor>,
-    /// `None` draws a capsule.
-    radius: Option<f64>,
 }
 
 define_class!(
@@ -1410,9 +1398,7 @@ define_class!(
                 NSPoint::new(b.origin.x + 0.25, b.origin.y + 0.25),
                 NSSize::new(b.size.width - 0.5, b.size.height - 0.5),
             );
-            let r = ivars
-                .radius
-                .unwrap_or(inner.size.width.min(inner.size.height) / 2.0);
+            let r = inner.size.width.min(inner.size.height) / 2.0;
             let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(inner, r, r);
             ivars.fill.setFill();
             path.fill();
@@ -1422,15 +1408,6 @@ define_class!(
         }
     }
 );
-
-pub fn selection_mark(mtm: MainThreadMarker, radius: Option<f64>) -> Retained<SegmentMark> {
-    let mark = SegmentMark::alloc(mtm).set_ivars(MarkIvars {
-        fill: hex(Rgba(WHITE, 0.14)),
-        border: hex(Rgba(WHITE, 0.18)),
-        radius,
-    });
-    unsafe { msg_send![super(mark), initWithFrame: NSRect::ZERO] }
-}
 
 pub struct SegmentIvars {
     buttons: Vec<Retained<NSButton>>,
@@ -1533,7 +1510,12 @@ pub fn glass_segment(
             button
         })
         .collect();
-    let mark = selection_mark(mtm, None);
+    let mark = SegmentMark::alloc(mtm).set_ivars(MarkIvars {
+        fill: hex(Rgba(WHITE, 0.14)),
+        border: hex(Rgba(WHITE, 0.18)),
+    });
+    let mark: Retained<SegmentMark> =
+        unsafe { msg_send![super(mark), initWithFrame: NSRect::ZERO] };
     let this = GlassSegment::alloc(mtm).set_ivars(SegmentIvars {
         buttons,
         mark,
