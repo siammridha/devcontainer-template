@@ -393,3 +393,18 @@ Full run 59 (all steps, this change): 337 passed. FAILs besides the burst check:
 Highest memory in the run: 107 MB (run 39: 109 MB).
 
 Total change against the v2 baseline (73 / 43 / 65): about 53.5 / 26 / 41.5 MB (medians of 2 runs).
+
+### 22. Files list cells set their layer instead of drawing (reverted)
+
+Cause tested: `FileCell` (one per Files or Changes row) still filled its selection and hover color in `drawRect:`, which gives each cell a backing store, as iteration 7 found for other plain fills.
+
+Change: `FileCell` returned true from `wantsUpdateLayer` and set its layer color in `updateLayer`.
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| 60 | 54 MB | 26 MB | 43 MB |
+| 61 | 51 MB | 32 MB | 41 MB |
+
+The heap did not move (M4 33.17–33.19 MB, one window 20.24–20.26 MB, budget 5 29.70–29.72 MB), and CoreAnimation memory changed by one region (16 KB). The Files list shows few rows at the gates. Reverted.
+
+Why the burst check fails at times: right before the burst at one window, malloc held 13 MB dirty and 10 MB it had already marked reclaimable (run 60). Right after, it held 19 MB dirty and 2 MB reclaimable, while the heap grew only 0.08 MB. The burst reuses pages malloc had marked reclaimable and frees them again without marking them. When one window starts at 32–33 MB (run 61), nothing was marked, and the burst passes at 33 → 33 MB.
