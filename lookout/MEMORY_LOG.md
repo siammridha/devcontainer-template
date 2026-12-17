@@ -408,3 +408,18 @@ Change: `FileCell` returned true from `wantsUpdateLayer` and set its layer color
 The heap did not move (M4 33.17–33.19 MB, one window 20.24–20.26 MB, budget 5 29.70–29.72 MB), and CoreAnimation memory changed by one region (16 KB). The Files list shows few rows at the gates. Reverted.
 
 Why the burst check fails at times: right before the burst at one window, malloc held 13 MB dirty and 10 MB it had already marked reclaimable (run 60). Right after, it held 19 MB dirty and 2 MB reclaimable, while the heap grew only 0.08 MB. The burst reuses pages malloc had marked reclaimable and frees them again without marking them. When one window starts at 32–33 MB (run 61), nothing was marked, and the burst passes at 33 → 33 MB.
+
+### 23. Malloc pressure relief after each background job (reverted)
+
+Cause tested: after the burst, pages that malloc had marked reclaimable stay dirty (iteration 22). Iteration 9 tried pressure relief before `MallocSpaceEfficient` (iteration 13) changed the allocator, so it was measured again.
+
+Change: `in_background` called `malloc_zone_pressure_relief(NULL, 0)` on the main thread after each job's result was applied.
+
+| Run | M4 gate | one window | budget 5 | burst |
+|---|---|---|---|---|
+| 62 | 53 MB | 26 MB | 43 MB | 26 → 32 MB |
+| 63 | 55 MB | 28 MB | 41 MB | 28 → 33 MB |
+
+The heap did not move (M4 33.0–33.2 MB, one window 20.2 MB, budget 5 29.7 MB). In run 63 the reclaimable malloc pages fell from 8.5 MB to 0.3 MB across the burst, the same as without the change. Reverted.
+
+Why: xzone malloc (the allocator macOS uses now) has no pressure relief of its own; its zone points `pressure_relief` at a fallback. It marks freed small blocks reclaimable only in chunks that are not the ones it is allocating from, and frees tiny chunks only when they are empty.
