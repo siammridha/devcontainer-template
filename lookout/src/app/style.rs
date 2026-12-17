@@ -1604,7 +1604,9 @@ pub fn status_dot(
     });
     let this: Retained<StatusDot> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
     this.setTranslatesAutoresizingMaskIntoConstraints(false);
-    under_glass(mtm, &this, &this.ivars().color, radius);
+    let color = &this.ivars().color;
+    add(&this, color);
+    fill(color, &this);
     size(&this, diameter, diameter);
     static_text(&this, id, label);
     this

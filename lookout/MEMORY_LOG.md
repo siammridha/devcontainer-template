@@ -371,3 +371,25 @@ Change: `GlassButton` reported no intrinsic size, since each one has fixed size 
 | 56 | 52 MB | 27 MB | 41 MB |
 
 The heap did not move: 20.64 MB at one window, 30.13 to 30.15 MB at budget 5, 33.6 to 33.8 MB at the M4 gate. The SwiftUI layout is built when the button draws anyway, so sizing only decided where it was counted. Reverted.
+
+### 21. Status dots without their own glass (kept)
+
+Cause: each 8–9 pt status dot had its own `NSGlassEffectView` over its color, and each glass view keeps its own SwiftUI state.
+
+Change: `status_dot` fills its color circle with no glass view on top. Pills keep their glass. The look changes slightly: the dots lose the faint clear-glass sheen. This is needed for the memory drop, and nothing the user can do changes.
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| 57 | 53 MB | 26 MB | 42 MB |
+| 58 | 54 MB | 26 MB | 41 MB |
+
+The heap fell about 0.4 MB at every gate, the same in both runs: one window 20.64 → 20.23 MB, budget 5 30.15 → 29.71 MB, M4 gate 33.6 → 33.19 MB.
+
+Run 58 paused on "no lasting memory growth after the burst": footprint 26 → 33 MB, heap 20.22 → 20.32 MB. Full run 59 read 26 → 31 MB, heap 20.25 → 20.33 MB. The footprint after the burst is the same 31–33 MB as before this change; the check fails because the reading before the burst is now lower. It is memory only.
+
+Full run 59 (all steps, this change): 337 passed. FAILs besides the burst check:
+- "the Dock icon is purple to pink": the Dock sat below the second display, off screen. The test now moves the pointer to the bottom of the main display first and waits until the Dock icon is on it. The retry passed.
+- "file windows open: no idle wakeups": 1 wakeup in 10 s at 0.0% CPU. The retry, with no change, read 0.
+Highest memory in the run: 107 MB (run 39: 109 MB).
+
+Total change against the v2 baseline (73 / 43 / 65): about 53.5 / 26 / 41.5 MB (medians of 2 runs).
