@@ -313,3 +313,16 @@ CG Image at one window fell from 2,624 KB to about 960–1,088 KB in both runs, 
 Full run 46 (all steps, this change): every check passed except "file windows open: no idle wakeups", which read 5. That was a test bug: without `-c d`, `top` shows idle wakeups as a total since Lookout started, so a one-time timer that fired during earlier steps failed every later idle check. With `-c d` the same paused app read 0 over 10 s and passed. This also explains the idle wakeup failures in runs 24 and 37.
 
 Total against the baseline (73 / 43 / 65): 53.5 / 32 / 41 MB, a drop of 27% / 26% / 37%.
+
+### 17. Every window in sRGB (reverted)
+
+Cause tested: about 4.6 MB at one window is ColorSync converters from Lookout's sRGB colors to the display's color space, made when layers and glyphs are drawn.
+
+Change: each window got `setColorSpace(sRGB)` right after it was made, so drawing would need no converter and WindowServer would match to the display.
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| 47 | 53 MB | 33 MB | 43 MB |
+| 48 | 53 MB | 33 MB | 41 MB |
+
+No drop against iteration 16 (53.5 / 32 / 41), and Malloc Small, CoreAnimation and CG Image at one window stayed the same. Reverted.
