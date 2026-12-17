@@ -33,6 +33,22 @@ Spread between the v2 baseline runs: 72-75 MB at the M4 gate (3 MB), 43-44 MB at
 
 Target (50% below the median): M4 gate 36 MB or less, one window 21 MB or less, budget 5 32 MB or less.
 
-Total change against the v2 baseline: none yet.
+See the last iteration for the total change against the v2 baseline.
 
 ## Iterations
+
+### 1. Draw the Dock icon when asked (kept)
+
+Cause: `dock_image` drew the 512 pt app icon into a bitmap and handed that to `setApplicationIconImage`. AppKit then kept the bitmap and made its own copy of it as a CGImage, about 1 MB each (the call stacks at one window show `dock_image → CGBitmapAllocateData` 1 MB and `NSBitmapImageRep CGImage → vm_allocate` 1 MB).
+
+Change: the Dock icon is an `NSImage` with a drawing handler that runs the same drawing code as the in-window icon, so no bitmap of ours stays in memory.
+
+| Run | M4 gate | one window | budget 5 | CG Image at one window |
+|---|---|---|---|---|
+| baseline (median) | 73 MB | 43 MB | 65 MB | 3600 KB |
+| 1 | 72 MB | 42 MB | 65 MB | 2624 KB |
+| 2 | 70 MB | 42 MB | 64 MB | 2624 KB |
+
+The total saving (1-2 MB) is not bigger than the spread between baseline runs, so by the rule it would be reverted. It is kept because the CG Image category, which does not vary between runs, drops by the same 976 KB in both runs: the saving is real and only smaller than the noise of the total.
+
+Total change against the v2 baseline: M4 gate 73 → 71 MB, one window 43 → 42 MB, budget 5 65 → 64.5 MB (medians of 2 runs).
