@@ -358,3 +358,16 @@ Change: each window's content was put inside one `NSGlassEffectContainerView`, s
 | 54 | 53 MB | 31 MB | 41 MB |
 
 Glass containers at the M4 gate fell from 12 to 7, but the heap at one window fell only from 20.65 to 20.58 MB, and the M4 heap stayed at 33.7 MB. Reverted.
+
+### 20. Glass buttons skip SwiftUI sizing (reverted)
+
+Cause tested: at one window, glass buttons asking their cell for a size kept about 1.2 MB of SwiftUI layout state; `glass_text_button`'s `sizeToFit` was 733 KB of it.
+
+Change: `GlassButton` reported no intrinsic size, since each one has fixed size constraints, and `glass_text_button` measured its width on a throwaway copy inside an autorelease pool.
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| 55 | 53 MB | 31 MB | 41 MB |
+| 56 | 52 MB | 27 MB | 41 MB |
+
+The heap did not move: 20.64 MB at one window, 30.13 to 30.15 MB at budget 5, 33.6 to 33.8 MB at the M4 gate. The SwiftUI layout is built when the button draws anyway, so sizing only decided where it was counted. Reverted.
