@@ -905,12 +905,15 @@ idle_ready() {
 	wait_until 5 "the child processes to exit" "[ \"\$(ps -ax -o ppid=,command= | awk -v p=\"\$pid\" '\$1 == p && !/ abduco -A /' | wc -l | tr -d ' ')\" = 0 ]" ||
 		{ says "Lookout's child processes (pid, command)" "$(ps -ax -o pid=,ppid=,command= | awk -v p="$pid" '$2 == p { $2 = ""; print }' | tr '\n' ';')"; return 1; }
 }
+idle_take() {
+	hands_off 30 && idle_ready && g0=$(cat "$TRACE" 2>/dev/null | wc -l) && sample=$(top -l 3 -s 10 -pid "$pid" -stats cpu,idlew | tail -1) && g1=$(cat "$TRACE" 2>/dev/null | wc -l) && says "top, child processes after, git commands during" "$sample, $(lookout_children "$pid"), $((g1 - g0))" && keep sample
+}
 # idle_sample NAME [COMMAND]: COMMAND runs first, inside the step.
 idle_sample() {
 	_setup=${2:-:}
-	# The sample is taken inside the check, so a retry samples again.
-	check "$1: idle CPU is 0.0%" 'eval "$_setup" && hands_off 30 && idle_ready && g0=$(cat "$TRACE" 2>/dev/null | wc -l) && sample=$(top -l 3 -s 10 -pid "$pid" -stats cpu,idlew | tail -1) && g1=$(cat "$TRACE" 2>/dev/null | wc -l) && says "top, child processes after, git commands during" "$sample, $(lookout_children "$pid"), $((g1 - g0))" && keep sample && [ "$(echo "$sample" | awk "{print \$1}")" = 0.0 ]'
-	check "$1: no idle wakeups" '[ "$(echo "$sample" | awk "{print \$2}")" = 0 ]'
+	# The wakeups check uses up the sample, so a retry of either check samples again.
+	check "$1: idle CPU is 0.0%" 'eval "$_setup" && idle_take && [ "$(echo "$sample" | awk "{print \$1}")" = 0.0 ]'
+	check "$1: no idle wakeups" '{ [ -n "$sample" ] || idle_take; } && _w=$(echo "$sample" | awk "{print \$2}") && sample= && [ "$_w" = 0 ]'
 }
 git_children() {
 	ps -ax -o ppid=,comm= | awk -v p="$1" '$1 == p && $2 ~ /git$/'
