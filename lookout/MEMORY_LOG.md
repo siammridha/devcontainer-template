@@ -326,3 +326,22 @@ Change: each window got `setColorSpace(sRGB)` right after it was made, so drawin
 | 48 | 53 MB | 33 MB | 41 MB |
 
 No drop against iteration 16 (53.5 / 32 / 41), and Malloc Small, CoreAnimation and CG Image at one window stayed the same. Reverted.
+
+### Run 49: call stacks at each gate (no change)
+
+Stack logging run, readings not counted. At one window the live heap is 23 MB with logging. The biggest parts: drawing and layout during Core Animation commits 9.2 MB, of which ColorSync converters for glyphs 1.7 MB and for glass backdrop layers 1.7 MB; SwiftUI state behind the glass views 2.9 MB; symbol images 2 MB. At the M4 gate the Files list rows hold 4.1 MB, of which 1.4 MB is a layout engine the table makes for each row.
+
+Without logging, the heap at one window is the same in every run (about 20.6 MB, "All zones"). The one-window reading moves between 27 and 33 MB only by how many freed malloc pages macOS has marked reclaimable when it is read.
+
+### 18. Files list rows placed by frame, not constraints (reverted)
+
+Cause tested: each Files row had Auto Layout constraints, and the table gave each row its own layout engine (`_tryToEncapsulateSubtreeLayout`).
+
+Change: `FileCell` placed its labels in `setFrameSize:`, with no constraints.
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| 51 | 54 MB | 30 MB | 41 MB |
+| 52 | 54 MB | 28 MB | 41 MB |
+
+The heap at the M4 gate stayed at 33.5–33.6 MB, as before. The table makes the row engines whether or not the row has constraints. Reverted.
