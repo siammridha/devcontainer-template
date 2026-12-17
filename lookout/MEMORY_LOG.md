@@ -144,3 +144,24 @@ The zone table (run 16) shows the coloring blocks did go to the new zone, and it
 macOS malloc keeps freed pages until the system is short of memory; WebKit calls `malloc_zone_pressure_relief` from its memory pressure handler for this reason (WebKit bug 129908). That points at the next change.
 
 Total change against the v2 baseline: unchanged from iteration 3.
+
+### 6. Give free malloc pages back after a window closes (reverted)
+
+Cause tested: macOS malloc keeps the pages a closed window freed until the system runs short of memory (WebKit calls `malloc_zone_pressure_relief` from its memory pressure handler for this reason), so they still count in Lookout's footprint.
+
+Change: one second after a project, file or terminal window closed, `malloc_zone_pressure_relief(NULL, 0)` on a utility queue.
+
+Tests: `cargo nextest run` 169 passed; the function type-checked for `aarch64-apple-darwin`.
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| iteration 3 (median) | 71 MB | 42 MB | 58 MB |
+| 17 | 69 MB | 43 MB | 60 MB |
+| 18 | 68 MB | 42 MB | 58 MB |
+| median | 68.5 MB | 42.5 MB | 59 MB |
+
+At the M4 gate the default zone's dirty plus swapped pages were 44.2 MB (run 17), against 43.5 MB in run 16 without the change, and its free space inside used pages stayed at 12.3 MB. The call can only give back pages with nothing live on them; the gaps sit in pages that still hold live blocks. The 2.5 MB drop on M4 is within the 3 MB spread and the other two gates did not move. Reverted.
+
+The heap at the M4 gate holds 97,345 blocks with no class (16.3 MB of 36 MB), the biggest part by far. The next step is to find whose they are.
+
+Total change against the v2 baseline: unchanged from iteration 3.
