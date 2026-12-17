@@ -231,3 +231,27 @@ Change: a file window kept one `String` and one `Vec` of spans per line. It now 
 No drop beyond the spread against iteration 7 (62.5 / 37.5 / 49). Reverted.
 
 Run 28 at the M4 gate: live heap is 29.5 MB and malloc keeps 20.3 MB of freed space in the default zone (41%). Run 29 (call stacks, this change): of the live heap, Lookout's own Rust data is small; each file window's `NSWindow` and first layout take about 0.6 MB. The Files list keeps its icon fonts for the session: 545 KB of font bytes copied into `NSData` and 1.6 MB that CoreText makes when it unpacks the woff2 files. Drawing code rows keeps CoreText lines in the layers' display lists (2.2 MB at "the three sample files opened"). Color conversion caches hold 3.6 MB, half from drawn glyphs and half from glass backdrops. Apple's xzone malloc document says freed memory goes back to the system only as whole 16 KB pages, so a page with one live block stays dirty.
+
+### 11. Icon fonts read from their files (reverted)
+
+Change: the Files list made its icon fonts from an `NSData` copy of each font file. It now asks CoreText for the font by the file's URL.
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| 32 | 61 MB | 38 MB | 52 MB |
+| 33 | 61 MB | 38 MB | 49 MB |
+
+No drop beyond the spread against iteration 7 (62.5 / 37.5 / 49). Reverted.
+
+Run 31 (call stacks, iteration 7 code) at one window: 21 MB of heap and VM allocations. ColorSync holds 4.6 MB, mostly 15 blocks of 272 KB each: tone curve tables of color transforms, made when glyphs are drawn, when glass backdrop colors are sent to the render server, and when Core Animation checks a color space's gamma. AttributeGraph (SwiftUI inside the glass views) holds 4.4 MB, and HIToolbox maps 1.6 MB of keyboard layout data.
+
+### 12. Every window in sRGB (reverted)
+
+Change: each window set its color space to sRGB, so that sRGB colors need no conversion.
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| 34 | 72 MB | 38 MB | 54 MB |
+| 35 | 70 MB | 39 MB | 54 MB |
+
+No drop. Reverted.
