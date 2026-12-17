@@ -105,6 +105,12 @@ GREEN=$(printf '\033[32m') RED=$(printf '\033[31m') RESET=$(printf '\033[0m')
 mem_mb() {
 	footprint "$1" 2>/dev/null | awk '/Footprint:/ { for (i = 1; i < NF; i++) if ($i == "Footprint:") { v = $(i + 1); u = $(i + 2) } } END { if (u == "KB") v /= 1024; if (u == "GB") v *= 1024; print int(v) }'
 }
+# Where the memory of process $1 goes, for the memory work in MEMORY_PROMPT.md: footprint by kind, vmmap regions and the biggest heap classes.
+mem_detail() {
+	footprint "$1" 2>&1 | sed -n '/Dirty/,/TOTAL/p' | sed 's/^/  fp| /' >>"$RESULTS"
+	vmmap --summary "$1" 2>&1 | sed -n '/^REGION TYPE/,/^TOTAL, minus/p' | sed 's/^/  vm| /' >>"$RESULTS"
+	heap -sortBySize "$1" 2>&1 | sed -n '/COUNT *BYTES/,$p' | head -30 | sed 's/^/  hp| /' >>"$RESULTS"
+}
 usage() {
 	usage_pid=$(app_pid | head -1)
 	if [ -z "$usage_pid" ]; then
@@ -1238,7 +1244,7 @@ m4_memory_and_idle() {
 	check "Lookout is still running, once" '[ -n "$pid" ] && [ "$(echo "$pid" | wc -l)" -eq 1 ]'
 	idle_sample "file windows open"
 	# The budget counts only two project windows and three file windows, so shell-1 and Projects are closed for the reading.
-	check "Lookout uses under 70 MB" 'before=$(mem_mb "$pid"); close_all_but_budget; wait_until 10 "five windows" "[ \"\$(lk_windows | wc -l | tr -d \" \")\" = 5 ]"; says "windows, memory with all open" "$(lk_windows | tr "\n" ";") $before MB"; heap -s "$pid" 2>&1 | grep -E "^(Process|All zones)" >>"$RESULTS"; vmmap --summary "$pid" 2>&1 | grep -E "^(MALLOC|Physical footprint|TOTAL)" >>"$RESULTS"; mb=$(mem_mb "$pid") && says footprint "$mb MB" && [ "$mb" -gt 0 ] && [ "$mb" -lt 70 ]'
+	check "Lookout uses under 70 MB" 'before=$(mem_mb "$pid"); close_all_but_budget; wait_until 10 "five windows" "[ \"\$(lk_windows | wc -l | tr -d \" \")\" = 5 ]"; says "windows, memory with all open" "$(lk_windows | tr "\n" ";") $before MB"; heap -s "$pid" 2>&1 | grep -E "^(Process|All zones)" >>"$RESULTS"; vmmap --summary "$pid" 2>&1 | grep -E "^(MALLOC|Physical footprint|TOTAL)" >>"$RESULTS"; mem_detail "$pid"; mb=$(mem_mb "$pid") && says footprint "$mb MB" && [ "$mb" -gt 0 ] && [ "$mb" -lt 70 ]'
 	check "all file and diff windows closed" 'lk_windows | grep " — fixture · " | while IFS= read -r w; do lk_close "$w"; done; lk_close "$BW"; wait_until 10 "the file windows to close" "! lk_windows | grep -q \" — fixture · \""'
 	check "no git child process is left" '[ -z "$(git_children "$pid")" ]'
 }
@@ -1603,7 +1609,7 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ]; then
 	if $FIX_OPEN; then
 		if check "only the fixture window is open" '{ ! lk_windows | grep -qx Projects || lk_close Projects; }; wait_until 5 "the Projects window to close" "! lk_windows | grep -qx Projects"; says windows "$(lk_windows | tr "\n" ";")"; [ "$(lk_windows)" = "$FW" ]'; then
 			idle_sample "one project window"
-			check "one project window uses under 40 MB" 'mb=$(mem_mb "$pid"); says memory "$mb MB"; [ "$mb" -gt 0 ] && [ "$mb" -lt 40 ]'
+			check "one project window uses under 40 MB" 'mb=$(mem_mb "$pid"); says memory "$mb MB"; mem_detail "$pid"; [ "$mb" -gt 0 ] && [ "$mb" -lt 40 ]'
 			check "one project window has 0 child processes" '[ "$(lookout_children "$pid")" = 0 ]'
 		else
 			skip "one project window: idle, memory and children" "only the fixture window open"
@@ -1616,14 +1622,14 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ]; then
 		check "no git process is left after the burst" '[ -z "$(git_children "$pid")" ]'
 		# The 200 new files are listed while they exist, so memory is measured after they are gone.
 		check "the burst files are gone and the Changes badge went back" 'rm -rf "$FIX/m6-burst"; wait_until 15 "the Changes badge to go back" "[ \"\$(changes_badge)\" = \"\$badge\" ]"'
-		check "no lasting memory growth after the burst" 'after=$(mem_mb "$pid"); says memory "$before → $after MB"; [ $((after - before)) -lt 5 ]'
+		check "no lasting memory growth after the burst" 'after=$(mem_mb "$pid"); says memory "$before → $after MB"; mem_detail "$pid"; [ $((after - before)) -lt 5 ]'
 
 		echo "== M6 Budget: two project windows and three file windows"
 		if check "the fixture-b window opened for the budget" '{ lk_windows | grep -qxF "$BW" || lk_open_project "$FIXB"; } && lk_wait "$BW"' &&
 			check "README.md, samples/main.rs and samples/notes.md opened in file windows" 'lk_press "$FW" Files && { lk_windows | grep -q "^README.md " || lk_click "$FW" AXStaticText README.md; } && { lk_find "$FW" AXStaticText main.rs | grep -q . || lk_click "$FW" AXStaticText samples; } && { lk_windows | grep -q "^main.rs " || lk_click "$FW" AXStaticText main.rs; } && { lk_windows | grep -q "^notes.md " || lk_click "$FW" AXStaticText notes.md; } && wait_until 10 "three file windows" "[ \"\$(lk_windows | grep -c \" · \")\" = 3 ]"'; then
 			if check "two project windows and three file windows are open, and nothing else" 'says windows "$(lk_windows | tr "\n" ";")"; [ "$(lk_windows | grep -c "^Lookout — ")" = 2 ] && [ "$(lk_windows | grep -c " · ")" = 3 ] && [ "$(lk_windows | wc -l | tr -d " ")" = 5 ]'; then
 				idle_sample "two project windows and three file windows"
-				check "two project windows and three file windows use under 70 MB" 'mb=$(mem_mb "$pid"); says memory "$mb MB"; [ "$mb" -gt 0 ] && [ "$mb" -lt 70 ]'
+				check "two project windows and three file windows use under 70 MB" 'mb=$(mem_mb "$pid"); says memory "$mb MB"; mem_detail "$pid"; [ "$mb" -gt 0 ] && [ "$mb" -lt 70 ]'
 				check "two project windows and three file windows have 0 child processes" '[ "$(lookout_children "$pid")" = 0 ]'
 			else
 				skip "two project windows and three file windows: idle, memory and children" "exactly those five windows open"
