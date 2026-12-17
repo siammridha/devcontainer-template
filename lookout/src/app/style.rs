@@ -80,29 +80,13 @@ pub fn hex(color: impl Into<Rgba>) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(part(16), part(8), part(0), alpha)
 }
 
-pub fn rounded(bounds: NSRect, fill: Option<&NSColor>, border: Option<&NSColor>, radius: f64) {
-    let rect = match border {
-        Some(_) => NSRect::new(
-            NSPoint::new(bounds.origin.x + 0.5, bounds.origin.y + 0.5),
-            NSSize::new(bounds.size.width - 1.0, bounds.size.height - 1.0),
-        ),
-        None => bounds,
-    };
-    let r = if border.is_some() {
-        radius - 0.5
-    } else {
-        radius
-    };
-    let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, r, r);
-    if let Some(fill) = fill {
-        fill.setFill();
-        path.fill();
-    }
-    if let Some(border) = border {
-        border.setStroke();
-        path.setLineWidth(1.0);
-        path.stroke();
-    }
+// A drawRect: view gets its own backing store and a display list that macOS 26 replays through Metal.
+pub fn rounded(view: &NSView, fill: Option<&NSColor>, border: Option<&NSColor>, radius: f64) {
+    let Some(layer) = view.layer() else { return };
+    layer.setBackgroundColor(fill.map(|c| c.CGColor()).as_deref());
+    layer.setBorderColor(border.map(|c| c.CGColor()).as_deref());
+    layer.setBorderWidth(if border.is_some() { 1.0 } else { 0.0 });
+    layer.setCornerRadius(radius);
 }
 
 fn inside(view: &NSView, event: &NSEvent) -> bool {
@@ -190,10 +174,15 @@ define_class!(
             true
         }
 
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty: NSRect) {
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(updateLayer))]
+        fn update_layer(&self) {
             let ivars = self.ivars();
-            rounded(self.bounds(), ivars.fill.borrow().as_deref(), None, ivars.radius);
+            rounded(self, ivars.fill.borrow().as_deref(), None, ivars.radius);
         }
     }
 );
@@ -296,19 +285,22 @@ define_class!(
     pub struct FlatButton;
 
     impl FlatButton {
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty: NSRect) {
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(updateLayer))]
+        fn update_layer(&self) {
             let ivars = self.ivars();
             let hover = ivars.hover.get() && self.isEnabled();
-            let bounds = self.bounds();
             match ivars.kind {
-                Kind::Icon(_) if hover => rounded(bounds, Some(&hex(Rgba(WHITE, 0.1))), None, 6.0),
-                Kind::Icon(_) => {}
-                Kind::Chip => rounded(bounds, Some(&hex(CHIP)), None, 4.0),
+                Kind::Icon(_) if hover => rounded(self, Some(&hex(Rgba(WHITE, 0.1))), None, 6.0),
+                Kind::Chip => rounded(self, Some(&hex(CHIP)), None, 4.0),
                 Kind::Sync(_) if hover => {
-                    rounded(bounds, Some(&hex(BUTTON_FILL)), Some(&hex(LINE)), 5.0);
+                    rounded(self, Some(&hex(BUTTON_FILL)), Some(&hex(LINE)), 5.0);
                 }
-                Kind::Sync(_) => {}
+                Kind::Icon(_) | Kind::Sync(_) => rounded(self, None, None, 0.0),
             }
         }
 
@@ -529,7 +521,6 @@ pub struct RowIvars {
     hover: Cell<bool>,
     hover_alpha: f64,
     radius: f64,
-    double: Option<Sel>,
     menu: Option<Sel>,
 }
 
@@ -546,13 +537,16 @@ define_class!(
             true
         }
 
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty: NSRect) {
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(updateLayer))]
+        fn update_layer(&self) {
             let ivars = self.ivars();
-            if ivars.hover.get() {
-                let fill = hex(Rgba(WHITE, ivars.hover_alpha));
-                rounded(self.bounds(), Some(&fill), None, ivars.radius);
-            }
+            let fill = ivars.hover.get().then(|| hex(Rgba(WHITE, ivars.hover_alpha)));
+            rounded(self, fill.as_deref(), None, ivars.radius);
         }
 
         #[unsafe(method(hitTest:))]
@@ -585,12 +579,9 @@ define_class!(
             if !inside(self, event) {
                 return;
             }
-            let action = match event.clickCount() {
-                1 => self.action(),
-                2 => self.ivars().double,
-                _ => None,
-            };
-            self.send(action);
+            if event.clickCount() == 1 {
+                self.send(self.action());
+            }
         }
 
         #[unsafe(method(rightMouseDown:))]
@@ -600,7 +591,7 @@ define_class!(
 
         #[unsafe(method(lookoutPress))]
         fn lookout_press(&self) {
-            self.send(self.ivars().double.or(self.action()));
+            self.send(self.action());
         }
 
         #[unsafe(method_id(accessibilityChildren))]
@@ -671,7 +662,6 @@ impl RowControl {
         hover_alpha: f64,
         radius: f64,
         click: Option<Sel>,
-        double: Option<Sel>,
         menu: Option<Sel>,
         tag: usize,
         target: Option<&AnyObject>,
@@ -680,7 +670,6 @@ impl RowControl {
             hover: Cell::new(false),
             hover_alpha,
             radius,
-            double,
             menu,
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
@@ -716,45 +705,49 @@ define_class!(
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
-            let k = self.bounds().size.width / 64.0;
-            let p = |x: f64, y: f64| NSPoint::new(x * k, y * k);
-            let square = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                NSRect::new(p(2.0, 2.0), NSSize::new(60.0 * k, 60.0 * k)),
-                14.0 * k,
-                14.0 * k,
-            );
-            if let Some(gradient) = NSGradient::initWithStartingColor_endingColor(
-                NSGradient::alloc(),
-                &hex(0x3b1d3a),
-                &hex(0xc2546a),
-            ) {
-                gradient.drawInBezierPath_angle(&square, 90.0);
-            }
-            let path = NSBezierPath::bezierPath();
-            for x in [21.0, 43.0] {
-                path.appendBezierPathWithOvalInRect(NSRect::new(
-                    p(x - 9.0, 29.0),
-                    NSSize::new(18.0 * k, 18.0 * k),
-                ));
-            }
-            for line in [
-                &[(30.0, 38.0), (34.0, 38.0)][..],
-                &[(14.0, 30.0), (19.0, 17.0), (26.0, 17.0), (27.0, 28.0)],
-                &[(50.0, 30.0), (45.0, 17.0), (38.0, 17.0), (37.0, 28.0)],
-            ] {
-                path.moveToPoint(p(line[0].0, line[0].1));
-                for &(x, y) in &line[1..] {
-                    path.lineToPoint(p(x, y));
-                }
-            }
-            path.setLineWidth(4.0 * k);
-            path.setLineCapStyle(NSLineCapStyle::Round);
-            path.setLineJoinStyle(NSLineJoinStyle::Round);
-            hex(0xffd9a0).setStroke();
-            path.stroke();
+            draw_app_icon(self.bounds().size.width);
         }
     }
 );
+
+fn draw_app_icon(side: f64) {
+    let k = side / 64.0;
+    let p = |x: f64, y: f64| NSPoint::new(x * k, y * k);
+    let square = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+        NSRect::new(p(2.0, 2.0), NSSize::new(60.0 * k, 60.0 * k)),
+        14.0 * k,
+        14.0 * k,
+    );
+    if let Some(gradient) = NSGradient::initWithStartingColor_endingColor(
+        NSGradient::alloc(),
+        &hex(0x3b1d3a),
+        &hex(0xc2546a),
+    ) {
+        gradient.drawInBezierPath_angle(&square, 90.0);
+    }
+    let path = NSBezierPath::bezierPath();
+    for x in [21.0, 43.0] {
+        path.appendBezierPathWithOvalInRect(NSRect::new(
+            p(x - 9.0, 29.0),
+            NSSize::new(18.0 * k, 18.0 * k),
+        ));
+    }
+    for line in [
+        &[(30.0, 38.0), (34.0, 38.0)][..],
+        &[(14.0, 30.0), (19.0, 17.0), (26.0, 17.0), (27.0, 28.0)],
+        &[(50.0, 30.0), (45.0, 17.0), (38.0, 17.0), (37.0, 28.0)],
+    ] {
+        path.moveToPoint(p(line[0].0, line[0].1));
+        for &(x, y) in &line[1..] {
+            path.lineToPoint(p(x, y));
+        }
+    }
+    path.setLineWidth(4.0 * k);
+    path.setLineCapStyle(NSLineCapStyle::Round);
+    path.setLineJoinStyle(NSLineJoinStyle::Round);
+    hex(0xffd9a0).setStroke();
+    path.stroke();
+}
 
 pub fn app_icon(mtm: MainThreadMarker, side: f64) -> Retained<AppIcon> {
     let this: Retained<AppIcon> = unsafe { msg_send![AppIcon::alloc(mtm), init] };
@@ -762,14 +755,13 @@ pub fn app_icon(mtm: MainThreadMarker, side: f64) -> Retained<AppIcon> {
     this
 }
 
-pub fn dock_image(mtm: MainThreadMarker) -> Option<Retained<NSImage>> {
-    let view = app_icon(mtm, 512.0);
-    let rect = view.bounds();
-    let bitmap = view.bitmapImageRepForCachingDisplayInRect(rect)?;
-    view.cacheDisplayInRect_toBitmapImageRep(rect, &bitmap);
-    let image = NSImage::initWithSize(NSImage::alloc(), rect.size);
-    image.addRepresentation(&bitmap);
-    Some(image)
+// AppKit keeps two bitmaps of this size; 256 pt still covers the Dock's largest tile (128 pt) at 2x.
+pub fn dock_image() -> Retained<NSImage> {
+    let draw = RcBlock::new(|to: NSRect| {
+        draw_app_icon(to.size.width);
+        Bool::YES
+    });
+    NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(256.0, 256.0), true, &draw)
 }
 
 pub fn dot_image(mtm: MainThreadMarker, color: u32, diameter: f64) -> Option<Retained<NSImage>> {
@@ -1345,6 +1337,8 @@ pub fn glass_icon_group(
             label: item.label,
         };
         let button = glass_icon_button(mtm, spec, item.action, item.tag, target);
+        // A glass bezel runs its own SwiftUI graph; the group's glass already sits under these buttons.
+        button.setBordered(false);
         button.setContentTintColor(Some(&hex(DIM)));
         add(&content, &button);
         eq(&button.leadingAnchor(), &content.leadingAnchor(), x);
@@ -1606,7 +1600,9 @@ pub fn status_dot(
     });
     let this: Retained<StatusDot> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
     this.setTranslatesAutoresizingMaskIntoConstraints(false);
-    under_glass(mtm, &this, &this.ivars().color, radius);
+    let color = &this.ivars().color;
+    add(&this, color);
+    fill(color, &this);
     size(&this, diameter, diameter);
     static_text(&this, id, label);
     this

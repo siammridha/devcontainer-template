@@ -10,7 +10,7 @@ APP="$HERE/build/$(cat "$HERE/build/app" 2>/dev/null || echo Lookout.app)"
 RESULTS="$HERE/build/results.txt"
 
 source_hash() {
-	(cd "$HERE" && find src terminal/src icons Cargo.toml Cargo.lock terminal/Cargo.toml vm-build.sh -type f -exec shasum {} + | sort -k2 | shasum | cut -d' ' -f1)
+	(cd "$HERE" && find src terminal/src icons build-icons.rs Cargo.toml Cargo.lock terminal/Cargo.toml vm-build.sh -type f -exec shasum {} + | sort -k2 | shasum | cut -d' ' -f1)
 }
 app_built() {
 	[ -f "$APP/Contents/MacOS/Lookout" ] && [ "$(source_hash)" = "$(cat "$HERE/build/built.hash" 2>/dev/null)" ]
@@ -131,6 +131,25 @@ GREEN=$(printf '\033[32m') RED=$(printf '\033[31m') RESET=$(printf '\033[0m')
 mem_mb() {
 	footprint "$1" 2>/dev/null | awk '/Footprint:/ { for (i = 1; i < NF; i++) if ($i == "Footprint:") { v = $(i + 1); u = $(i + 2) } } END { if (u == "KB") v /= 1024; if (u == "GB") v *= 1024; print int(v) }'
 }
+# Where the memory of process $1 goes, for the memory work in MEMORY_PROMPT.md: footprint by kind, vmmap regions and malloc zones, and the biggest heap classes.
+mem_detail() {
+	footprint "$1" 2>&1 | sed -n '/Dirty/,/TOTAL/p' | sed 's/^/  fp| /' >>"$RESULTS"
+	vmmap --summary "$1" 2>&1 | sed -n '/^REGION TYPE/,/^TOTAL, minus/p; /^MALLOC ZONE/,/^TOTAL/p' | sed 's/^/  vm| /' >>"$RESULTS"
+	heap -sortBySize "$1" >"$HERE/build/heap.txt" 2>&1
+	sed -n '/^All zones: .*bytes)/p; /COUNT *BYTES/,$p' "$HERE/build/heap.txt" | head -31 | sed 's/^/  hp| /' >>"$RESULTS"
+	# Live windows by class, so a closed window that is never freed shows.
+	grep -E ' (Lookout[A-Za-z]*|NSWindow|NSThemeFrame|NSScrollView) ' "$HERE/build/heap.txt" | sed 's/^/  wn| /' >>"$RESULTS"
+	leaks "$1" >"$HERE/build/leaks.txt" 2>&1
+	{ grep -E "leaks for" "$HERE/build/leaks.txt"; awk '/^Leak: / { t = $0; sub(/^.*zone: [^ ]+ +/, "", t); n[t]++ } END { for (k in n) print n[k], k }' "$HERE/build/leaks.txt" | sort -rn | head -20; } | sed 's/^/  lk| /' >>"$RESULTS"
+	[ -z "$STACKS" ] && return
+	STACKS_N=$((STACKS_N + 1))
+	malloc_history "$1" -allBySize >"$HERE/build/stacks-$STACKS_N.txt" 2>&1
+	malloc_history "$1" -highWaterMark -allBySize >"$HERE/build/stacks-$STACKS_N-peak.txt" 2>&1
+	echo "  stacks: build/stacks-$STACKS_N.txt and build/stacks-$STACKS_N-peak.txt" >>"$RESULTS"
+}
+# With build/stacks present, Lookout runs with malloc stack logging, and mem_detail saves the call stacks that hold its memory.
+STACKS=$([ -f "$HERE/build/stacks" ] && echo "--env MallocStackLogging=1")
+STACKS_N=0
 usage() {
 	usage_pid=$(app_pid | head -1)
 	if [ -z "$usage_pid" ]; then
@@ -149,6 +168,7 @@ record() {
 	echo "$1  $2 [$USAGE, ${SECS:-0} s]" >>"$RESULTS"
 	if [ "$1" = PASS ]; then color=$GREEN; else color=$RED; fi
 	echo "$color$1$RESET  $2 [$USAGE, ${SECS:-0} s]"
+	[ -n "${usage_pid:-}" ] && [ -f "$HERE/build/detail-at" ] && grep -qxF "$2" "$HERE/build/detail-at" && mem_detail "$usage_pid"
 	[ "$1" = PASS ] || { FAILED=$((FAILED + 1)); pause_on_fail "$2"; }
 }
 # Claude answers a pause with build/continue (go on from here), build/retry (run this check again with its fixed code from disk), build/rewind (inside the m4-new.rs steps only: close their windows and run them again from REWIND_AT with fixed code from disk) or build/verdict (stop or rerun, handled by the loop).
@@ -293,6 +313,19 @@ keep() {
 }
 dock_rect() {
 	osascript -e 'tell application "System Events" to tell process "Dock" to tell UI element "Lookout" of list 1' -e 'set {x, y} to position' -e 'set {w, h} to size' -e 'return (x as text) & " " & y & " " & w & " " & h' -e 'end tell' 2>>"$RESULTS"
+}
+primary_size() {
+	osascript -l JavaScript -e "ObjC.import('AppKit'); const f = \$.NSScreen.screens.objectAtIndex(0).frame; f.size.width + ' ' + f.size.height" 2>>"$RESULTS"
+}
+dock_on_screen() {
+	r=$(dock_rect) && set -- $r $(primary_size) && [ "$1" -ge 0 ] && [ $(($1 + $3)) -le "$5" ] && [ "$2" -ge 0 ] && [ $(($2 + $4)) -le "$6" ]
+}
+# With more than one display the Dock stays on the display where the pointer last rested at the bottom edge.
+dock_on_main() {
+	dock_on_screen && return
+	set -- $(primary_size)
+	mouse "for (let t = 0; t < 10; t++) { ev(5, $1 / 2, $2 - 1); delay(0.1); }"
+	wait_until 5 "the Dock on the main display" dock_on_screen || { says "Dock icon rect, main display size" "$(dock_rect); $(primary_size)"; false; }
 }
 shortcut_of() {
 	lk -e "tell menu item \"$2\" of menu 1 of menu bar item \"$1\" of menu bar 1 to get {value of attribute \"AXMenuItemCmdChar\", value of attribute \"AXMenuItemCmdModifiers\"}"
@@ -570,6 +603,10 @@ changes_badge() {
 }
 app_pid() {
 	pgrep -x Lookout
+}
+# On a locked screen a new app does not finish launching, so it shows no window.
+screen_locked() {
+	ioreg -n Root -d1 -a | grep -A1 CGSSessionScreenIsLocked | grep -q true
 }
 front_window() {
 	osascript -e 'tell application "System Events"' -e 'set p to first process whose frontmost is true' -e 'if name of p is not "Lookout" then return ""' -e 'try' -e 'return name of window 1 of p' -e 'end try' -e 'return ""' -e 'end tell' 2>/dev/null
@@ -884,12 +921,16 @@ idle_ready() {
 	wait_until 5 "the child processes to exit" "[ \"\$(ps -ax -o ppid=,command= | awk -v p=\"\$pid\" '\$1 == p && !/ abduco -A /' | wc -l | tr -d ' ')\" = 0 ]" ||
 		{ says "Lookout's child processes (pid, command)" "$(ps -ax -o pid=,ppid=,command= | awk -v p="$pid" '$2 == p { $2 = ""; print }' | tr '\n' ';')"; return 1; }
 }
+# Without -c d, top shows idle wakeups since Lookout started, not over the last 10 s.
+idle_take() {
+	hands_off 30 && idle_ready && g0=$(cat "$TRACE" 2>/dev/null | wc -l) && sample=$(top -l 3 -s 10 -c d -pid "$pid" -stats cpu,idlew | tail -1) && g1=$(cat "$TRACE" 2>/dev/null | wc -l) && says "top, child processes after, git commands during" "$sample, $(lookout_children "$pid"), $((g1 - g0))" && keep sample
+}
 # idle_sample NAME [COMMAND]: COMMAND runs first, inside the step.
 idle_sample() {
 	_setup=${2:-:}
-	# The sample is taken inside the check, so a retry samples again.
-	check "$1: idle CPU is 0.0%" 'eval "$_setup" && hands_off 30 && idle_ready && g0=$(cat "$TRACE" 2>/dev/null | wc -l) && sample=$(top -l 3 -s 10 -pid "$pid" -stats cpu,idlew | tail -1) && g1=$(cat "$TRACE" 2>/dev/null | wc -l) && says "top, child processes after, git commands during" "$sample, $(lookout_children "$pid"), $((g1 - g0))" && keep sample && [ "$(echo "$sample" | awk "{print \$1}")" = 0.0 ]'
-	check "$1: no idle wakeups" '[ "$(echo "$sample" | awk "{print \$2}")" = 0 ]'
+	# The wakeups check uses up the sample, so a retry of either check samples again.
+	check "$1: idle CPU is 0.0%" 'eval "$_setup" && idle_take && [ "$(echo "$sample" | awk "{print \$1}")" = 0.0 ]'
+	check "$1: no idle wakeups" '{ [ -n "$sample" ] || idle_take; } && _w=$(echo "$sample" | awk "{print \$2}") && sample= && [ "$_w" = 0 ]'
 }
 git_children() {
 	ps -ax -o ppid=,comm= | awk -v p="$1" '$1 == p && $2 ~ /git$/'
@@ -1175,7 +1216,7 @@ app_current() {
 		wait_for_quit || return 1
 	fi
 	[ -s "$HERE/build/reopen" ] || { says Lookout "not running, and build/reopen does not list its windows"; return 1; }
-	open "$APP" && lk_wait Projects 20 || return 1
+	open $STACKS "$APP" && lk_wait Projects 20 || return 1
 	if grep -qxF "$FW" "$HERE/build/reopen"; then lk_open_project "$FIX" && lk_wait "$FW" 10 || return 1; fi
 	if grep -qxF "$BW" "$HERE/build/reopen"; then lk_open_project "$FIXB" && lk_wait "$BW" 10 || return 1; fi
 	grep -qx Projects "$HERE/build/reopen" || lk_close Projects
@@ -1230,9 +1271,9 @@ fi
 FIX_UP=false
 case "$ONLY" in m6 | m6-budget) ;; *)
 	echo "== M1 smoke checks"
-	check "the fixture is clean and Lookout is opened" 'clean_fixture; open "$APP"'
+	check "the fixture is clean and Lookout is opened" 'clean_fixture; open $STACKS "$APP"'
 	check "the app is running" 'wait_until 10 "Lookout to start" "[ -n \"\$(app_pid)\" ]"'
-	check "the Projects window opened" 'lk_wait Projects 20'
+	check "the Projects window opened" 'lk_wait Projects 20 || { says "screen locked" "$(screen_locked && echo yes || echo no)"; false; }'
 	if check "the fixture window opened" '{ lk_windows | grep -qxF "$FW" || lk_open_project "$FIX"; } && lk_wait "$FW" 10'; then
 		if check "the fixture container is running" 'start_container "$FW" && running "$FW"'; then
 			FIX_UP=true
@@ -1254,7 +1295,7 @@ elif [ -z "$ONLY" ]; then
 	check "the Lookout menu has Change Project List Location…" 'lk_menu_items Lookout | grep -q "^Change Project List Location…|"'
 
 	echo "== M1 look"
-	check "the Dock icon is purple to pink" 'hues=$(look_at hues "$(dock_rect)"); says hues "$hues"; echo "$hues" | grep -Eq "purple|pink"'
+	check "the Dock icon is purple to pink" 'dock_on_main && hues=$(look_at hues "$(dock_rect)"); says hues "$hues"; echo "$hues" | grep -Eq "purple|pink"'
 	check "the Projects window has a dark gray title bar with a thin line under it" 'title_bar_ok Projects'
 	check "the Projects window shows the binoculars icon left of Lookout" 'to_front Projects && hues=$(look_at hues "$(left_of "$(lk_rect Projects AXStaticText Lookout)" 44)"); says hues "$hues"; echo "$hues" | grep -Eq "purple|pink"'
 	check "a thin line is under the Projects header" 'to_front Projects && [ -n "$(look_at rowlines "$(at "$(lk_rect Projects AXStaticText Lookout)" x "y + h" 80 40)")" ]'
@@ -1362,7 +1403,7 @@ m4_memory_and_idle() {
 	check "Lookout is still running, once" '[ -n "$pid" ] && [ "$(echo "$pid" | wc -l)" -eq 1 ]'
 	idle_sample "file windows open"
 	# The budget counts only two project windows and three file windows, so shell-1 and Projects are closed for the reading.
-	check "Lookout uses under 70 MB" 'before=$(mem_mb "$pid"); close_all_but_budget; wait_until 10 "five windows" "[ \"\$(lk_windows | wc -l | tr -d \" \")\" = 5 ]"; says "windows, memory with all open" "$(lk_windows | tr "\n" ";") $before MB"; heap -s "$pid" 2>&1 | grep -E "^(Process|All zones)" >>"$RESULTS"; vmmap --summary "$pid" 2>&1 | grep -E "^(MALLOC|Physical footprint|TOTAL)" >>"$RESULTS"; mb=$(mem_mb "$pid") && says footprint "$mb MB" && [ "$mb" -gt 0 ] && [ "$mb" -lt 70 ]'
+	check "Lookout uses under 70 MB" 'before=$(mem_mb "$pid"); close_all_but_budget; wait_until 10 "five windows" "[ \"\$(lk_windows | wc -l | tr -d \" \")\" = 5 ]"; says "windows, memory with all open" "$(lk_windows | tr "\n" ";") $before MB"; heap -s "$pid" 2>&1 | grep -E "^(Process|All zones)" >>"$RESULTS"; vmmap --summary "$pid" 2>&1 | grep -E "^(MALLOC|Physical footprint|TOTAL)" >>"$RESULTS"; mem_detail "$pid"; mb=$(mem_mb "$pid") && says footprint "$mb MB" && [ "$mb" -gt 0 ] && [ "$mb" -lt 70 ]'
 	check "all file and diff windows closed" 'file_windows | while IFS= read -r w; do lk_close "$w"; done; lk_close "$BW"; wait_until 10 "the file windows to close" "[ -z \"\$(file_windows)\" ]"'
 	check "no git child process is left" '[ -z "$(git_children "$pid")" ]'
 }
@@ -1594,7 +1635,7 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ] || [ "$ONLY" = 
 	if [ "$ONLY" != m6-budget ] && [ "$ONLY" != memory ]; then
 	echo "== M6 fixture on port 18080"
 	check "fixture-b's container is stopped" 'stop_fixb'
-	check "Lookout is open" '[ -n "$(app_pid)" ] || { open "$APP" && lk_wait Projects; }'
+	check "Lookout is open" '[ -n "$(app_pid)" ] || { open $STACKS "$APP" && lk_wait Projects; }'
 	FIX_UP=false
 	if check "the fixture window is open for M6" '{ lk_windows | grep -qxF "$FW" || lk_open_project "$FIX"; } && lk_wait "$FW"'; then
 		if check "the fixture container is running for M6" 'start_container "$FW" && running "$FW"'; then
@@ -1712,7 +1753,7 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ] || [ "$ONLY" = 
 	if check "fixture's container is running for the budget" 'devcontainer up --workspace-folder "$FIX" >/dev/null 2>&1' &&
 		check "closing every window quit Lookout" 'lk_close_all; wait_for_quit'; then
 		# git writes one line per command it runs to GIT_TRACE, so even a fast git status is counted.
-		if check "Lookout opened again with git tracing" '{ [ -n "$(app_pid)" ] || open --env "GIT_TRACE=$TRACE" "$APP"; } && lk_wait Projects'; then
+		if check "Lookout opened again with git tracing" '{ [ -n "$(app_pid)" ] || open $STACKS --env "GIT_TRACE=$TRACE" "$APP"; } && lk_wait Projects'; then
 			check "the fixture window opened for the budget" '{ lk_windows | grep -qxF "$FW" || lk_open_project "$FIX"; } && lk_wait "$FW"' && FIX_OPEN=true
 		fi
 	fi
@@ -1720,7 +1761,7 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ] || [ "$ONLY" = 
 	if $FIX_OPEN; then
 		if check "only the fixture window is open" '{ ! lk_windows | grep -qx Projects || lk_close Projects; }; wait_until 5 "the Projects window to close" "! lk_windows | grep -qx Projects"; says windows "$(lk_windows | tr "\n" ";")"; [ "$(lk_windows)" = "$FW" ]'; then
 			idle_sample "one project window"
-			check "one project window uses under 40 MB" 'mb=$(mem_mb "$pid"); says memory "$mb MB"; [ "$mb" -gt 0 ] && [ "$mb" -lt 40 ]'
+			check "one project window uses under 40 MB" 'mb=$(mem_mb "$pid"); says memory "$mb MB"; mem_detail "$pid"; [ "$mb" -gt 0 ] && [ "$mb" -lt 40 ]'
 			check "one project window has 0 child processes" 'wait_until 5 "Lookout to have no child processes" "[ \"\$(lookout_children \"\$pid\")\" = 0 ]" || { says children "$(ps -ax -o ppid=,pid=,etime=,command= | awk -v p="$pid" "\$1 == p" | cut -c1-200 | paste -sd ";" -)"; false; }'
 		else
 			skip "one project window: idle, memory and children" "only the fixture window open"
@@ -1734,14 +1775,14 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ] || [ "$ONLY" = 
 		check "no git process is left after the burst" 'wait_until 5 "git to finish" "[ -z \"\$(git_children \"\$pid\")\" ]"; left=$(git_children "$pid"); says "git processes left" "${left:-none}"; [ -z "$left" ]'
 		# The 200 new files are listed while they exist, so memory is measured after they are gone.
 		check "the burst files are gone and the Changes badge went back" 'rm -rf "$FIX/m6-burst"; wait_until 15 "the Changes badge to go back" "[ \"\$(changes_badge)\" = \"\$badge\" ]"'
-		check "no lasting memory growth after the burst" 'after=$(mem_mb "$pid"); says memory "$before → $after MB"; [ $((after - before)) -lt 5 ]'
+		check "no lasting memory growth after the burst" 'after=$(mem_mb "$pid"); says memory "$before → $after MB"; mem_detail "$pid"; [ $((after - before)) -lt 5 ]'
 
 		echo "== M6 Budget: two project windows and three file windows"
 		if check "the fixture-b window opened for the budget" '{ lk_windows | grep -qxF "$BW" || lk_open_project "$FIXB"; } && lk_wait "$BW"' &&
 			check "README.md, samples/main.rs and samples/notes.md opened in file windows" 'lk_press "$FW" rail.files AXRadioButton && { lk_windows | grep -q "^README.md " || lk_press "$FW" files.file.README.md; } && { [ -n "$(lk_find "$FW" AXButton files.file.samples/main.rs)" ] || lk_press "$FW" files.folder.samples; } && { lk_windows | grep -q "^main.rs " || lk_press "$FW" files.file.samples/main.rs; } && { lk_windows | grep -q "^notes.md " || lk_press "$FW" files.file.samples/notes.md; } && { wait_until 10 "three file windows" "[ \"\$(file_windows | grep -c .)\" = 3 ]" || { says windows "$(lk_windows | paste -sd ";" -)"; false; }; }'; then
 			if check "two project windows and three file windows are open, and nothing else" 'says windows "$(lk_windows | tr "\n" ";")"; [ "$(lk_windows | grep -c "^Lookout — ")" = 2 ] && [ "$(file_windows | grep -c .)" = 3 ] && [ "$(lk_windows | wc -l | tr -d " ")" = 5 ]'; then
 				idle_sample "two project windows and three file windows"
-				check "two project windows and three file windows use under 70 MB" 'mb=$(mem_mb "$pid"); says memory "$mb MB"; [ "$mb" -gt 0 ] && [ "$mb" -lt 70 ]'
+				check "two project windows and three file windows use under 70 MB" 'mb=$(mem_mb "$pid"); says memory "$mb MB"; mem_detail "$pid"; [ "$mb" -gt 0 ] && [ "$mb" -lt 70 ]'
 				check "two project windows and three file windows have 0 child processes" 'wait_until 5 "Lookout to have no child processes" "[ \"\$(lookout_children \"\$pid\")\" = 0 ]" || { says children "$(ps -ax -o ppid=,pid=,etime=,command= | awk -v p="$pid" "\$1 == p" | cut -c1-200 | paste -sd ";" -)"; false; }'
 			else
 				skip "two project windows and three file windows: idle, memory and children" "exactly those five windows open"

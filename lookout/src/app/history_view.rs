@@ -777,9 +777,7 @@ impl HistoryView {
                 match result {
                     Ok((changes, unpushed)) => {
                         ivars.unpushed.set(unpushed);
-                        ivars
-                            .files
-                            .replace(change_rows(&changes, file_list::theme()));
+                        ivars.files.replace(change_rows(&changes));
                         this.show_note(None);
                     }
                     Err(e) => this.show_note(Some(&e)),

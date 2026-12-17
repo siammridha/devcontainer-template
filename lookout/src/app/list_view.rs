@@ -116,11 +116,15 @@ define_class!(
             true
         }
 
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty: NSRect) {
-            if self.ivars().hover.get() {
-                rounded(self.bounds(), Some(&hex(Rgba(WHITE, 0.04))), None, 8.0);
-            }
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(updateLayer))]
+        fn update_layer(&self) {
+            let fill = self.ivars().hover.get().then(|| hex(Rgba(WHITE, 0.04)));
+            rounded(self, fill.as_deref(), None, 8.0);
         }
 
         #[unsafe(method(mouseEntered:))]
