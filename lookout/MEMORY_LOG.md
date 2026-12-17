@@ -255,3 +255,20 @@ Change: each window set its color space to sRGB, so that sRGB colors need no con
 | 35 | 70 MB | 39 MB | 54 MB |
 
 No drop. Reverted.
+
+### 13. malloc gives freed pages back at once (kept)
+
+Change: the app's `Info.plist` sets `MallocSpaceEfficient=1` in `LSEnvironment`, so macOS starts Lookout with it. libmalloc reads it before it sets up xzone malloc. xzone then uses one slot set instead of one per CPU cluster, has no deferred reclaim and no per-thread batches, and gives a freed segment back to the system at once.
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| 36 | 53 MB | 28 MB | 43 MB |
+| 37 | 53 MB | 28 MB | 46 MB |
+| 38 | 55 MB | 28 MB | 43 MB |
+| **median** | **53 MB** | **28 MB** | **43 MB** |
+
+A drop of 9.5 / 9.5 / 6 MB against iteration 7 (62.5 / 37.5 / 49). Free space kept in the default zone fell from about 40% to 0–2%. Highest memory in a run fell to 53–55 MB.
+
+Full run 39 (all steps, this change): every check passed.
+
+Run 37 paused on "two project windows and three file windows: no idle wakeups": 1, then 2, 2 and 2 wakeups in 10 s at 0.0% CPU. A 10 s `sample` found all three threads blocked the whole time (main, event thread, one parked worker thread). Lookout logged nothing while idle, no file in either fixture changed, no git ran, and the system had 51% memory free. Runs 36 and 38 of this build read 0 at every idle step, and so did 26 earlier runs; run 31 (iteration 7 code) read 1 at the same step. So, as in run 24, it was a state of that app instance, not of this change.
