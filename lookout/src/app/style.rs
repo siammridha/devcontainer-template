@@ -521,7 +521,6 @@ pub struct RowIvars {
     hover: Cell<bool>,
     hover_alpha: f64,
     radius: f64,
-    double: Option<Sel>,
     menu: Option<Sel>,
 }
 
@@ -580,12 +579,9 @@ define_class!(
             if !inside(self, event) {
                 return;
             }
-            let action = match event.clickCount() {
-                1 => self.action(),
-                2 => self.ivars().double,
-                _ => None,
-            };
-            self.send(action);
+            if event.clickCount() == 1 {
+                self.send(self.action());
+            }
         }
 
         #[unsafe(method(rightMouseDown:))]
@@ -595,7 +591,7 @@ define_class!(
 
         #[unsafe(method(lookoutPress))]
         fn lookout_press(&self) {
-            self.send(self.ivars().double.or(self.action()));
+            self.send(self.action());
         }
 
         #[unsafe(method_id(accessibilityChildren))]
@@ -666,7 +662,6 @@ impl RowControl {
         hover_alpha: f64,
         radius: f64,
         click: Option<Sel>,
-        double: Option<Sel>,
         menu: Option<Sel>,
         tag: usize,
         target: Option<&AnyObject>,
@@ -675,7 +670,6 @@ impl RowControl {
             hover: Cell::new(false),
             hover_alpha,
             radius,
-            double,
             menu,
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };

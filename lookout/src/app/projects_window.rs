@@ -238,7 +238,6 @@ impl ProjectsWindow {
             HOVER.1,
             8.0,
             Some(sel!(openProject:)),
-            None,
             Some(sel!(showRowMenu:)),
             index,
             Some(self),
