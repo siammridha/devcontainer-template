@@ -39,6 +39,8 @@ icon = "server"
 
 The file and folder icons in `icons/` are from [file-icons/vscode](https://github.com/file-icons/vscode) (MIT, see `icons/LICENSE.md`): five icon fonts and `file-icons-icon-theme.json`, which maps file names, extensions and folder names to a colored glyph, matched as VS Code does. `build-icons.rs` turns the theme into fixed tables inside the app at build time, so it is never parsed or held on the heap; `vm-build.sh` copies the fonts into `Lookout.app/Contents/Resources/icons`; The folder chevrons are VS Code's codicons: `icons/codicon.ttf` from `@vscode/codicons` (CC BY 4.0, see `icons/codicon-LICENSE`). Lookout reads them from there at runtime, so the app shows no file icons or chevrons when run outside the bundle. Names with no status use VS Code's foreground `#cccccc`; as in VS Code, an icon with no theme color (such as the plain folder) takes its name's color.
 
+Panels, badges, dots, flat buttons and row hovers are plain rounded fills, so they set their layer's color, border and corner radius in `updateLayer` instead of drawing: on macOS 26 a view that draws in `drawRect:` gets its own backing store and a display list that Core Animation replays through Metal.
+
 The terminal view is in `terminal/`, taken from cterm (MIT, see `terminal/LICENSE-cterm`). It redraws only when output arrives, so an open terminal on an idle shell uses no CPU.
 
 ## The project list

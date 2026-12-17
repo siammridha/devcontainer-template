@@ -165,3 +165,30 @@ At the M4 gate the default zone's dirty plus swapped pages were 44.2 MB (run 17)
 The heap at the M4 gate holds 97,345 blocks with no class (16.3 MB of 36 MB), the biggest part by far. The next step is to find whose they are.
 
 Total change against the v2 baseline: unchanged from iteration 3.
+
+### Runs 19 to 21: call stacks at each gate (no change)
+
+Runs 19 and 21 ran the memory steps with `MallocStackLogging` (`build/stacks`), which inflates every reading, so their numbers only compare with each other. Run 20 tried an sRGB color space on every window: the ColorSync tables stayed at 4.74 MB (4.76 MB without it), so it was reverted.
+
+At one window (run 19) the accelerated drawing queue held about 6 MB: `CA::CG::Queue`, `AccelRenderer`, `new_metal_context` and 55 AGX render contexts of about 43 KB each. Every view that draws in `drawRect:` gets a backing store and a CGDisplayList, and on macOS 26 Core Animation replays that list through Metal. The JUCE fix for the same cost (github.com/Minimal-Audio/JUCE/pull/48) is `wantsUpdateLayer` with `updateLayer`.
+
+### 7. Plain fills set their layer instead of drawing (kept)
+
+Cause: Panel, FlatButton, RowControl and ListRow only fill a rounded rectangle, but they did it in `drawRect:`, so each one got a backing store and a display list replayed through Metal.
+
+Change: these four views return true from `wantsUpdateLayer`, and `updateLayer` sets the layer's background color, border and corner radius (`style::rounded`). The look is the same; the look checks in the full runs pass.
+
+Tests: `cargo nextest run` 169 passed; the macOS calls type-checked for `aarch64-apple-darwin`.
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| iteration 3 (median) | 71 MB | 42 MB | 58 MB |
+| 22 | 63 MB | 37 MB | 49 MB |
+| 23 | 62 MB | 38 MB | 49 MB |
+| median | 62.5 MB | 37.5 MB | 49 MB |
+
+Run 21 (call stacks, this change) against run 19: `CA::CG::Queue` went to 0, IOAccelerator graphics from 944 KB to 16 KB, and malloc at one window from 23.8 to 21.1 MB.
+
+Full runs: run 24 paused on "Files view open: no idle wakeups" (8 wakeups in 10 s, 0.0% CPU). A `sample` of 10 s found every thread blocked. A retry of that check read the same old sample, so `idle_sample` now clears the sample after the wakeups check uses it, and a retry samples again; the fresh sample also read 8. To compare, a retry rebuilt the app without this change and reopened it: 0 wakeups, but the reopen did not bring back the shell-1 terminal window that was open before, and the rest of run 24 ran the old build. Run 25 (full, this change, shell-1 open) read 0 wakeups in the Files view and at every other idle step, so the 8 wakeups were a state of run 24, not of this change. Run 25's FAILs: "double-click selects a word" (it copied nothing; the retry passed with no change, and run 24 passed it) and the M4 gate in a full run (77 MB). 347 checks passed.
+
+Total change against the v2 baseline: M4 gate 73 → 62.5 MB, one window 43 → 37.5 MB, budget 5 65 → 49 MB (medians of 2 runs).

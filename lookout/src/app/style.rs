@@ -80,29 +80,13 @@ pub fn hex(color: impl Into<Rgba>) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(part(16), part(8), part(0), alpha)
 }
 
-pub fn rounded(bounds: NSRect, fill: Option<&NSColor>, border: Option<&NSColor>, radius: f64) {
-    let rect = match border {
-        Some(_) => NSRect::new(
-            NSPoint::new(bounds.origin.x + 0.5, bounds.origin.y + 0.5),
-            NSSize::new(bounds.size.width - 1.0, bounds.size.height - 1.0),
-        ),
-        None => bounds,
-    };
-    let r = if border.is_some() {
-        radius - 0.5
-    } else {
-        radius
-    };
-    let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, r, r);
-    if let Some(fill) = fill {
-        fill.setFill();
-        path.fill();
-    }
-    if let Some(border) = border {
-        border.setStroke();
-        path.setLineWidth(1.0);
-        path.stroke();
-    }
+// A drawRect: view gets its own backing store and a display list that macOS 26 replays through Metal.
+pub fn rounded(view: &NSView, fill: Option<&NSColor>, border: Option<&NSColor>, radius: f64) {
+    let Some(layer) = view.layer() else { return };
+    layer.setBackgroundColor(fill.map(|c| c.CGColor()).as_deref());
+    layer.setBorderColor(border.map(|c| c.CGColor()).as_deref());
+    layer.setBorderWidth(if border.is_some() { 1.0 } else { 0.0 });
+    layer.setCornerRadius(radius);
 }
 
 fn inside(view: &NSView, event: &NSEvent) -> bool {
@@ -190,10 +174,15 @@ define_class!(
             true
         }
 
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty: NSRect) {
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(updateLayer))]
+        fn update_layer(&self) {
             let ivars = self.ivars();
-            rounded(self.bounds(), ivars.fill.borrow().as_deref(), None, ivars.radius);
+            rounded(self, ivars.fill.borrow().as_deref(), None, ivars.radius);
         }
     }
 );
@@ -296,19 +285,22 @@ define_class!(
     pub struct FlatButton;
 
     impl FlatButton {
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty: NSRect) {
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(updateLayer))]
+        fn update_layer(&self) {
             let ivars = self.ivars();
             let hover = ivars.hover.get() && self.isEnabled();
-            let bounds = self.bounds();
             match ivars.kind {
-                Kind::Icon(_) if hover => rounded(bounds, Some(&hex(Rgba(WHITE, 0.1))), None, 6.0),
-                Kind::Icon(_) => {}
-                Kind::Chip => rounded(bounds, Some(&hex(CHIP)), None, 4.0),
+                Kind::Icon(_) if hover => rounded(self, Some(&hex(Rgba(WHITE, 0.1))), None, 6.0),
+                Kind::Chip => rounded(self, Some(&hex(CHIP)), None, 4.0),
                 Kind::Sync(_) if hover => {
-                    rounded(bounds, Some(&hex(BUTTON_FILL)), Some(&hex(LINE)), 5.0);
+                    rounded(self, Some(&hex(BUTTON_FILL)), Some(&hex(LINE)), 5.0);
                 }
-                Kind::Sync(_) => {}
+                Kind::Icon(_) | Kind::Sync(_) => rounded(self, None, None, 0.0),
             }
         }
 
@@ -546,13 +538,16 @@ define_class!(
             true
         }
 
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty: NSRect) {
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(updateLayer))]
+        fn update_layer(&self) {
             let ivars = self.ivars();
-            if ivars.hover.get() {
-                let fill = hex(Rgba(WHITE, ivars.hover_alpha));
-                rounded(self.bounds(), Some(&fill), None, ivars.radius);
-            }
+            let fill = ivars.hover.get().then(|| hex(Rgba(WHITE, ivars.hover_alpha)));
+            rounded(self, fill.as_deref(), None, ivars.radius);
         }
 
         #[unsafe(method(hitTest:))]
