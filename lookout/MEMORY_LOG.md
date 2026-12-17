@@ -272,3 +272,27 @@ A drop of 9.5 / 9.5 / 6 MB against iteration 7 (62.5 / 37.5 / 49). Free space ke
 Full run 39 (all steps, this change): every check passed.
 
 Run 37 paused on "two project windows and three file windows: no idle wakeups": 1, then 2, 2 and 2 wakeups in 10 s at 0.0% CPU. A 10 s `sample` found all three threads blocked the whole time (main, event thread, one parked worker thread). Lookout logged nothing while idle, no file in either fixture changed, no git ran, and the system had 51% memory free. Runs 36 and 38 of this build read 0 at every idle step, and so did 26 earlier runs; run 31 (iteration 7 code) read 1 at the same step. So, as in run 24, it was a state of that app instance, not of this change.
+
+### 14. malloc with one magazine (reverted)
+
+Change: `MallocMaxMagazines=1` added next to `MallocSpaceEfficient=1`. xzone then also uses one type-isolation bucket instead of several.
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| 40 | 55 MB | 31 MB | 41 MB |
+| 41 | 54 MB | 33 MB | 41 MB |
+
+One window went up 3–5 MB against iteration 13, M4 up 1–2 MB, budget 5 down 2 MB. No clear drop, and it weakens a heap hardening. Reverted.
+
+### 15. Drop unused system libraries at link time (reverted)
+
+Cause tested: `objc2-app-kit`'s default features link CloudKit, CoreData, CoreImage and others that Lookout never calls, and each loaded library adds its own dirty `__DATA` pages.
+
+Change: the build script passes `-Wl,-dead_strip_dylibs` for macOS. The built binary then loads 6 libraries instead of 15 (CloudKit and CoreData gone).
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| 42 | 54 MB | 30 MB | 43 MB |
+| 43 | 57 MB | 34 MB | 42 MB |
+
+No drop against iteration 13 (53 / 28 / 43). AppKit loads the same frameworks itself. Reverted.
