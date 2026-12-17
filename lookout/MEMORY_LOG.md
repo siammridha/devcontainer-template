@@ -102,3 +102,45 @@ The CFData held at M4 is the same to the byte, and the totals stay inside the sp
 The same runs also took a `leaks` reading at each memory step: 2 to 4 blocks, 64 to 128 bytes. Closed windows are freed, so the memory at M4 is held by what is open.
 
 Total change against the v2 baseline: unchanged from iteration 3.
+
+### Run 14: where the heap grows (iteration 3 code, no change)
+
+A memory run of iteration 3's code, with readings right after the M4 steps listed in `build/detail-at`. At the start, Lookout opened but showed no window for about an hour while the Mac sat idle with no one at it; the window opened at once on a retry once the Mac was in use again.
+
+M4 gate 69 MB, one window 42 MB, budget 5 59 MB, leaks 2 to 4 blocks (128 bytes at most).
+
+| Step | Footprint | Heap allocated | Malloc Small dirty |
+|---|---|---|---|
+| clicking devcontainer-lock.json opened its diff | 58 MB | 31.6 MB | 30.8 MB |
+| devcontainer.json opened in a file window | 112 MB | 34.4 MB | 33.3 MB |
+| marker, m4-new.rs and its file window each opened 30 pt … | 60 MB | 30.5 MB | 33.7 MB |
+| m4-page.html, with a 15,000-character line, opens … | 64 MB | 34.8 MB | 35.7 MB |
+| the Terminal bar has Edit tasks.toml | 115 MB | 35.8 MB | 36.5 MB |
+| Edit tasks.toml opens tasks.toml in a file window | 67 MB | 37.2 MB | 37.1 MB |
+| **the three sample files opened** | 82 MB | 42.9 MB | **47.5 MB** |
+| two project windows are open | 70 MB | 37.8 MB | 50.6 MB |
+| three file or diff windows are open | 69 MB | 37.6 MB | 50.6 MB |
+| M4 gate | 69 MB | 35.7 MB | 50.2 MB |
+
+Opening `samples/page.html`, `notes.md` and `main.rs` adds 10.4 MB of dirty small-heap pages, and they stay after those windows close: the heap's live bytes fall back by 5 MB, its dirty pages do not. Measured in the container with a counting allocator, coloring `page.html` makes 37,129 Rust blocks (5.6 MB at the peak) and 55,969 tree-sitter C blocks (3.5 MB at the peak), and `main.rs` 5,981 and 19,545 (3.6 MB); all but the final spans are freed when coloring ends. These short-lived blocks share pages with AppKit's long-lived ones, so the pages can't be given back after they are freed.
+
+### 5. Color code in its own malloc zone (reverted)
+
+Cause tested: coloring makes many short-lived blocks (run 14) among AppKit's long-lived ones, so its freed pages can't be given back.
+
+Change: a global allocator that sends Rust's blocks to a separate malloc zone while `syntax::highlight` colors a file, with tree-sitter's C allocations sent there too (`ts_set_allocator`), and `malloc_zone_pressure_relief` on that zone when coloring ends.
+
+Tests: `cargo nextest run` 169 passed; the macOS code type-checked with `rustc --target aarch64-apple-darwin`.
+
+| Run | M4 gate | one window | budget 5 | heap at M4 |
+|---|---|---|---|---|
+| iteration 3 (median) | 71 MB | 42 MB | 58 MB | |
+| 15 | 70 MB | 42 MB | 63 MB | 34.0 MB |
+| 16 | 70 MB | 43 MB | 62 MB | 33.9 MB |
+| median | 70 MB | 42.5 MB | 62.5 MB | |
+
+The zone table (run 16) shows the coloring blocks did go to the new zone, and it held none once a file was colored, yet it kept 2.1 to 6.8 MB of empty pages dirty (2.7 MB at M4): the release call did not give them back. The default zone's fragmentation still went from 5.9 to 11.4 MB when the three sample windows closed, so most of the gaps come from what the windows themselves hold, not from coloring. No gain, and the empty zone costs memory. Reverted.
+
+macOS malloc keeps freed pages until the system is short of memory; WebKit calls `malloc_zone_pressure_relief` from its memory pressure handler for this reason (WebKit bug 129908). That points at the next change.
+
+Total change against the v2 baseline: unchanged from iteration 3.

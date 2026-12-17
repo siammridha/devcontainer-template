@@ -131,10 +131,10 @@ GREEN=$(printf '\033[32m') RED=$(printf '\033[31m') RESET=$(printf '\033[0m')
 mem_mb() {
 	footprint "$1" 2>/dev/null | awk '/Footprint:/ { for (i = 1; i < NF; i++) if ($i == "Footprint:") { v = $(i + 1); u = $(i + 2) } } END { if (u == "KB") v /= 1024; if (u == "GB") v *= 1024; print int(v) }'
 }
-# Where the memory of process $1 goes, for the memory work in MEMORY_PROMPT.md: footprint by kind, vmmap regions and the biggest heap classes.
+# Where the memory of process $1 goes, for the memory work in MEMORY_PROMPT.md: footprint by kind, vmmap regions and malloc zones, and the biggest heap classes.
 mem_detail() {
 	footprint "$1" 2>&1 | sed -n '/Dirty/,/TOTAL/p' | sed 's/^/  fp| /' >>"$RESULTS"
-	vmmap --summary "$1" 2>&1 | sed -n '/^REGION TYPE/,/^TOTAL, minus/p' | sed 's/^/  vm| /' >>"$RESULTS"
+	vmmap --summary "$1" 2>&1 | sed -n '/^REGION TYPE/,/^TOTAL, minus/p; /^MALLOC ZONE/,/^TOTAL/p' | sed 's/^/  vm| /' >>"$RESULTS"
 	heap -sortBySize "$1" 2>&1 | sed -n '/^All zones: .*bytes)/p; /COUNT *BYTES/,$p' | head -31 | sed 's/^/  hp| /' >>"$RESULTS"
 	leaks "$1" >"$HERE/build/leaks.txt" 2>&1
 	{ grep -E "leaks for" "$HERE/build/leaks.txt"; awk '/^Leak: / { t = $0; sub(/^.*zone: [^ ]+ +/, "", t); n[t]++ } END { for (k in n) print n[k], k }' "$HERE/build/leaks.txt" | sort -rn | head -20; } | sed 's/^/  lk| /' >>"$RESULTS"
