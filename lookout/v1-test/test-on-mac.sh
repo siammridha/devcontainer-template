@@ -1,19 +1,19 @@
 #!/bin/sh
 # The v1 test, kept to compare with v2. Run on the Mac: lookout/v1-test/test-on-mac.sh, or lookout/v1-test/test-on-mac.sh m3 (or m4, m5, m6 or m6-budget) for only those checks; only the steps in memory_step run, the rest are skipped. It tests lookout/v1-test/Lookout.app and never builds it.
-# It runs in a loop: it pauses on each FAIL until Claude writes build/continue, build/retry, build/rewind or build/verdict, and after each run it waits for Claude's verdict in build/verdict (rerun or done).
-# The verdict stop, or Ctrl-C, ends it with Lookout and its windows left open; starting it again goes on from the step it was on, saved in build/progress.
+# It runs in a loop: it pauses on each FAIL until Claude writes v1-test/build/continue, v1-test/build/retry, v1-test/build/rewind or v1-test/build/verdict, and after each run it waits for Claude's verdict in v1-test/build/verdict (rerun or done).
+# The verdict stop, or Ctrl-C, ends it with Lookout and its windows left open; starting it again goes on from the step it was on, saved in v1-test/build/progress.
 set -u
 
-# The run is a copy in build/, so its own folder is passed in.
+# The run is a copy in v1-test/build/, so its own folder is passed in.
 HERE=${LOOKOUT_TEST_HERE:-$(cd "$(dirname "$0")/.." && pwd)}
 V1="$HERE/v1-test"
 APP="$V1/Lookout.app"
-RESULTS="$HERE/build/results.txt"
+RESULTS="$V1/build/results.txt"
 
-# Claude reads build/status and the results from the container and answers in build/verdict.
+# Claude reads v1-test/build/status and the results from the container and answers in v1-test/build/verdict.
 if [ -z "${LOOKOUT_TEST_HERE:-}" ]; then
-	STATUS="$HERE/build/status"
-	VERDICT="$HERE/build/verdict"
+	STATUS="$V1/build/status"
+	VERDICT="$V1/build/verdict"
 	stop_run() {
 		pkill -TERM -P "$child" 2>/dev/null
 		kill -TERM "$child" 2>/dev/null
@@ -22,26 +22,26 @@ if [ -z "${LOOKOUT_TEST_HERE:-}" ]; then
 		kill -KILL "$child" 2>/dev/null
 	}
 	trap 'stop_run; exit 130' INT TERM
-	mkdir -p "$HERE/build"
+	mkdir -p "$V1/build"
 	run=${LOOKOUT_TEST_RUN:-0}
 	while true; do
 		run=$((run + 1))
 		rm -f "$VERDICT"
 		echo "running $run" >"$STATUS"
 		resume=
-		if [ -s "$HERE/build/progress" ] && [ "$(osascript -e 'tell application "System Events" to tell process "Lookout" to count windows' 2>/dev/null || echo 0)" != 0 ]; then
-			resume=$(cat "$HERE/build/progress")
+		if [ -s "$V1/build/progress" ] && [ "$(osascript -e 'tell application "System Events" to tell process "Lookout" to count windows' 2>/dev/null || echo 0)" != 0 ]; then
+			resume=$(cat "$V1/build/progress")
 		else
-			rm -f "$HERE/build/progress"
-			[ -f "$HERE/build/state.sh" ] && mv "$HERE/build/state.sh" "$HERE/build/leftover.sh"
+			rm -f "$V1/build/progress"
+			[ -f "$V1/build/state.sh" ] && mv "$V1/build/state.sh" "$V1/build/leftover.sh"
 			pkill -x Lookout 2>/dev/null
 			i=0
 			while pgrep -x Lookout >/dev/null && [ $i -lt 20 ]; do sleep 0.5; i=$((i + 1)); done
 		fi
 		# The run is a copy, so Claude can edit this file while it runs.
-		cp "$V1/test-on-mac.sh" "$HERE/build/test-run.sh"
-		echo "The v1 test does not build; it tests v1-test/Lookout.app as it is." >"$HERE/build/build.log"
-		LOOKOUT_TEST_HERE="$HERE" LOOKOUT_RESUME="$resume" sh "$HERE/build/test-run.sh" "$@" &
+		cp "$V1/test-on-mac.sh" "$V1/build/test-run.sh"
+		echo "The v1 test does not build; it tests v1-test/Lookout.app as it is." >"$V1/build/build.log"
+		LOOKOUT_TEST_HERE="$HERE" LOOKOUT_RESUME="$resume" sh "$V1/build/test-run.sh" "$@" &
 		child=$!
 		while kill -0 "$child" 2>/dev/null && [ ! -e "$VERDICT" ]; do sleep 2; done
 		if kill -0 "$child" 2>/dev/null; then
@@ -50,7 +50,7 @@ if [ -z "${LOOKOUT_TEST_HERE:-}" ]; then
 			stop_run
 			if [ "$(cat "$VERDICT")" = stop ]; then
 				rm -f "$VERDICT"
-				echo "stopped at: $(cat "$HERE/build/progress" 2>/dev/null)" >"$STATUS"
+				echo "stopped at: $(cat "$V1/build/progress" 2>/dev/null)" >"$STATUS"
 				echo "Lookout is left open. Run lookout/v1-test/test-on-mac.sh again to go on from this step."
 				exit 0
 			fi
@@ -65,11 +65,11 @@ if [ -z "${LOOKOUT_TEST_HERE:-}" ]; then
 		rm -f "$VERDICT"
 		echo "Claude: $verdict"
 		if [ "$verdict" = done ]; then
-			rm -f "$HERE/build/test-run.sh" "$STATUS"
+			rm -f "$V1/build/test-run.sh" "$STATUS"
 			exit 0
 		fi
-		rm -f "$HERE/build/progress"
-		[ -f "$HERE/build/state.sh" ] && mv "$HERE/build/state.sh" "$HERE/build/leftover.sh"
+		rm -f "$V1/build/progress"
+		[ -f "$V1/build/state.sh" ] && mv "$V1/build/state.sh" "$V1/build/leftover.sh"
 		# Starts over from the file on disk, so edits to this loop take effect too.
 		LOOKOUT_TEST_RUN=$run exec sh "$V1/test-on-mac.sh" "$@"
 	done
@@ -87,15 +87,15 @@ if [ ! -d "$APP" ]; then
 	exit 1
 fi
 
-PROGRESS="$HERE/build/progress"
-STATE="$HERE/build/state.sh"
-TMP="$HERE/build/m5-tmp"
+PROGRESS="$V1/build/progress"
+STATE="$V1/build/state.sh"
+TMP="$V1/build/m5-tmp"
 BARE="$TMP/origin.git"
 NETLOG="$TMP/net.log"
-TMP6="$HERE/build/m6-tmp"
+TMP6="$V1/build/m6-tmp"
 TRACE="$TMP6/git-trace.log"
-BIG="$HERE/build/lookout-5000"
-PORTP="$HERE/build/lookout-port"
+BIG="$V1/build/lookout-5000"
+PORTP="$V1/build/lookout-port"
 RESUME_AT=${LOOKOUT_RESUME:-}
 [ -n "$RESUME_AT" ] || : >"$RESULTS"
 # Errors from the shell itself would only show on your terminal, so they go to the results too.
@@ -125,32 +125,32 @@ record() {
 	echo "$color$1$RESET  $2 [$USAGE, ${SECS:-0} s]"
 	[ "$1" = PASS ] || { FAILED=$((FAILED + 1)); pause_on_fail "$2"; }
 }
-# Claude answers a pause with build/continue (go on from here), build/retry (run this check again with its fixed code from disk), build/rewind (inside the m4-new.rs steps only: close their windows and run them again from REWIND_AT with fixed code from disk) or build/verdict (stop or rerun, handled by the loop).
+# Claude answers a pause with v1-test/build/continue (go on from here), v1-test/build/retry (run this check again with its fixed code from disk), v1-test/build/rewind (inside the m4-new.rs steps only: close their windows and run them again from REWIND_AT with fixed code from disk) or v1-test/build/verdict (stop or rerun, handled by the loop).
 pause_on_fail() {
 	[ -n "${LOOKOUT_TEST_HERE:-}" ] || return 0
-	rm -f "$HERE/build/continue" "$HERE/build/retry" "$HERE/build/rewind"
+	rm -f "$V1/build/continue" "$V1/build/retry" "$V1/build/rewind"
 	# Other apps come to the front during a pause, and pixel checks need Lookout's window back on top.
 	_front=$(front_window)
 	[ -n "$_front" ] || _front=${FW:-}
-	echo "paused: $1" >"$HERE/build/status"
+	echo "paused: $1" >"$V1/build/status"
 	echo "${YELLOW}Paused on this FAIL until Claude fixes it.${RESET}"
-	while [ ! -e "$HERE/build/continue" ] && [ ! -e "$HERE/build/retry" ] && { [ -z "$REWIND_AT" ] || [ ! -e "$HERE/build/rewind" ]; }; do sleep 2; done
-	if [ -e "$HERE/build/retry" ]; then
-		rm -f "$HERE/build/retry"
+	while [ ! -e "$V1/build/continue" ] && [ ! -e "$V1/build/retry" ] && { [ -z "$REWIND_AT" ] || [ ! -e "$V1/build/rewind" ]; }; do sleep 2; done
+	if [ -e "$V1/build/retry" ]; then
+		rm -f "$V1/build/retry"
 		reload_check "$1"
-	elif [ -e "$HERE/build/rewind" ]; then
-		rm -f "$HERE/build/rewind"
+	elif [ -e "$V1/build/rewind" ]; then
+		rm -f "$V1/build/rewind"
 		reload_functions
 		REWIND=true
 	fi
-	rm -f "$HERE/build/continue"
+	rm -f "$V1/build/continue"
 	[ -n "$_front" ] && lk_front "$_front"
-	echo "running" >"$HERE/build/status"
+	echo "running" >"$V1/build/status"
 }
 reload_functions() {
-	awk '/^[a-z_0-9]+\(\) \{$/ { f = 1 } f { print } /^\}$/ { f = 0 }' "$V1/test-on-mac.sh" >"$HERE/build/reload.sh"
-	. "$HERE/build/reload.sh"
-	rm -f "$HERE/build/reload.sh"
+	awk '/^[a-z_0-9]+\(\) \{$/ { f = 1 } f { print } /^\}$/ { f = 0 }' "$V1/test-on-mac.sh" >"$V1/build/reload.sh"
+	. "$V1/build/reload.sh"
+	rm -f "$V1/build/reload.sh"
 }
 # Loads every top-level function again from test-on-mac.sh, and puts the fixed command of the check named $1 in RETRY_CMD.
 reload_check() {
@@ -158,14 +158,14 @@ reload_check() {
 	# Names can hold $t or $(…), so they match as patterns; the command between the single quotes is taken as written.
 	_tab=$(printf '\t')
 	awk -v q="'" '/^[[:space:]]*(if )?check "/ { i = index($0, "\" " q); j = index($0, "\""); e = length($0); while (e > 0 && substr($0, e, 1) != q) e--
-		if (i > j && e > i + 2) print substr($0, j + 1, i - j - 1) "\t" substr($0, i + 3, e - i - 3) }' "$V1/test-on-mac.sh" >"$HERE/build/checks.txt"
+		if (i > j && e > i + 2) print substr($0, j + 1, i - j - 1) "\t" substr($0, i + 3, e - i - 3) }' "$V1/test-on-mac.sh" >"$V1/build/checks.txt"
 	while IFS=$_tab read -r _name _c; do
 		# An escaped \$ is a literal $ in the name, so it is kept out of the wildcard swaps.
 		_pat=$(printf '%s' "$_name" | sed -e 's/\\\$/@LITERAL_DOLLAR@/g' -e 's/\$(.*)/*/g' -e 's/\${[^}]*}/*/g' -e 's/\$[A-Za-z_0-9][A-Za-z_0-9]*/*/g' -e 's/@LITERAL_DOLLAR@/$/g')
 		# shellcheck disable=SC2254
 		case "$1" in $_pat) RETRY_CMD=$_c; break ;; esac
-	done <"$HERE/build/checks.txt"
-	rm -f "$HERE/build/checks.txt"
+	done <"$V1/build/checks.txt"
+	rm -f "$V1/build/checks.txt"
 	if [ -n "$RETRY_CMD" ]; then says retry "$1"; else says "retry found no check named" "$1"; fi
 }
 # Only the steps that open, close or change what the memory readings count run; a skipped step passes so the steps after it still run.
@@ -221,17 +221,17 @@ check() {
 timed() {
 	_limit=$2
 	_t0=$(date +%s)
-	rm -f "$HERE/build/timed-out"
+	rm -f "$V1/build/timed-out"
 	_main=$$
-	(sleep "$_limit"; touch "$HERE/build/timed-out"; while kill -0 "$_main" 2>/dev/null; do pkill -x osascript; pkill -f test-look.py; sleep 1; done) 2>/dev/null &
+	(sleep "$_limit"; touch "$V1/build/timed-out"; while kill -0 "$_main" 2>/dev/null; do pkill -x osascript; pkill -f test-look.py; sleep 1; done) 2>/dev/null &
 	_dog=$!
 	eval "$1"
 	_rc=$?
 	# The timer goes before its sleep, or the sleep's end lets it mark the check as timed out.
 	{ _sl=$(pgrep -P "$_dog"); kill "$_dog"; wait "$_dog"; kill $_sl; } 2>/dev/null
 	SECS=$(($(date +%s) - _t0))
-	if [ -e "$HERE/build/timed-out" ]; then
-		rm -f "$HERE/build/timed-out"
+	if [ -e "$V1/build/timed-out" ]; then
+		rm -f "$V1/build/timed-out"
 		says "timed out" "after $_limit s"
 		return 1
 	fi
@@ -907,9 +907,9 @@ clean_fixture() {
 	done
 	rm -rf "$FIX/m3-new.ts" "$FIX/m3-ignored" "$FIX/m4-new.rs" "$FIX/m4-notes.md" "$FIX/m4-page.html"
 	# A run stopped inside M5 or M6 left its values here; the subshell keeps them out of this run.
-	if [ -f "$HERE/build/leftover.sh" ]; then
-		(. "$HERE/build/leftover.sh" && m5_cleanup; m6_cleanup) >/dev/null 2>&1
-		rm -f "$HERE/build/leftover.sh"
+	if [ -f "$V1/build/leftover.sh" ]; then
+		(. "$V1/build/leftover.sh" && m5_cleanup; m6_cleanup) >/dev/null 2>&1
+		rm -f "$V1/build/leftover.sh"
 	fi
 }
 
@@ -959,7 +959,7 @@ at() {
 mid() {
 	echo "$1" | awk '{ printf "%d %d\n", $1 + $3 / 2, $2 + $4 / 2 }'
 }
-LOOK="$HERE/build/look.bmp"
+LOOK="$V1/build/look.bmp"
 look_at() {
 	_m=$1 _r=$2
 	shift 2
@@ -1068,12 +1068,12 @@ screen_access() {
 }
 if [ "$(screen_access CGPreflightScreenCaptureAccess)" != True ]; then
 	screen_access CGRequestScreenCaptureAccess >/dev/null
-	[ -n "${LOOKOUT_TEST_HERE:-}" ] && echo "waiting for Screen Recording permission" >"$HERE/build/status"
+	[ -n "${LOOKOUT_TEST_HERE:-}" ] && echo "waiting for Screen Recording permission" >"$V1/build/status"
 	echo "${YELLOW}Allow Terminal to record the screen in System Settings → Privacy & Security → Screen & System Audio Recording. The test goes on once it is allowed.${RESET}"
 	open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
 	# Each check is a new process, so it sees the permission without restarting Terminal.
 	while [ "$(screen_access CGPreflightScreenCaptureAccess)" != True ]; do sleep 2; done
-	[ -n "${LOOKOUT_TEST_HERE:-}" ] && echo "running" >"$HERE/build/status"
+	[ -n "${LOOKOUT_TEST_HERE:-}" ] && echo "running" >"$V1/build/status"
 fi
 
 FIX_UP=false
