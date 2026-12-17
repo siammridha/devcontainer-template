@@ -296,3 +296,20 @@ Change: the build script passes `-Wl,-dead_strip_dylibs` for macOS. The built bi
 | 43 | 57 MB | 34 MB | 42 MB |
 
 No drop against iteration 13 (53 / 28 / 43). AppKit loads the same frameworks itself. Reverted.
+
+### 16. Draw the Dock icon at 256 pt (kept)
+
+Cause: `setApplicationIconImage` got a 512 pt drawing-handler image. AppKit keeps two bitmaps of it (a snapshot of the drawing and its own copy), each 1 MB at 512 × 512.
+
+Change: `dock_image()` draws at 256 pt. That still covers the Dock's largest tile (128 pt) at 2x.
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| 44 | 54 MB | 32 MB | 41 MB |
+| 45 | 53 MB | 32 MB | 41 MB |
+
+CG Image at one window fell from 2,624 KB to about 960–1,088 KB in both runs, and budget 5 fell from 43 to 41 MB. One window has read 30–34 MB in every run since iteration 13, with or without a change, so its 32 is within that spread.
+
+Full run 46 (all steps, this change): every check passed except "file windows open: no idle wakeups", which read 5. That was a test bug: without `-c d`, `top` shows idle wakeups as a total since Lookout started, so a one-time timer that fired during earlier steps failed every later idle check. With `-c d` the same paused app read 0 over 10 s and passed. This also explains the idle wakeup failures in runs 24 and 37.
+
+Total against the baseline (73 / 43 / 65): 53.5 / 32 / 41 MB, a drop of 27% / 26% / 37%.

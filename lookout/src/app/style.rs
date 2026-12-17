@@ -761,13 +761,13 @@ pub fn app_icon(mtm: MainThreadMarker, side: f64) -> Retained<AppIcon> {
     this
 }
 
-// Drawn when asked, so no bitmap of it stays in memory.
+// AppKit keeps two bitmaps of this size; 256 pt still covers the Dock's largest tile (128 pt) at 2x.
 pub fn dock_image() -> Retained<NSImage> {
     let draw = RcBlock::new(|to: NSRect| {
         draw_app_icon(to.size.width);
         Bool::YES
     });
-    NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(512.0, 512.0), true, &draw)
+    NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(256.0, 256.0), true, &draw)
 }
 
 pub fn dot_image(mtm: MainThreadMarker, color: u32, diameter: f64) -> Option<Retained<NSImage>> {
