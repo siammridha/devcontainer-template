@@ -495,3 +495,9 @@ Total change against the v2 baseline (73 / 43 / 65): about 50 / 24 / 40 MB (medi
 ### Iterations 26 and 27 reverted
 
 The user asked to bring back the glass buttons and the rail's glass selection mark: both changes changed the look, and about 2 MB was not worth it. The code is back to iteration 25, so the totals are those of iteration 25: about 51 / 29 / 40.5 MB (medians of 2 runs) against 73 / 43 / 65. Lesson: do not replace Liquid Glass with drawn shapes, even when the look is close.
+
+### 28. Each code line as the table's row view (reverted)
+
+Idea: a stack-logged run showed each table row gets two layout engines, one for the row view and one for the cell view. Making `CodeRow` the `NSTableRowView` (from `tableView:rowViewForRow:`, with no cell view) would leave one, about 0.6 MB at the file-window gates.
+
+Result: the code lines vanished from accessibility. The table shows each row as an `AXCell` of its own, with the label but no text (run 78). Giving the table its row views as its accessibility children took the table itself out of the tree (run 79). The test reads every code line through accessibility, so this was reverted before any memory reading.
