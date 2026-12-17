@@ -501,3 +501,25 @@ The user asked to bring back the glass buttons and the rail's glass selection ma
 Idea: a stack-logged run showed each table row gets two layout engines, one for the row view and one for the cell view. Making `CodeRow` the `NSTableRowView` (from `tableView:rowViewForRow:`, with no cell view) would leave one, about 0.6 MB at the file-window gates.
 
 Result: the code lines vanished from accessibility. The table shows each row as an `AXCell` of its own, with the label but no text (run 78). Giving the table its row views as its accessibility children took the table itself out of the tree (run 79). The test reads every code line through accessibility, so this was reverted before any memory reading.
+
+### Runs 80 and 81: glass buttons and the rail's glass mark back (iteration 25 code)
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| 80 | 52 MB | 32 MB | 42 MB |
+| 81 | 53 MB | 34 MB | 43 MB |
+
+Run 81 paused once on "one project window: idle CPU is 0.0%" (top read 0.1%, no child processes, no git); the retry passed. Its heap after that retry was 2 MB higher at one window and budget 5, so only its M4 gate heap (32.62 MB, run 80 32.65 MB) is comparable.
+
+### 29. Syntax spans stored in less memory (reverted)
+
+Cause tested: at the M4 gate the file windows' syntax spans held about 0.8 MB (run 69 call stacks): 32 bytes per span, and each line's list grown by doubling.
+
+Change: a span's range became `Range<u16>` (16 bytes per span), and each line's list and the list of lines were shrunk to fit.
+
+| Run | M4 gate | one window | budget 5 |
+|---|---|---|---|
+| 82 | 53 MB | 35 MB | 42 MB |
+| 83 | 53 MB | 35 MB | 44 MB |
+
+Footprint did not drop. In both runs the heap held a new block of about 8.4 MB from the first reading on, counted as allocated but never written, so it did not show in the footprint. Without that block, the heap was about 1 MB lower while file windows were open. Reverted.
