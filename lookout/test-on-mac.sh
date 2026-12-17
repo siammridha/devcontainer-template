@@ -10,7 +10,7 @@ APP="$HERE/build/$(cat "$HERE/build/app" 2>/dev/null || echo Lookout.app)"
 RESULTS="$HERE/build/results.txt"
 
 source_hash() {
-	(cd "$HERE" && find src terminal/src icons Cargo.toml Cargo.lock terminal/Cargo.toml vm-build.sh -type f -exec shasum {} + | sort -k2 | shasum | cut -d' ' -f1)
+	(cd "$HERE" && find src terminal/src icons build-icons.rs Cargo.toml Cargo.lock terminal/Cargo.toml vm-build.sh -type f -exec shasum {} + | sort -k2 | shasum | cut -d' ' -f1)
 }
 app_built() {
 	[ -f "$APP/Contents/MacOS/Lookout" ] && [ "$(source_hash)" = "$(cat "$HERE/build/built.hash" 2>/dev/null)" ]
@@ -163,6 +163,7 @@ record() {
 	echo "$1  $2 [$USAGE, ${SECS:-0} s]" >>"$RESULTS"
 	if [ "$1" = PASS ]; then color=$GREEN; else color=$RED; fi
 	echo "$color$1$RESET  $2 [$USAGE, ${SECS:-0} s]"
+	[ -n "${usage_pid:-}" ] && [ -f "$HERE/build/detail-at" ] && grep -qxF "$2" "$HERE/build/detail-at" && mem_detail "$usage_pid"
 	[ "$1" = PASS ] || { FAILED=$((FAILED + 1)); pause_on_fail "$2"; }
 }
 # Claude answers a pause with build/continue (go on from here), build/retry (run this check again with its fixed code from disk), build/rewind (inside the m4-new.rs steps only: close their windows and run them again from REWIND_AT with fixed code from disk) or build/verdict (stop or rerun, handled by the loop).

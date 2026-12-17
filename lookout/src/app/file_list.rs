@@ -1,7 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use objc2::rc::Retained;
@@ -25,7 +24,7 @@ use objc2_foundation::{
 };
 
 use lookout::git::{self, Status};
-use lookout::icons::{Icon, Theme};
+use lookout::icons::Icon;
 use lookout::tree::{FileRow, Kind};
 
 use super::style::{
@@ -55,16 +54,6 @@ fn icons_dir() -> Option<PathBuf> {
     Some(PathBuf::from(resources.to_string()).join("icons"))
 }
 
-pub fn theme() -> &'static Theme {
-    static THEME: OnceLock<Theme> = OnceLock::new();
-    THEME.get_or_init(|| {
-        icons_dir()
-            .and_then(|dir| std::fs::read_to_string(dir.join("file-icons-icon-theme.json")).ok())
-            .and_then(|json| Theme::parse(&json).ok())
-            .unwrap_or_default()
-    })
-}
-
 thread_local! {
     static FONTS: RefCell<HashMap<String, Option<Retained<NSFontDescriptor>>>> = RefCell::default();
 }
@@ -88,7 +77,7 @@ fn bundled_font(file: &str, point: f64) -> Option<Retained<NSFont>> {
 }
 
 fn icon_font(icon: &Icon) -> Option<Retained<NSFont>> {
-    bundled_font(&icon.font, ICON_POINT * icon.size as f64 / 100.0)
+    bundled_font(icon.font, ICON_POINT * icon.size as f64 / 100.0)
 }
 
 pub fn status_color(status: Status) -> u32 {

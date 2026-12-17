@@ -52,3 +52,35 @@ Change: the Dock icon is an `NSImage` with a drawing handler that runs the same 
 The total saving (1-2 MB) is not bigger than the spread between baseline runs, so by the rule it would be reverted. It is kept because the CG Image category, which does not vary between runs, drops by the same 976 KB in both runs: the saving is real and only smaller than the noise of the total.
 
 Total change against the v2 baseline: M4 gate 73 → 71 MB, one window 43 → 42 MB, budget 5 65 → 64.5 MB (medians of 2 runs).
+
+### 2. Give free malloc pages back after a window closes (reverted)
+
+Cause tested: the 16-18 MB of heap fragmentation at the M4 gate. The idea was that after a window closes, malloc keeps the freed pages.
+
+Change: one second after the last window-close in a burst, Lookout called `malloc_zone_pressure_relief` to hand free pages back to the system.
+
+| Run | M4 gate | one window | budget 5 | malloc fragmentation at M4 |
+|---|---|---|---|---|
+| baseline (median) | 73 MB | 43 MB | 65 MB | 17.6 MB |
+| 1 | 75 MB | 42 MB | 61 MB | 16.5 MB (32%) |
+
+The fragmentation did not move. The free space sits inside pages that still hold live blocks, so malloc has no whole page to give back. Reverted.
+
+Total change against the v2 baseline: unchanged from iteration 1.
+
+### 3. Build the icon theme into the app (kept)
+
+Cause: at startup Lookout parsed `file-icons-icon-theme.json` (about 6,000 names) into three `HashMap<String, String>` and a `HashMap<String, Icon>`, and kept them for the life of the app in a `static OnceLock`. The M4 call stacks show `Theme::parse` holding 1.27 MB.
+
+Change: `build-icons.rs` turns the theme into sorted tables in the binary at build time. A lookup is a binary search over those tables, so the theme is never parsed or held on the heap. The JSON is left out of the app bundle. The build script is not named `build.rs`, because the Tart VM's shared folder kept answering that `build.rs` does not exist (it had looked that name up before the file was made).
+
+| Run | M4 gate | one window | budget 5 | heap blocks at M4 |
+|---|---|---|---|---|
+| baseline (median) | 73 MB | 43 MB | 65 MB | 276,966 |
+| iteration 1 (median) | 71 MB | 42 MB | 64.5 MB | 277,163 |
+| 1 | 69 MB | 42 MB | 56 MB | 258,983 |
+| 2 | 73 MB | 42 MB | 60 MB | 258,924 |
+
+Budget 5 drops by more than the spread between runs, and the heap holds about 18,500 fewer blocks at M4 in both runs.
+
+Total change against the v2 baseline: M4 gate 73 → 71 MB, one window 43 → 42 MB, budget 5 65 → 58 MB (medians of 2 runs).

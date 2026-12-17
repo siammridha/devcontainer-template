@@ -3,6 +3,8 @@ name = "lookout"
 version = "0.1.0"
 edition = "2024"
 publish = false
+# Not build.rs: the Tart VM's shared folder kept answering that build.rs does not exist.
+build = "build-icons.rs"
 
 [workspace]
 members = ["terminal"]
@@ -36,6 +38,9 @@ objc2-quartz-core = "0.3"
 block2 = "0.6"
 dispatch2 = "0.3"
 lookout-terminal = { path = "terminal" }
+
+[build-dependencies]
+serde_json = "1"
 
 [dev-dependencies]
 tempfile = "3"

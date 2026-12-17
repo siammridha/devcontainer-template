@@ -1402,7 +1402,6 @@ impl ProjectWindow {
                 let rows = tree_rows(
                     repo,
                     &ivars.expanded.borrow(),
-                    file_list::theme(),
                     &read_dir,
                     &ivars.new_folders.borrow(),
                 );
@@ -1594,7 +1593,7 @@ impl ProjectWindow {
                 );
             }
         };
-        let rows = change_rows(&repo.changes, file_list::theme());
+        let rows = change_rows(&repo.changes);
         let clean = rows.is_empty();
         let selected = ivars.selected_path.borrow().clone();
         if let (Some(history), Some(list)) = (&*ivars.history.borrow(), &*ivars.file_list.borrow())

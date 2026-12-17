@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 
 use crate::git::{Change, Repo, Status};
-use crate::icons::{Icon, Theme};
+use crate::icons::{self, Icon};
 use crate::sessions::Sessions;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,7 +29,7 @@ fn split(path: &str) -> (&str, &str) {
     }
 }
 
-pub fn change_rows(changes: &[Change], theme: &Theme) -> Vec<FileRow> {
+pub fn change_rows(changes: &[Change]) -> Vec<FileRow> {
     let mut rows = changes
         .iter()
         .map(|c| {
@@ -41,9 +41,9 @@ pub fn change_rows(changes: &[Change], theme: &Theme) -> Vec<FileRow> {
                 folder: folder.to_string(),
                 depth: 0,
                 icon: if nested_repo {
-                    theme.folder_icon(name)
+                    icons::folder_icon(name)
                 } else {
-                    theme.file_icon(name)
+                    icons::file_icon(name)
                 },
                 kind: Kind::File {
                     change: Some(c.clone()),
@@ -108,7 +108,6 @@ fn by_name(a: &str, b: &str) -> Ordering {
 pub fn tree_rows(
     repo: &Repo,
     expanded: &HashSet<String>,
-    theme: &Theme,
     read_dir: &dyn Fn(&str) -> Vec<String>,
     new_folders: &[String],
 ) -> Vec<FileRow> {
@@ -136,7 +135,6 @@ pub fn tree_rows(
     let walk_with = Walk {
         changed: &changed,
         expanded,
-        theme,
         read_dir,
     };
     walk_with.walk(&root, "", 0, &mut rows);
@@ -146,7 +144,6 @@ pub fn tree_rows(
 struct Walk<'a> {
     changed: &'a BTreeMap<&'a str, &'a Change>,
     expanded: &'a HashSet<String>,
-    theme: &'a Theme,
     read_dir: &'a dyn Fn(&str) -> Vec<String>,
 }
 
@@ -169,7 +166,7 @@ impl Walk<'_> {
                 name: name.to_string(),
                 folder: prefix.trim_end_matches('/').to_string(),
                 depth,
-                icon: self.theme.folder_icon(name),
+                icon: icons::folder_icon(name),
                 kind: Kind::Folder { open, status },
                 ignored: sub.ignored,
                 path: path.clone(),
@@ -194,7 +191,7 @@ impl Walk<'_> {
             rows.push(FileRow {
                 folder: prefix.trim_end_matches('/').to_string(),
                 depth,
-                icon: self.theme.file_icon(&name),
+                icon: icons::file_icon(&name),
                 kind: Kind::File {
                     change: self.changed.get(path.as_str()).map(|c| (*c).clone()),
                 },
@@ -250,7 +247,6 @@ pub fn badges(changes: usize, sessions: Option<&Sessions>) -> Badges {
 mod tests {
     use super::*;
     use crate::git::Status;
-    use crate::icons::bundled;
     use crate::sessions::Session;
 
     #[test]
@@ -322,7 +318,7 @@ mod tests {
 
     #[test]
     fn folders_start_closed() {
-        let rows = tree_rows(&repo(), &HashSet::new(), &bundled(), &no_disk, &[]);
+        let rows = tree_rows(&repo(), &HashSet::new(), &no_disk, &[]);
         assert_eq!(
             names(&rows),
             [".devcontainer", "src", "Zeta", "package.json", "README.md"]
@@ -331,13 +327,7 @@ mod tests {
 
     #[test]
     fn opening_a_folder_shows_one_level() {
-        let rows = tree_rows(
-            &repo(),
-            &HashSet::from(["src".to_string()]),
-            &bundled(),
-            &no_disk,
-            &[],
-        );
+        let rows = tree_rows(&repo(), &HashSet::from(["src".to_string()]), &no_disk, &[]);
         assert_eq!(
             names(&rows),
             [
@@ -354,7 +344,7 @@ mod tests {
 
     #[test]
     fn folders_come_before_files_then_by_name() {
-        let rows = tree_rows(&repo(), &all_open(), &bundled(), &no_disk, &[]);
+        let rows = tree_rows(&repo(), &all_open(), &no_disk, &[]);
         assert_eq!(
             names(&rows),
             [
@@ -374,7 +364,7 @@ mod tests {
 
     #[test]
     fn a_closed_folder_hides_its_rows_and_shows_the_closed_icon() {
-        let rows = tree_rows(&repo(), &HashSet::new(), &bundled(), &no_disk, &[]);
+        let rows = tree_rows(&repo(), &HashSet::new(), &no_disk, &[]);
         let src = rows.iter().find(|r| r.path == "src").unwrap();
         assert_eq!(
             src.kind,
@@ -394,7 +384,7 @@ mod tests {
             .extend(["src/a.ts", "Zeta/gone.ts", "Zeta/kept.ts"].map(String::from));
         repo.changes.push(change("src/a.ts", Status::Untracked));
         repo.changes.push(change("Zeta/gone.ts", Status::Deleted));
-        let rows = tree_rows(&repo, &all_open(), &bundled(), &no_disk, &[]);
+        let rows = tree_rows(&repo, &all_open(), &no_disk, &[]);
         let status = |path: &str| match &rows.iter().find(|r| r.path == path).unwrap().kind {
             Kind::Folder { status, .. } => *status,
             Kind::File { .. } => panic!("not a folder"),
@@ -412,7 +402,7 @@ mod tests {
             .extend(["Gone/a.ts", "src/gone.ts"].map(String::from));
         repo.changes.push(change("Gone/a.ts", Status::Deleted));
         repo.changes.push(change("src/gone.ts", Status::Deleted));
-        let rows = tree_rows(&repo, &all_open(), &bundled(), &no_disk, &[]);
+        let rows = tree_rows(&repo, &all_open(), &no_disk, &[]);
         assert!(!rows.iter().any(|r| r.path.starts_with("Gone")));
         assert!(!rows.iter().any(|r| r.path == "src/gone.ts"));
         assert!(rows.iter().any(|r| r.path == "src/server.ts"));
@@ -420,7 +410,7 @@ mod tests {
 
     #[test]
     fn changed_files_carry_their_change() {
-        let rows = tree_rows(&repo(), &all_open(), &bundled(), &no_disk, &[]);
+        let rows = tree_rows(&repo(), &all_open(), &no_disk, &[]);
         let file = rows.iter().find(|r| r.path == "README.md").unwrap();
         assert_eq!(
             file.kind,
@@ -428,12 +418,12 @@ mod tests {
                 change: Some(change("README.md", Status::Added))
             }
         );
-        assert_eq!(file.icon, bundled().file_icon("README.md"));
+        assert_eq!(file.icon, icons::file_icon("README.md"));
     }
 
     #[test]
     fn change_rows_split_name_and_folder() {
-        let rows = change_rows(&repo().changes, &bundled());
+        let rows = change_rows(&repo().changes);
         assert_eq!(rows[1].name, "users.ts");
         assert_eq!(rows[1].folder, "src/routes");
         assert_eq!(rows[0].folder, "");
@@ -444,7 +434,7 @@ mod tests {
         let mut repo = repo();
         repo.changes.push(change("a/zeta.ts", Status::Modified));
         repo.changes.push(change("z/alpha.ts", Status::Added));
-        let names: Vec<_> = change_rows(&repo.changes, &bundled())
+        let names: Vec<_> = change_rows(&repo.changes)
             .into_iter()
             .map(|r| r.name)
             .collect();
@@ -457,7 +447,7 @@ mod tests {
         repo.ignored = ["build/", "debug.log", "src/cache.tmp"]
             .map(String::from)
             .to_vec();
-        let rows = tree_rows(&repo, &all_open(), &bundled(), &no_disk, &[]);
+        let rows = tree_rows(&repo, &all_open(), &no_disk, &[]);
         assert_eq!(
             names(&rows),
             [
@@ -489,7 +479,7 @@ mod tests {
             _ => panic!("read {path}"),
         };
         let expanded = HashSet::from(["build".to_string()]);
-        let rows = tree_rows(&repo, &expanded, &bundled(), &read_dir, &[]);
+        let rows = tree_rows(&repo, &expanded, &read_dir, &[]);
         let build: Vec<_> = rows
             .iter()
             .filter(|r| r.path.starts_with("build"))
@@ -510,7 +500,7 @@ mod tests {
             ]
         );
         let expanded = HashSet::from(["build".to_string(), "build/cache".to_string()]);
-        let rows = tree_rows(&repo, &expanded, &bundled(), &read_dir, &[]);
+        let rows = tree_rows(&repo, &expanded, &read_dir, &[]);
         assert!(
             rows.iter()
                 .any(|r| r.path == "build/cache/deep.bin" && r.ignored)
@@ -523,7 +513,7 @@ mod tests {
         repo.files.push("nested/".to_string());
         let read_dir = |_: &str| vec!["main.rs".to_string()];
         let expanded = HashSet::from(["nested".to_string()]);
-        let rows = tree_rows(&repo, &expanded, &bundled(), &read_dir, &[]);
+        let rows = tree_rows(&repo, &expanded, &read_dir, &[]);
         let nested: Vec<_> = rows
             .iter()
             .filter(|r| r.path.starts_with("nested"))
@@ -536,13 +526,12 @@ mod tests {
     fn an_untracked_nested_repo_shows_in_changes_by_its_folder_name() {
         let mut repo = repo();
         repo.changes = vec![change("lib/nested/", Status::Untracked)];
-        let theme = bundled();
-        let rows = change_rows(&repo.changes, &theme);
+        let rows = change_rows(&repo.changes);
         assert_eq!(
             (rows[0].name.as_str(), rows[0].folder.as_str()),
             ("nested", "lib")
         );
-        assert_eq!(rows[0].icon, theme.folder_icon("nested"));
+        assert_eq!(rows[0].icon, icons::folder_icon("nested"));
     }
 
     #[test]
@@ -551,7 +540,7 @@ mod tests {
         repo.ignored = [".DS_Store", "build/"].map(String::from).to_vec();
         let read_dir = |_: &str| [".git/", "Thumbs.db", "a.o"].map(String::from).to_vec();
         let expanded = HashSet::from(["build".to_string()]);
-        let rows = tree_rows(&repo, &expanded, &bundled(), &read_dir, &[]);
+        let rows = tree_rows(&repo, &expanded, &read_dir, &[]);
         let paths: Vec<_> = rows.iter().map(|r| r.path.as_str()).collect();
         assert!(paths.contains(&"build/a.o"));
         for hidden in [".DS_Store", "build/.git", "build/Thumbs.db"] {
@@ -567,7 +556,7 @@ mod tests {
             _ => Vec::new(),
         };
         let new = ["src/untitled folder".to_string(), "src/routes".to_string()];
-        let rows = tree_rows(&repo(), &expanded, &bundled(), &read_dir, &new);
+        let rows = tree_rows(&repo(), &expanded, &read_dir, &new);
         let names: Vec<_> = rows.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(
             names,
