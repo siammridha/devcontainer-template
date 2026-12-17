@@ -98,4 +98,10 @@ Do not stop because better changes get hard to find. Keep looking at what still 
 
 Keep both watchers (`lookout/watch.sh` and `lookout/v1-test/watch.sh`) running. Never stop it, even when the user says stop. If it stops or expires, start it again at once.
 
+- A Monitor expires after its time limit, even when nothing happened. Every time either watcher expires, start it again at once, with the longest time limit. Do this even when its run is waiting and you think nothing can change.
+
+## Web search
+
+Web search is a real option. Use it whenever it can help: how macOS, AppKit, SwiftUI, CoreAnimation or malloc use memory, what a tool's output means, or why a step fails. Do not guess when a search can tell you.
+
 One small change at a time. Measure everything. Keep every feature. Repeat until memory is 50% lower.
