@@ -65,7 +65,8 @@ Use the latest macOS design language, particularly Apple's Liquid Glass aestheti
   - Each toast has a bold title and, when there are details, a short description under it.
   - Every toast has a color: green when something is done (pushed, pulled, up to date, copied, started, killed, reattached, refreshed, container restarted), yellow for notices and progress (container starting, stopping and restarting, detached, About, Open Project), red for errors (push failed, couldn't copy, container is stopped, nothing listening on a port).
   - An error toast shows the first two lines of the error output (monospace), then a "Show full error" button when there is more. The button shows all of it and turns into "Show less"; while open, the toast stays until it is closed. For example, Push failed shows the error and hint lines from the push.
-  - Error toasts stay 6 seconds, others about 3 seconds.
+  - Error toasts stay 6 seconds, others about 3 seconds. The time stops while the pointer is over a toast and starts again in full when it leaves.
+  - Up to 3 toasts stack, the newest at the bottom; a new one pushes out the oldest that is not progress. A progress toast ("Container starting…") has no timer and is replaced in its place by the result ("Container started" or an error).
 - **Terminal section rows:**
   - A running task's pill says "attached" (green) when its terminal window is open, and "detached" (gray) when it is not. Stopped tasks show no pill; the row's accessibility label still says "stopped".
   - The Open button says "Show" when the terminal window is already open, and "Open" when it is not. Its label changes the same way ("Show server" / "Open server"); its id stays `….open`.
@@ -211,7 +212,7 @@ Every color, font, size, radius, glass effect and motion comes from the spike, a
 
 1. Colors the spike lacks take the demo's value. The few with neither keep their old value until the milestone that rebuilds that view (M2, M5, M6, M8).
 2. `GlassIconGroup` is one clear glass capsule with borderless 36 × 36 icon buttons inside. `GlassIconButton` is the spike's round glass icon button (later Edit tasks.toml and Open file).
-3. A Projects row is one button (id `projects.open.<name>`, label `Open <name>`); a single click opens the project. The "…" button is gone; Remove is in the row's right-click menu.
+3. A Projects row is one button (id `projects.open.<name>`, label `Open <name>`); a single click opens the project. Remove is in the row's right-click menu and, as in v1, behind a flat "…" button at the row's right end (id `projects.more.<name>`, label "More").
 4. The Projects window title bar is transparent with no line under it.
 5. Icon sizes are passed per use. Defaults: text-button icons 16, icon buttons 20.
 6. The `test-on-mac.sh` Projects checks that use "More" fail after this milestone; V2-M10 rewrites them.
@@ -282,7 +283,7 @@ Parts with no user yet carry `#[allow(dead_code)]` naming the milestone that fir
 
 **Dependencies.** V2-M2.
 
-**Built.** By the user's choice, the toolbar is the spike's native `NSToolbar` with macOS's own Customize Toolbar panel, in a see-through title bar. So the custom glass panel, its Tasks and Default sections, its own drag, the dashed outlines, the Separator item and the `customize.*` ids are not built. Layout and Show mode are saved per project in user defaults when the panel closes. Restart runs `docker restart`. Plain items have no accessibility id or value (AppKit draws them); task items have `toolbar.task.<name>` and their state, and a capsule's parts are named by their icons. A task in a capsule loses its status dot, since a segment can't hold one.
+**Built.** By the user's choice, the toolbar is the spike's native `NSToolbar` with macOS's own Customize Toolbar panel, in a see-through title bar. So the custom glass panel, its Tasks and Default sections, its own drag, the dashed outlines, the Separator item and the `customize.*` ids are not built. Layout and Show mode are saved per project in user defaults when the panel closes. Restart runs v1's Rebuild: `devcontainer up --remove-existing-container`, so it works with `--rm` and is enabled whenever a container exists. Plain items have no accessibility id or value (AppKit draws them); task items have `toolbar.task.<name>` and their state, and a capsule's parts are named by their icons. A task in a capsule loses its status dot, since a segment can't hold one.
 
 ### V2-M4 · Arrange windows
 
@@ -368,7 +369,7 @@ Parts with no user yet carry `#[allow(dead_code)]` naming the milestone that fir
 
 **Layout.**
 
-- **Files bar.** Title "Files"; on the right a glass icon group: New file (`doc.badge.plus`), New folder (`folder.badge.plus`), Collapse folders (`rectangle.compress.vertical`).
+- **Files bar.** Title "Files"; on the right a glass icon group: New file (`doc.badge.plus`), New folder (`folder.badge.plus`), Collapse folders (`minus.square`).
 - **Tree** (`.tree`). File and folder rows; a new item's name is a rename field in its row.
 - **Ports rows.** The `.sr` row from V2-M6 with the globe tile and a green dot while listening; `localhost:<port>`; the remap note `→ :<port> in container`; the pill "listening" or "not listening"; Copy URL and Open in browser as one glass icon group (`doc.on.doc`, `arrow.up.right.square`). The note: "When another open project already uses the same port, Lookout maps this one to the next free port on your Mac."
 
@@ -380,7 +381,7 @@ Parts with no user yet carry `#[allow(dead_code)]` naming the milestone that fir
 
 **Dependencies.** V2-M2.
 
-**Built.** Only the Ports rows and the shared glass icon group. New file, New folder and Collapse folders (with `files.rename`) are left out: v1 has none of them, and V2 is UI and organization only, with no new features. So the Files bar keeps only its title. Ports rows use the same row builder as Terminal rows, and the glass icon group now takes one action per item (Copy and Open need different ones). The note is the plan's text.
+**Built.** The Files bar has the glass icon group with New File, New Folder and Collapse Folders. A new item goes in the selected folder, the selected file's folder, or the top folder, named "untitled" or "untitled folder" with " 2", " 3" when taken. Its folders open and its name field (`files.rename`) opens with the name selected; Enter or clicking away renames it, Escape keeps the first name. A name with "/" or one already taken shows an error toast. An empty new folder shows in the tree until it is renamed away or deleted. Ports rows use the same row builder as Terminal rows, and the glass icon group now takes one action per item (Copy and Open need different ones). The note is the plan's text. Added in V2-M10: right-clicking a file or folder shows Rename and Move to Trash; Move to Trash shows "Moved <name> to the Trash".
 
 ### V2-M8 · Terminal, file and diff windows
 
@@ -402,7 +403,7 @@ Parts with no user yet carry `#[allow(dead_code)]` naming the milestone that fir
 
 **Dependencies.** V2-M1.
 
-**Built.** One shared quiet title bar for all three windows: a full-size content view, a transparent title bar with no separator, and the native title hidden but still set for accessibility; a cover with the title bar color, a 0.5 pt line and the title fades in over 0.18 s on hover. Nothing in the bar takes focus, so only hover shows it. The diff bar uses the spike's glass segment and a one-button glass icon group (`doc.text`), and grows to 52 pt to fit them. The old segment, the plain flat button and the segment colors are removed. Diff and file windows of the same file now share one title, as the plan says.
+**Built.** One shared quiet title bar for all three windows: a full-size content view, a transparent title bar with no separator, and the native title hidden but still set for accessibility; a cover with the title bar color, a 0.5 pt line and the title fades in over 0.18 s on hover. Nothing in the bar takes focus, so only hover shows it. The diff bar uses the spike's glass segment and a one-button glass icon group (`doc.text`), and grows to 52 pt to fit them. The old segment, the plain flat button and the segment colors are removed. Diff and file windows of the same file now share one title, as the plan says. Added in V2-M10: the title is centered in the bar, with the same room on both sides.
 
 ### V2-M9 · Toasts and wording
 
@@ -418,11 +419,11 @@ Parts with no user yet carry `#[allow(dead_code)]` naming the milestone that fir
 
 **Accessibility.** `toast` (group, label the title, value the description), `toast.more`, `toast.close`.
 
-**Ownership.** The project window owns at most one toast; its timer is made when it shows and dropped when it hides. No queue of old toasts is kept.
+**Ownership.** The project window owns at most 3 toasts; each timer is made when its toast shows and dropped when it hides. Nothing is kept after a toast hides.
 
 **Dependencies.** V2-M2.
 
-**Built.** One toast per project window replaces the red strip; with no project window, a clear borderless window at the screen's bottom right holds it, and that window is kept for reuse. The "Show full error" button shows only when the error is longer than two lines. Kiri's error toasts once when it goes down, not on every poll, and a repository read error toasts once until it changes. The missing-session-tool message now reads "The container is missing a tool Lookout needs"; its Dockerfile line still names the package, since that is a command to copy. Toasts for reattached, detached, killed, About, Open Project and "nothing listening on a port" are left out: v1 has none of those events, and V2 adds no features.
+**Built.** One toast per project window replaces the red strip; with no project window, a clear borderless window at the screen's bottom right holds it, and that window is kept for reuse. The "Show full error" button shows only when the error is longer than two lines. Kiri's error toasts once when it goes down, not on every poll, and a repository read error toasts once until it changes. The missing-session-tool message now reads "The container is missing a tool Lookout needs"; its Dockerfile line still names the package, since that is a command to copy. Open on a running session whose window is not open shows "Reattached to <name>" (not after Start). Closing a terminal window shows "Detached from <name>" in yellow ("Still running in the container.") when the session still runs, or "Killed <name>" when it ended. Open in browser on a port that is not listening shows "Nothing is listening on :<port>" in red ("Start the task that serves it."). About and Open Project keep their real panels, with no toast.
 
 ### V2-M10 · Tests, budget and final check
 
@@ -448,6 +449,8 @@ Parts with no user yet carry `#[allow(dead_code)]` naming the milestone that fir
 - **Files and Ports (V2-M7).** New items appear in the right folder with a free name and are renamed by typing. Collapse closes every folder. Copy and Open work as in v1.
 - **Windows (V2-M8).** The title shows only on hover and focus. The window buttons are always visible. The terminal window has no lighter strip at the top. The diff control slides and switches the layout. Memory with three file windows open is still under 70 MB.
 - **Toasts and wording (V2-M9).** Each toast in section 1 shows with the right color and time. No string in the app names abduco, git or devcontainer. Idle CPU is 0.0% once the toast is gone.
+
+**Built.** Toasts stack (at most 3, newest at the bottom), progress toasts stay until their result replaces them, and hovering a toast pauses its timer. The Files view has a right-click menu with Rename and Move to Trash. The Projects row lost its Open button and got v1's flat "…" button back. Quiet title bars center the title. Restart runs v1's Rebuild, and a Mac step checks that the container runs again with "Container restarted".
 
 **Acceptance.** Two full runs in a row pass with no failures. Every budget row passes. You sign off the look.
 

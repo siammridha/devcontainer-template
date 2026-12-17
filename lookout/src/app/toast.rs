@@ -10,9 +10,10 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityGroupRole, NSAnimationContext, NSBackingStoreType,
-    NSBezierPath, NSButton, NSColor, NSFont, NSFontAttributeName, NSFontWeightSemibold,
+    NSBezierPath, NSButton, NSColor, NSEvent, NSFont, NSFontAttributeName, NSFontWeightSemibold,
     NSForegroundColorAttributeName, NSLayoutConstraint, NSScreen, NSStatusWindowLevel, NSTextField,
-    NSView, NSWindingRule, NSWindow, NSWindowStyleMask, NSWorkspace,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindingRule, NSWindow, NSWindowStyleMask,
+    NSWorkspace,
 };
 use objc2_foundation::{
     NSAttributedString, NSDictionary, NSObject, NSPoint, NSRect, NSSize, NSString,
@@ -55,6 +56,7 @@ const RADIUS: f64 = 14.0;
 const EASE: [f32; 4] = [0.2, 0.8, 0.2, 1.0];
 const SHOW_MORE: &str = "Show full error";
 const SHOW_LESS: &str = "Show less";
+const MAX_SHOWN: usize = 3;
 
 pub struct EdgeIvars {
     color: Retained<NSColor>,
@@ -94,20 +96,29 @@ define_class!(
 );
 
 struct Shown {
+    key: u64,
+    tone: Tone,
     view: Retained<NSView>,
+    area: Retained<NSTrackingArea>,
+    hover: Cell<bool>,
     slide: Retained<NSLayoutConstraint>,
     away: f64,
     body: Option<Retained<NSTextField>>,
+    open: Cell<bool>,
+    /// A toast for work still going on: it has no timer and is never pushed out.
+    working: bool,
+    bottom: RefCell<Option<Retained<NSLayoutConstraint>>>,
 }
 
 pub struct Ivars {
     host: Retained<NSView>,
-    /// The toast sits 12 pt above this view; without one, 16 pt above the host's bottom.
+    /// The newest toast sits 12 pt above this view; without one, 16 pt above the host's bottom.
     above: Option<Retained<NSView>>,
-    /// The borderless window a toast uses when no project window is open.
+    /// The borderless window toasts use when no project window is open.
     window: Option<Retained<NSWindow>>,
-    shown: RefCell<Option<Shown>>,
-    open: Cell<bool>,
+    /// Oldest first; the newest is at the bottom of the stack.
+    shown: RefCell<Vec<Shown>>,
+    next: Cell<u64>,
 }
 
 define_class!(
@@ -120,23 +131,40 @@ define_class!(
     unsafe impl NSObjectProtocol for Toaster {}
 
     impl Toaster {
+        /// From a toast's close button, or its timer with the toast itself.
         #[unsafe(method(hideToast:))]
-        fn hide_toast(&self, _sender: Option<&AnyObject>) {
-            self.hide();
+        fn hide_toast(&self, sender: Option<&NSView>) {
+            if let Some(index) = sender.and_then(|s| self.index_of(s)) {
+                self.hide(index);
+            }
         }
 
         #[unsafe(method(toastMore:))]
         fn toast_more(&self, sender: &NSButton) {
-            let open = !self.ivars().open.get();
-            self.ivars().open.set(open);
-            if let Some(body) = self.ivars().shown.borrow().as_ref().and_then(|s| s.body.clone()) {
+            let shown = self.ivars().shown.borrow();
+            let Some(toast) = self.index_of(sender).map(|i| &shown[i]) else {
+                return;
+            };
+            let open = !toast.open.get();
+            toast.open.set(open);
+            if let Some(body) = &toast.body {
                 body.setMaximumNumberOfLines(if open { 0 } else { 2 });
             }
             link_title(sender, if open { SHOW_LESS } else { SHOW_MORE });
-            self.cancel_timer();
-            if !open {
-                self.start_timer(Tone::Error);
+            self.cancel_timer(&toast.view);
+            if !open && !toast.hover.get() {
+                self.start_timer(&toast.view, toast.tone);
             }
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, event: &NSEvent) {
+            self.set_hover(event, true);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, event: &NSEvent) {
+            self.set_hover(event, false);
         }
     }
 );
@@ -190,68 +218,208 @@ impl Toaster {
             host,
             above,
             window,
-            shown: RefCell::new(None),
-            open: Cell::new(false),
+            shown: RefCell::new(Vec::new()),
+            next: Cell::new(0),
         });
         unsafe { msg_send![super(this), init] }
     }
 
     pub fn show(&self, tone: Tone, title: &str, detail: &str) {
-        let mtm = self.mtm();
+        self.add(tone, title, detail, false);
+    }
+
+    /// A notice that stays until `finish` replaces it; returns its key for that.
+    pub fn working(&self, title: &str) -> u64 {
+        self.add(Tone::Notice, title, "", true)
+    }
+
+    /// Replaces the working toast `key` in its place, or shows a new toast when it was closed.
+    pub fn finish(&self, key: u64, tone: Tone, title: &str, detail: &str) {
         let ivars = self.ivars();
-        self.cancel_timer();
-        if let Some(old) = ivars.shown.take() {
-            old.view.removeFromSuperview();
+        let index = ivars.shown.borrow().iter().position(|s| s.key == key);
+        let Some(index) = index else {
+            return self.show(tone, title, detail);
+        };
+        let hover = ivars.shown.borrow()[index].hover.get();
+        let toast = self.make_toast(tone, title, detail, false, hover);
+        toast.slide.setConstant(self.margin());
+        let old = std::mem::replace(&mut ivars.shown.borrow_mut()[index], toast);
+        old.view.removeFromSuperview();
+        self.restack();
+        ivars.host.layoutSubtreeIfNeeded();
+        let view = ivars.shown.borrow()[index].view.clone();
+        if !hover {
+            self.start_timer(&view, tone);
         }
-        ivars.open.set(false);
+    }
+
+    fn add(&self, tone: Tone, title: &str, detail: &str, working: bool) -> u64 {
+        let ivars = self.ivars();
         if let Some(window) = &ivars.window {
             window.orderFrontRegardless();
         }
+        let oldest = {
+            let shown = ivars.shown.borrow();
+            (shown.len() >= MAX_SHOWN)
+                .then(|| shown.iter().position(|s| !s.working))
+                .flatten()
+        };
+        if let Some(index) = oldest {
+            self.hide(index);
+        }
+        let toast = self.make_toast(tone, title, detail, working, false);
+        let key = toast.key;
+        let view = toast.view.clone();
+        let slide = toast.slide.clone();
+        ivars.shown.borrow_mut().push(toast);
+        self.restack();
+        let host = ivars.host.clone();
+        host.layoutSubtreeIfNeeded();
+        let margin = self.margin();
+        if reduce_motion() {
+            slide.setConstant(margin);
+            host.layoutSubtreeIfNeeded();
+        } else {
+            view.setAlphaValue(0.0);
+            let v = view.clone();
+            run(
+                move || {
+                    constraint_animator(&slide).setConstant(margin);
+                    view_animator(&v).setAlphaValue(1.0);
+                    host.layoutSubtreeIfNeeded();
+                },
+                || {},
+            );
+        }
+        if !working {
+            self.start_timer(&view, tone);
+        }
+        key
+    }
+
+    /// `hover` says the pointer is already over its place, as when a working toast is replaced.
+    fn make_toast(
+        &self,
+        tone: Tone,
+        title: &str,
+        detail: &str,
+        working: bool,
+        hover: bool,
+    ) -> Shown {
+        let ivars = self.ivars();
         let target: &AnyObject = self.as_ref();
-        let (view, body) = build(mtm, tone, title, detail, target);
+        let (view, body) = build(self.mtm(), tone, title, detail, target);
+        let mut options = NSTrackingAreaOptions::MouseEnteredAndExited
+            | NSTrackingAreaOptions::ActiveAlways
+            | NSTrackingAreaOptions::InVisibleRect;
+        if hover {
+            options |= NSTrackingAreaOptions::AssumeInside;
+        }
+        let area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                NSRect::ZERO,
+                options,
+                Some(target),
+                None,
+            )
+        };
+        view.addTrackingArea(&area);
         let host = &ivars.host;
         add(host, &view);
-        match &ivars.above {
-            Some(above) => eq(&view.bottomAnchor(), &above.topAnchor(), -12.0),
-            None => eq(&view.bottomAnchor(), &host.bottomAnchor(), -16.0),
-        }
-        let margin = if ivars.above.is_some() { 12.0 } else { 16.0 };
         let away = -(view.fittingSize().width + 24.0);
         let slide = host
             .trailingAnchor()
             .constraintEqualToAnchor_constant(&view.trailingAnchor(), away);
         slide.setActive(true);
-        host.layoutSubtreeIfNeeded();
-        if reduce_motion() {
-            slide.setConstant(margin);
-        } else {
-            view.setAlphaValue(0.0);
-            let (s, v, h) = (slide.clone(), view.clone(), host.clone());
-            run(
-                move || {
-                    constraint_animator(&s).setConstant(margin);
-                    view_animator(&v).setAlphaValue(1.0);
-                    h.layoutSubtreeIfNeeded();
-                },
-                || {},
-            );
-        }
-        ivars.shown.replace(Some(Shown {
+        let key = ivars.next.get();
+        ivars.next.set(key + 1);
+        Shown {
+            key,
+            tone,
             view,
+            area,
+            hover: Cell::new(hover),
             slide,
             away,
             body,
-        }));
-        self.start_timer(tone);
+            open: Cell::new(false),
+            working,
+            bottom: RefCell::new(None),
+        }
     }
 
-    fn hide(&self) {
-        self.cancel_timer();
+    fn margin(&self) -> f64 {
+        if self.ivars().above.is_some() {
+            12.0
+        } else {
+            16.0
+        }
+    }
+
+    /// Puts the newest toast at the bottom and each older one 8 pt above the next.
+    fn restack(&self) {
         let ivars = self.ivars();
-        let Some(shown) = ivars.shown.take() else {
+        let shown = ivars.shown.borrow();
+        for toast in shown.iter() {
+            if let Some(old) = toast.bottom.take() {
+                old.setActive(false);
+            }
+        }
+        for (i, toast) in shown.iter().enumerate() {
+            let bottom = match (shown.get(i + 1), &ivars.above) {
+                (Some(newer), _) => toast
+                    .view
+                    .bottomAnchor()
+                    .constraintEqualToAnchor_constant(&newer.view.topAnchor(), -8.0),
+                (None, Some(above)) => toast
+                    .view
+                    .bottomAnchor()
+                    .constraintEqualToAnchor_constant(&above.topAnchor(), -12.0),
+                (None, None) => toast
+                    .view
+                    .bottomAnchor()
+                    .constraintEqualToAnchor_constant(&ivars.host.bottomAnchor(), -16.0),
+            };
+            bottom.setActive(true);
+            toast.bottom.replace(Some(bottom));
+        }
+    }
+
+    /// The hide timer waits while the pointer is over the toast, and starts again in full when it leaves.
+    fn set_hover(&self, event: &NSEvent, hover: bool) {
+        let Some(area) = event.trackingArea() else {
             return;
         };
-        let window = ivars.window.clone();
+        let shown = self.ivars().shown.borrow();
+        let Some(toast) = shown.iter().find(|s| *s.area == *area) else {
+            return;
+        };
+        toast.hover.set(hover);
+        self.cancel_timer(&toast.view);
+        if !hover && !toast.working && !toast.open.get() {
+            self.start_timer(&toast.view, toast.tone);
+        }
+    }
+
+    fn index_of(&self, view: &NSView) -> Option<usize> {
+        self.ivars()
+            .shown
+            .borrow()
+            .iter()
+            .position(|s| view.isDescendantOf(&s.view))
+    }
+
+    fn hide(&self, index: usize) {
+        let ivars = self.ivars();
+        let toast = ivars.shown.borrow_mut().remove(index);
+        self.cancel_timer(&toast.view);
+        // Its own bottom constraint stays, so it slides out from where it was.
+        self.restack();
+        let window = ivars
+            .window
+            .clone()
+            .filter(|_| ivars.shown.borrow().is_empty());
         let gone = move |view: &NSView| {
             view.removeFromSuperview();
             if let Some(window) = &window {
@@ -259,12 +427,13 @@ impl Toaster {
             }
         };
         if reduce_motion() {
-            return gone(&shown.view);
+            gone(&toast.view);
+            return ivars.host.layoutSubtreeIfNeeded();
         }
         let host = ivars.host.clone();
         let Shown {
             view, slide, away, ..
-        } = shown;
+        } = toast;
         let v = view.clone();
         run(
             move || {
@@ -276,15 +445,16 @@ impl Toaster {
         );
     }
 
-    fn start_timer(&self, tone: Tone) {
+    fn start_timer(&self, view: &NSView, tone: Tone) {
         let _: () = unsafe {
-            msg_send![self, performSelector: sel!(hideToast:), withObject: None::<&AnyObject>, afterDelay: tone.seconds()]
+            msg_send![self, performSelector: sel!(hideToast:), withObject: Some(view), afterDelay: tone.seconds()]
         };
     }
 
-    fn cancel_timer(&self) {
-        let _: () =
-            unsafe { msg_send![NSObject::class(), cancelPreviousPerformRequestsWithTarget: self] };
+    fn cancel_timer(&self, view: &NSView) {
+        let _: () = unsafe {
+            msg_send![NSObject::class(), cancelPreviousPerformRequestsWithTarget: self, selector: sel!(hideToast:), object: Some(view)]
+        };
     }
 }
 

@@ -341,6 +341,9 @@ fn terminal_window_closed(mtm: MainThreadMarker, key: &Key) {
     let key = key.clone();
     later(move || {
         drop(window);
+        if let Some(w) = STATE.with(|s| s.project_windows.borrow().get(&key.0).cloned()) {
+            w.terminal_closed(&key.1);
+        }
         terminals_changed(&key.0);
     });
 }

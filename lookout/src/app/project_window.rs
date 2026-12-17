@@ -9,21 +9,21 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityRadioButtonRole, NSBackingStoreType, NSButton, NSControl,
     NSControlSize, NSFloatingWindowLevel, NSFont, NSFontWeightBold, NSFontWeightSemibold,
-    NSGlassEffectView, NSImageScaling, NSImageView, NSLayoutYAxisAnchor, NSNormalWindowLevel,
-    NSPasteboard, NSPasteboardTypeString, NSProgressIndicator, NSProgressIndicatorStyle, NSScreen,
-    NSTableView, NSTextField, NSTitlebarSeparatorStyle, NSView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask, NSWorkspace,
+    NSGlassEffectView, NSImageScaling, NSImageView, NSLayoutYAxisAnchor, NSMenuItem,
+    NSNormalWindowLevel, NSPasteboard, NSPasteboardTypeString, NSProgressIndicator,
+    NSProgressIndicatorStyle, NSScreen, NSTableView, NSTextField, NSTitlebarSeparatorStyle, NSView,
+    NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_foundation::{
-    NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL,
+    NSFileManager, NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL,
 };
 
 use lookout::arrange::{self, Frame};
 use lookout::config;
 use lookout::container::{
     Cmd, Output, State, Toggle, add_stopped_ports, kiri_status_cmd, kiri_stopped, last_lines,
-    listening_cmd, parse_containers, parse_listening, parse_state, port_free, restart_cmd,
-    start_kiri_cmd, start_stopped, state_cmd, stop_cmd, up,
+    listening_cmd, parse_containers, parse_listening, parse_state, port_free, start_kiri_cmd,
+    start_stopped, state_cmd, stop_cmd, up,
 };
 use lookout::git::{self, Repo};
 use lookout::history;
@@ -127,6 +127,12 @@ pub struct Ivars {
     repo: RefCell<Option<Option<Repo>>>,
     expanded: RefCell<HashSet<String>>,
     selected_path: RefCell<Option<String>>,
+    /// Empty folders made here, which git does not list.
+    new_folders: RefCell<Vec<String>>,
+    /// A just-made item whose name field opens once its row is shown.
+    to_rename: RefCell<Option<String>>,
+    /// Sessions whose window closed; the next session list tells detached from ended.
+    closed_sessions: RefCell<Vec<String>>,
     git_reading: Cell<bool>,
     git_again: Cell<bool>,
     stale: Cell<bool>,
@@ -223,8 +229,20 @@ define_class!(
 
         #[unsafe(method(openURL:))]
         fn open_url(&self, sender: Option<&NSControl>) {
-            let url = sender.and_then(|s| NSURL::URLWithString(&NSString::from_str(&port_url(s.tag()))));
-            if let Some(url) = url {
+            let Some(host) = sender.map(|s| s.tag()) else { return };
+            let ivars = self.ivars();
+            let listening = match ports_body(ivars.ports.borrow().as_ref(), &ivars.project.path) {
+                Body::Ports(rows) => rows.iter().any(|r| r.host as isize == host && r.listening),
+                _ => false,
+            };
+            if !listening {
+                return self.toast(
+                    Tone::Error,
+                    &format!("Nothing is listening on :{host}"),
+                    "Start the task that serves it.",
+                );
+            }
+            if let Some(url) = NSURL::URLWithString(&NSString::from_str(&port_url(host))) {
                 NSWorkspace::sharedWorkspace().openURL(&url);
             }
         }
@@ -237,7 +255,7 @@ define_class!(
         #[unsafe(method(openRow:))]
         fn open_row(&self, sender: Option<&NSControl>) {
             let Some(row) = self.row(sender) else { return };
-            self.open_session(&row.name);
+            self.reattach(&row.name);
         }
 
         #[unsafe(method(startRow:))]
@@ -285,8 +303,9 @@ define_class!(
                 TreeKind::Folder { .. } => {
                     let mut expanded = ivars.expanded.borrow_mut();
                     if !expanded.remove(&row.path) {
-                        expanded.insert(row.path);
+                        expanded.insert(row.path.clone());
                     }
+                    ivars.selected_path.replace(Some(row.path));
                 }
                 TreeKind::File { change } => {
                     if ivars.selected.get() == CHANGES {
@@ -298,6 +317,44 @@ define_class!(
                 }
             }
             self.show_selected_view();
+        }
+
+        #[unsafe(method(newFile:))]
+        fn new_file(&self, _sender: Option<&AnyObject>) {
+            self.new_item(false);
+        }
+
+        #[unsafe(method(newFolder:))]
+        fn new_folder(&self, _sender: Option<&AnyObject>) {
+            self.new_item(true);
+        }
+
+        #[unsafe(method(collapseFolders:))]
+        fn collapse_folders(&self, _sender: Option<&AnyObject>) {
+            self.ivars().expanded.borrow_mut().clear();
+            self.show_selected_view();
+        }
+
+        #[unsafe(method(fileRenamed:))]
+        fn file_renamed(&self, list: &FileList) {
+            if let Some(renamed) = list.take_renamed() {
+                self.rename_item(renamed);
+            }
+        }
+
+        #[unsafe(method(renameFile:))]
+        fn rename_file(&self, sender: &NSMenuItem) {
+            if let Some(path) = menu_path(sender) {
+                self.ivars().to_rename.replace(Some(path));
+                self.show_selected_view();
+            }
+        }
+
+        #[unsafe(method(trashFile:))]
+        fn trash_file(&self, sender: &NSMenuItem) {
+            if let Some(path) = menu_path(sender) {
+                self.trash_item(&path);
+            }
         }
 
         #[unsafe(method(syncAction:))]
@@ -343,6 +400,8 @@ impl ProjectWindow {
             "Lookout — {}",
             project.name()
         )));
+        // Hidden, not removed: accessibility and the Window menu still name the window by it.
+        window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
         window.setTitlebarAppearsTransparent(true);
         window.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
         let bar = Bar::new(mtm, &project.path.to_string_lossy());
@@ -538,6 +597,9 @@ impl ProjectWindow {
             repo: RefCell::new(None),
             expanded: RefCell::new(HashSet::new()),
             selected_path: RefCell::new(None),
+            new_folders: RefCell::new(Vec::new()),
+            to_rename: RefCell::new(None),
+            closed_sessions: RefCell::new(Vec::new()),
             git_reading: Cell::new(false),
             git_again: Cell::new(false),
             stale: Cell::new(false),
@@ -695,6 +757,7 @@ impl ProjectWindow {
                 }
                 *ivars.state.borrow_mut() = Some(state);
                 *ivars.sessions.borrow_mut() = sessions;
+                this.report_closed();
                 *ivars.tasks.borrow_mut() = tasks;
                 let mut ports = ports;
                 if ports.busy.is_none() {
@@ -953,26 +1016,28 @@ impl ProjectWindow {
         }
         ivars.doing.set(Some(doing));
         super::action_started();
-        self.toast(Tone::Notice, action_words(doing).0, "");
+        let key = ivars.toaster.working(action_words(doing).0);
         self.apply_state();
-        let work = move || (work(), doing);
+        let work = move || (work(), doing, key);
         in_background(
             self,
             self.mtm(),
             work,
-            |this, (out, doing): (Output, &'static str)| {
+            |this, (out, doing, key): (Output, &'static str, u64)| {
                 super::action_finished();
                 let (_, done, failed) = action_words(doing);
-                this.ivars().doing.set(None);
+                let ivars = this.ivars();
+                ivars.doing.set(None);
                 if out.ok {
-                    this.toast(Tone::Ok, done, "");
+                    ivars.toaster.finish(key, Tone::Ok, done, "");
                 } else {
                     let text = if out.stderr.trim().is_empty() {
                         &out.stdout
                     } else {
                         &out.stderr
                     };
-                    this.toast(Tone::Error, failed, &last_lines(text, ERROR_LINES));
+                    let detail = last_lines(text, ERROR_LINES);
+                    ivars.toaster.finish(key, Tone::Error, failed, &detail);
                 }
                 this.refresh(true);
             },
@@ -1007,7 +1072,7 @@ impl ProjectWindow {
             toggle: state.as_ref().map(State::toggle),
             busy: ivars.doing.get().is_some(),
             running,
-            can_restart: running,
+            can_restart: state.as_ref().is_some_and(State::can_rebuild),
             tasks: tasks
                 .iter()
                 .map(|t| TaskLook {
@@ -1070,10 +1135,8 @@ impl ProjectWindow {
         match item {
             Item::Container => self.toggle_container(),
             Item::Restart => {
-                let state = ivars.state.borrow().clone();
-                if let Some(State::Running { id }) = state {
-                    self.run_action("restarting…", move || restart_cmd(&id).run());
-                }
+                let path = ivars.project.path.clone();
+                self.run_action("restarting…", move || up(&path, true));
             }
             Item::Task(name) => self.press_task(name),
             Item::NewTerminal => self.new_terminal(),
@@ -1142,7 +1205,7 @@ impl ProjectWindow {
             _ => None,
         };
         if session.as_ref().is_some_and(|s| !s.exited) {
-            return self.open_session(name);
+            return self.reattach(name);
         }
         let cmd = {
             let tasks = ivars.tasks.borrow();
@@ -1174,6 +1237,43 @@ impl ProjectWindow {
     pub fn terminals_changed(&self) {
         self.show_selected_view();
         self.refresh(true);
+    }
+
+    pub fn terminal_closed(&self, name: &str) {
+        self.ivars()
+            .closed_sessions
+            .borrow_mut()
+            .push(name.to_string());
+    }
+
+    fn report_closed(&self) {
+        let ivars = self.ivars();
+        let sessions = ivars.sessions.borrow();
+        let Some(Sessions::List(list)) = &*sessions else {
+            return;
+        };
+        for name in ivars.closed_sessions.take() {
+            if list.iter().any(|s| s.name == name && !s.exited) {
+                self.toast(
+                    Tone::Notice,
+                    &format!("Detached from {name}"),
+                    "Still running in the container.",
+                );
+            } else {
+                self.toast(Tone::Ok, &format!("Killed {name}"), "");
+            }
+        }
+    }
+
+    /// Opens a running session, saying so when its window was not already open.
+    fn reattach(&self, name: &str) {
+        let ivars = self.ivars();
+        let running = matches!(&*ivars.sessions.borrow(), Some(Sessions::List(list))
+            if list.iter().any(|s| s.name == name && !s.exited));
+        if running && !terminal_open(&ivars.project.path, name) {
+            self.toast(Tone::Ok, &format!("Reattached to {name}"), "");
+        }
+        self.open_session(name);
     }
 
     fn row(&self, sender: Option<&NSControl>) -> Option<Row> {
@@ -1293,12 +1393,18 @@ impl ProjectWindow {
                 "Lookout shows changes for folders that are repositories.",
             )),
             Some(Some(repo)) => {
-                let read_dir = |path: &str| list_dir(&ivars.project.path.join(path));
+                let root = &ivars.project.path;
+                let read_dir = |path: &str| list_dir(&root.join(path));
+                ivars
+                    .new_folders
+                    .borrow_mut()
+                    .retain(|p| root.join(p).is_dir());
                 let rows = tree_rows(
                     repo,
                     &ivars.expanded.borrow(),
                     file_list::theme(),
                     &read_dir,
+                    &ivars.new_folders.borrow(),
                 );
                 if rows.is_empty() {
                     Err(("No files", ""))
@@ -1312,17 +1418,158 @@ impl ProjectWindow {
             Err((title, detail)) => return self.show_empty("Files", title, detail),
         };
         let selected = ivars.selected_path.borrow().clone();
-        if ivars.history.borrow().is_none()
-            && let Some(list) = &*ivars.file_list.borrow()
-        {
-            return list.set(rows, selected);
+        let rename = ivars
+            .to_rename
+            .borrow()
+            .clone()
+            .filter(|path| rows.iter().any(|r| &r.path == path));
+        let list = match &*ivars.file_list.borrow() {
+            Some(list) if ivars.history.borrow().is_none() => {
+                list.set(rows, selected);
+                list.clone()
+            }
+            _ => {
+                ivars.shown.replace(None);
+                ivars.rows.borrow_mut().clear();
+                ivars.history.take();
+                let (view, list) =
+                    file_list::build(self.mtm(), &ivars.project.path, rows, selected, self);
+                self.replace_list(view);
+                list
+            }
+        };
+        ivars.file_list.replace(Some(list.clone()));
+        if let Some(path) = rename {
+            ivars.to_rename.replace(None);
+            list.start_rename(&path);
         }
-        ivars.shown.replace(None);
-        ivars.rows.borrow_mut().clear();
-        ivars.history.take();
-        let (view, list) = file_list::build(self.mtm(), &ivars.project.path, rows, selected, self);
-        self.replace_list(view);
-        ivars.file_list.replace(Some(list));
+    }
+
+    /// Makes "untitled" or "untitled folder" in the selected folder, then opens its name field.
+    fn new_item(&self, folder: bool) {
+        let ivars = self.ivars();
+        if !matches!(&*ivars.repo.borrow(), Some(Some(_))) {
+            return;
+        }
+        let root = &ivars.project.path;
+        let selected = ivars.selected_path.borrow().clone();
+        let is_folder = selected.as_ref().is_some_and(|p| root.join(p).is_dir());
+        let dir = tree::new_item_dir(selected.as_deref(), is_folder).to_string();
+        let base = if folder {
+            "untitled folder"
+        } else {
+            "untitled"
+        };
+        let name = tree::free_name(base, |n| root.join(&dir).join(n).exists());
+        let path = if dir.is_empty() {
+            name.clone()
+        } else {
+            format!("{dir}/{name}")
+        };
+        let made = if folder {
+            std::fs::create_dir(root.join(&path))
+        } else {
+            std::fs::File::create_new(root.join(&path)).map(drop)
+        };
+        if let Err(e) = made {
+            return self.toast(
+                Tone::Error,
+                &format!("Couldn't create {name}"),
+                &e.to_string(),
+            );
+        }
+        if folder {
+            ivars.new_folders.borrow_mut().push(path.clone());
+        }
+        let mut expanded = ivars.expanded.borrow_mut();
+        let mut open = dir.as_str();
+        while !open.is_empty() {
+            expanded.insert(open.to_string());
+            open = open.rsplit_once('/').map_or("", |(parent, _)| parent);
+        }
+        drop(expanded);
+        ivars.selected_path.replace(Some(path.clone()));
+        ivars.to_rename.replace(Some(path));
+        self.show_selected_view();
+        self.read_git();
+    }
+
+    fn rename_item(&self, renamed: file_list::Renamed) {
+        let ivars = self.ivars();
+        let Some(name) = renamed.name.map(|n| n.trim().to_string()) else {
+            return;
+        };
+        let old = renamed.path;
+        let (dir, old_name) = old.rsplit_once('/').unwrap_or(("", &old));
+        if name.is_empty() || name == old_name {
+            return;
+        }
+        if name.contains('/') {
+            return self.toast(
+                Tone::Error,
+                &format!("Couldn't rename {old_name}"),
+                "A name cannot contain /.",
+            );
+        }
+        let new = if dir.is_empty() {
+            name.clone()
+        } else {
+            format!("{dir}/{name}")
+        };
+        let root = &ivars.project.path;
+        if root.join(&new).exists() {
+            return self.toast(
+                Tone::Error,
+                &format!("Couldn't rename {old_name}"),
+                &format!("{name} already exists."),
+            );
+        }
+        if let Err(e) = std::fs::rename(root.join(&old), root.join(&new)) {
+            return self.toast(
+                Tone::Error,
+                &format!("Couldn't rename {old_name}"),
+                &e.to_string(),
+            );
+        }
+        let moved =
+            |path: &str| tree::moved_path(path, &old, &new).unwrap_or_else(|| path.to_string());
+        for folder in ivars.new_folders.borrow_mut().iter_mut() {
+            *folder = moved(folder);
+        }
+        let expanded: HashSet<String> = ivars.expanded.borrow().iter().map(|p| moved(p)).collect();
+        ivars.expanded.replace(expanded);
+        let selected = ivars.selected_path.borrow().as_deref().map(moved);
+        ivars.selected_path.replace(selected);
+        self.show_selected_view();
+        self.read_git();
+    }
+
+    fn trash_item(&self, path: &str) {
+        let ivars = self.ivars();
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let url = NSURL::fileURLWithPath(&NSString::from_str(
+            &ivars.project.path.join(path).to_string_lossy(),
+        ));
+        let trashed =
+            NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url, None);
+        if let Err(e) = trashed {
+            return self.toast(
+                Tone::Error,
+                &format!("Couldn't move {name} to the Trash"),
+                &e.localizedDescription().to_string(),
+            );
+        }
+        self.toast(Tone::Ok, &format!("Moved {name} to the Trash"), "");
+        let gone = ivars
+            .selected_path
+            .borrow()
+            .as_deref()
+            .is_some_and(|p| tree::moved_path(p, path, "").is_some());
+        if gone {
+            ivars.selected_path.replace(None);
+        }
+        self.show_selected_view();
+        self.read_git();
     }
 
     /// The working tree's changes and the history together.
@@ -1451,4 +1698,9 @@ fn list_dir(dir: &std::path::Path) -> Vec<String> {
             }
         })
         .collect()
+}
+
+fn menu_path(item: &NSMenuItem) -> Option<String> {
+    let object = item.representedObject()?;
+    Some(object.downcast::<NSString>().ok()?.to_string())
 }

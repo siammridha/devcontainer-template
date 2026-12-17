@@ -275,6 +275,7 @@ pub fn dot(mtm: MainThreadMarker, color: impl Into<Rgba>, diameter: f64) -> Reta
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    Icon(&'static str),
     Chip,
     Sync(&'static str),
 }
@@ -301,6 +302,8 @@ define_class!(
             let hover = ivars.hover.get() && self.isEnabled();
             let bounds = self.bounds();
             match ivars.kind {
+                Kind::Icon(_) if hover => rounded(bounds, Some(&hex(Rgba(WHITE, 0.1))), None, 6.0),
+                Kind::Icon(_) => {}
                 Kind::Chip => rounded(bounds, Some(&hex(CHIP)), None, 4.0),
                 Kind::Sync(_) if hover => {
                     rounded(bounds, Some(&hex(BUTTON_FILL)), Some(&hex(LINE)), 5.0);
@@ -396,6 +399,7 @@ impl FlatButton {
         target: Option<&AnyObject>,
     ) -> Retained<Self> {
         let image = match kind {
+            Kind::Icon(symbol) => Some(symbol_view(mtm, symbol, DIM, 16.0, 26.0)),
             Kind::Chip => None,
             Kind::Sync(symbol) => Some(symbol_view(mtm, symbol, DIM, 12.0, 14.0)),
         };
@@ -423,6 +427,16 @@ impl FlatButton {
         this.setTag(tag as isize);
         track_hover(&this);
 
+        if let Kind::Icon(_) = kind {
+            this.setToolTip(Some(&NSString::from_str(title)));
+            size(&this, 26.0, 26.0);
+            if let Some(image) = &image {
+                add(&this, image);
+                eq(&image.centerXAnchor(), &this.centerXAnchor(), 0.0);
+                eq(&image.centerYAnchor(), &this.centerYAnchor(), 0.0);
+            }
+            return this;
+        }
         if let (Kind::Sync(_), Some(image)) = (kind, &image) {
             height_of(&this, 22.0);
             add(&this, image);
@@ -469,6 +483,9 @@ impl FlatButton {
         ivars.hover.set(hover);
         let lit = hover && self.isEnabled();
         match (ivars.kind, &ivars.icon) {
+            (Kind::Icon(_), Some(icon)) => {
+                icon.setContentTintColor(Some(&hex(if lit { INK.into() } else { DIM })));
+            }
             (Kind::Sync(_), Some(icon)) => {
                 let color = hex(match (ivars.hot.get(), lit) {
                     (true, _) => ACC.into(),
@@ -498,7 +515,12 @@ impl FlatButton {
 
     pub fn set_enabled(&self, enabled: bool) {
         self.setEnabled(enabled);
-        self.setAlphaValue(if enabled { 1.0 } else { 0.4 });
+        let dimmed = if let Kind::Icon(_) = self.ivars().kind {
+            0.35
+        } else {
+            0.4
+        };
+        self.setAlphaValue(if enabled { 1.0 } else { dimmed });
         self.set_hover(self.ivars().hover.get());
     }
 }
@@ -613,7 +635,11 @@ define_class!(
 
         #[unsafe(method_id(accessibilityValue))]
         fn accessibility_value(&self) -> Option<Retained<NSString>> {
-            ax_badge(self)
+            if self.ivars().hover.get() {
+                Some(NSString::from_str("hover"))
+            } else {
+                ax_badge(self)
+            }
         }
 
         // A press that opens a menu would block the caller until the menu closes.
@@ -863,11 +889,12 @@ pub fn quiet_window(mtm: MainThreadMarker, window: &NSWindow, color: u32, title:
     add(&bar, &label);
     eq(&label.centerXAnchor(), &bar.centerXAnchor(), 0.0);
     eq(&label.centerYAnchor(), &bar.centerYAnchor(), 0.0);
-    // Clear of the window buttons on the left.
+    // Equal room on both sides, so a long title is cut off instead of pushed off center by the window buttons.
     label
         .leadingAnchor()
         .constraintGreaterThanOrEqualToAnchor_constant(&bar.leadingAnchor(), 80.0)
         .setActive(true);
+    at_most(&label.trailingAnchor(), &bar.trailingAnchor(), -80.0);
     track_hover(&bar);
     Quiet { body, bar, top }
 }
@@ -1310,24 +1337,16 @@ pub fn glass_icon_group(
     size(&group, 36.0 * items.len() as f64, 36.0);
     let mut x = 0.0;
     for item in items {
-        let button = unsafe {
-            NSButton::buttonWithImage_target_action(
-                &icon_image(item.icon, None, item.side),
-                target,
-                Some(item.action),
-                mtm,
-            )
+        let spec = GlassButtonSpec {
+            title: None,
+            icon: Some((item.icon, None, item.side)),
+            style: ButtonStyle::Plain,
+            id: item.id,
+            label: item.label,
         };
-        button.setBordered(false);
-        button.setImageScaling(NSImageScaling::ScaleNone);
+        let button = glass_icon_button(mtm, spec, item.action, item.tag, target);
         button.setContentTintColor(Some(&hex(DIM)));
-        button.setTag(item.tag);
-        let label = NSString::from_str(item.label);
-        button.setToolTip(Some(&label));
-        button.setAccessibilityLabel(Some(&label));
-        button.setAccessibilityIdentifier(Some(&NSString::from_str(item.id)));
         add(&content, &button);
-        size(&button, 36.0, 36.0);
         eq(&button.leadingAnchor(), &content.leadingAnchor(), x);
         eq(&button.topAnchor(), &content.topAnchor(), 0.0);
         x += 36.0;
@@ -1408,6 +1427,18 @@ define_class!(
         fn pick(&self, sender: &NSButton) {
             self.select(sender.tag() as usize, true);
             unsafe { self.sendAction_to(self.action(), self.target().as_deref()) };
+        }
+
+        // A control that is an accessibility element shows no children unless it lists them.
+        #[unsafe(method_id(accessibilityChildren))]
+        fn accessibility_children(&self) -> Option<Retained<NSArray<NSView>>> {
+            let buttons: Vec<Retained<NSView>> = self
+                .ivars()
+                .buttons
+                .iter()
+                .map(|b| Retained::into_super(Retained::into_super(b.clone())))
+                .collect();
+            Some(NSArray::from_retained_slice(&buttons))
         }
     }
 );
