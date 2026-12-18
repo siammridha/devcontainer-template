@@ -587,12 +587,12 @@ function drag(w){
 }
 function arrIcon(p){
   const mine=[...W.values()].filter(o=>o.proj===p.proj&&!o.min),nf=mine.filter(o=>o.kind==='diff').length,nt=mine.filter(o=>o.kind==='term').length;
-  const G=1.2,L=5,T=6,H=12,X=9.6,RW=19-X,f=v=>v.toFixed(2);let r='';
-  const box=(x,y,w,h)=>r+='<rect x="'+f(x)+'" y="'+f(y)+'" width="'+f(w)+'" height="'+f(h)+'" rx=".8"/>';
-  const cols=(n,y,h)=>{const cw=(RW-G*(n-1))/n;for(let i=0;i<n;i++)box(X+i*(cw+G),y,cw,h)};
-  box(L,T,X-G-L,H);
+  const G=1.19,L=3.9,T=6.27,H=11.46,LW=7.5,X=L+LW+G,RW=7.5,f=v=>v.toFixed(2);let r='';
+  const box=(x,y,w,h,o)=>r+='<rect x="'+f(x)+'" y="'+f(y)+'" width="'+f(w)+'" height="'+f(h)+'" rx=".66" fill-opacity="'+o+'"/>';
+  const cols=(n,y,h)=>{const cw=(RW-G*(n-1))/n;for(let i=0;i<n;i++)box(X+i*(cw+G),y,cw,h,.25)};
+  box(L,T,LW,H,1);
   if(nf&&nt){const h=(H-G)/2;cols(nf,T,h);cols(nt,T+h+G,h)}else cols(Math.max(1,nf||nt),T,H);
-  return I18('<rect x="2.5" y="3.5" width="19" height="17" rx="3.5" stroke-width="1.6"/><g fill="currentColor" stroke="none">'+r+'</g>');
+  return I18('<rect x="1.8" y="4.17" width="20.4" height="15.66" rx="2.1" stroke-width="1.58" stroke-opacity=".5"/><g fill="currentColor" stroke="none">'+r+'</g>');
 }
 function updArr(){for(const w of W.values()){const t=w.kind==='changes'&&w.el.querySelector('[data-ax-id="toolbar.arrange"] .tic');if(t)t.innerHTML=arrIcon(w)}}
 function arrange(p){

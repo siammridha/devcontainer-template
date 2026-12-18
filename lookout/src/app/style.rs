@@ -1010,6 +1010,11 @@ pub fn icon(symbol: &str, description: &str) -> Retained<NSImage> {
 pub enum Icon<'a> {
     Symbol(&'a str),
     Claude,
+    /// The windows Arrange will place: the project, then file windows above terminals.
+    Arrange {
+        files: usize,
+        terminals: usize,
+    },
 }
 
 // claude.svg is the Claude mark from Bootstrap Icons (MIT), filled with the Claude color.
@@ -1051,8 +1056,72 @@ pub fn icon_image(icon: Icon, color: Option<u32>, side: f64) -> Retained<NSImage
     let name = match icon {
         Icon::Symbol(name) => name,
         Icon::Claude => "Claude logo",
+        Icon::Arrange { files, terminals } => return arrange_icon(files, terminals, color, side),
     };
     fit_icon(icon_source(icon, color), side, name)
+}
+
+// No public SF Symbol has these layouts, so they are drawn to match the Mac's window tiling symbols, measured in that symbol's 83.5 x 65.5 units.
+fn arrange_icon(
+    files: usize,
+    terminals: usize,
+    color: Option<u32>,
+    width: f64,
+) -> Retained<NSImage> {
+    const INSET: f64 = 11.0;
+    const GAP: f64 = 4.5;
+    const HALF: f64 = 28.5;
+    const TALL: f64 = 43.5;
+    let u = width / 83.5;
+    let base = color.unwrap_or(0);
+    let draw = RcBlock::new(move |_: NSRect| {
+        let rect = |x: f64, y: f64, w: f64, h: f64| {
+            NSRect::new(NSPoint::new(x * u, y * u), NSSize::new(w * u, h * u))
+        };
+        let tile = |x: f64, y: f64, w: f64, h: f64, alpha: f64| {
+            hex(Rgba(base, alpha)).setFill();
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                rect(x, y, w, h),
+                2.5 * u,
+                2.5 * u,
+            )
+            .fill();
+        };
+        hex(Rgba(base, 0.5)).setStroke();
+        let frame = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+            rect(3.0, 3.0, 77.5, 59.5),
+            8.0 * u,
+            8.0 * u,
+        );
+        frame.setLineWidth(6.0 * u);
+        frame.stroke();
+        tile(INSET, INSET, HALF, TALL, 1.0);
+        let row = |n: usize, y: f64, h: f64| {
+            let each = (HALF - GAP * (n - 1) as f64) / n as f64;
+            for i in 0..n {
+                tile(
+                    INSET + HALF + GAP + i as f64 * (each + GAP),
+                    y,
+                    each,
+                    h,
+                    0.25,
+                );
+            }
+        };
+        if files > 0 && terminals > 0 {
+            let h = (TALL - GAP) / 2.0;
+            row(files, INSET, h);
+            row(terminals, INSET + h + GAP, h);
+        } else {
+            row(files.max(terminals).max(1), INSET, TALL);
+        }
+        Bool::YES
+    });
+    let size = NSSize::new(width.round(), (65.5 * u).round());
+    let image = NSImage::imageWithSize_flipped_drawingHandler(size, true, &draw);
+    image.setTemplate(color.is_none());
+    image.setAccessibilityDescription(Some(&NSString::from_str("Arrange windows")));
+    image
 }
 
 // AppKit draws a symbol at its own point size and ignores setSize, so the symbol is redrawn into a plain image whose shorter side is `side`.

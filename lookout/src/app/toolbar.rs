@@ -128,7 +128,14 @@ impl Look {
                 color: self.floating.then_some(ACC),
                 ..plain("Float on Top", "pin", 20.0, true)
             },
-            Item::Arrange => plain("Arrange windows", "rectangle.split.3x1", 22.0, true),
+            Item::Arrange => Entry {
+                icon: Icon::Arrange {
+                    files: self.files,
+                    terminals: self.terminals,
+                },
+                color: Some(WHITE),
+                ..plain("Arrange windows", "", 20.0, true)
+            },
         };
         // AppKit does not gray colored icons in an inactive window.
         if !self.active {
