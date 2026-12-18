@@ -303,7 +303,7 @@ Parts with no user yet carry `#[allow(dead_code)]` naming the milestone that fir
 
 **Dependencies.** V2-M3.
 
-**Built.** By the user's choice, the icon is the SF Symbol `rectangle.split.3x1` at 22 pt, not a drawn picture of the layout, so `arrange.rs` holds only the layout math and the accessibility value. The value updates when a file or terminal window opens, closes, minimizes or comes back. Arrange is a toolbar item (`arrange`) after the flexible space in the first layout, so it can be moved or removed in Customize Toolbar like the others. The gap between windows is 8 pt, as in the demo; the space is the screen's visible frame (no menu bar or Dock).
+**Built.** The icon is drawn (`arrange_icon` in `style.rs`), by the user's choice, because no public SF Symbol has these layouts: it shows the demo's layout in the look of the Mac's window tiling symbols (`image.png`): a frame at half strength, the project's tile on the left half at full strength, and the file and terminal tiles on the right at a quarter. It is 20 pt wide, white while the window is active, and gray (a template image) when it is not. It was first the SF Symbol `rectangle.split.3x1`. `arrange.rs` holds the layout math and the accessibility value. The value updates when a file or terminal window opens, closes, minimizes or comes back. Arrange is a toolbar item (`arrange`) after the flexible space in the first layout, so it can be moved or removed in Customize Toolbar like the others. The gap between windows is 8 pt, as in the demo; the space is the screen's visible frame (no menu bar or Dock).
 
 ### V2-M5 · Changes and History together
 
