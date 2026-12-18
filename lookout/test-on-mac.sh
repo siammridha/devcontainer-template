@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run on the Mac: lookout/test-on-mac.sh, or lookout/test-on-mac.sh m3 (or m4, m5, m6, m6-budget or memory) for only those checks. Each run first builds the app in the Tart VM with vm-build.sh, when an app file changed since the last build.
+# Run on the Mac: lookout/test-on-mac.sh, or lookout/test-on-mac.sh m3 (or m4, m5, m6, m6-budget, memory or host) for only those checks. Each run first builds the app in the Tart VM with vm-build.sh, when an app file changed since the last build.
 # It runs in a loop: it pauses on each FAIL until Claude writes build/continue, build/retry, build/rewind or build/verdict, and after each run it waits for Claude's verdict in build/verdict (rerun or done).
 # The verdict stop, or Ctrl-C, ends it with Lookout and its windows left open; starting it again goes on from the step it was on, saved in build/progress.
 # lookout/test-on-mac.sh skip runs no tests: each time Claude writes build in build/verdict it quits Lookout, builds the app and opens the new build; done in build/verdict, or Ctrl-C, ends it.
@@ -771,6 +771,10 @@ lk_value() {
 lk_label() {
 	ax label "$1" "$2" "$3"
 }
+# Prints true or false: whether the control with this role and name or id can be used.
+lk_enabled() {
+	ax enabled "$1" "$2" "$3"
+}
 # Prints the rail item's badge, or nothing when it is hidden.
 lk_badge() {
 	ax badge "$1" AXRadioButton "$2"
@@ -936,8 +940,55 @@ export PATH="$HOME/.kiri/bin:$PATH"
 has_session() {
 	devcontainer exec --workspace-folder "$FIX" abduco 2>/dev/null | awk -F'\t' '{print $NF}' | grep -qx "$1"
 }
+# Terminal's windows through the accessibility API, matched on their text with soft line wraps taken out.
+# text prints, after a "@@window" line, the text of each window whose text has $2; close presses the close button, or Terminate on the sheet asking, of each one.
+term_ax() {
+	# pgrep -x does not match Terminal, so its pid comes from its full path.
+	_p=$(ps -axo pid=,comm= | awk '$2 == "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal" { print $1; exit }')
+	[ -n "$_p" ] || return 0
+	osascript -l JavaScript - "$1" "$_p" "$2" 2>>"$RESULTS" <<-'JXA'
+	ObjC.import('ApplicationServices');
+	function run([mode, pid, has]) {
+		const get = (el, a) => { const r = Ref(); return $.AXUIElementCopyAttributeValue(el, $(a), r) === 0 ? ObjC.castRefToObject(r[0]) : null; };
+		const kids = (el) => { const k = get(el, 'AXChildren'); const out = []; for (let i = 0; k && i < k.count; i++) out.push(k.objectAtIndex(i)); return out; };
+		const find = (el, ok) => { if (ok(el)) return el; for (const k of kids(el)) { const f = find(k, ok); if (f) return f; } return null; };
+		const str = (el, a) => { const v = get(el, a); return v && v.isKindOfClass($.NSString) ? v.js : ''; };
+		const out = [];
+		const ws = get($.AXUIElementCreateApplication(Number(pid)), 'AXWindows');
+		for (let i = 0; ws && i < ws.count; i++) {
+			const w = ws.objectAtIndex(i);
+			const area = find(w, (el) => str(el, 'AXRole') === 'AXTextArea');
+			const t = area ? str(area, 'AXValue') : '';
+			if (!t.replace(/\n/g, '').includes(has)) continue;
+			if (mode === 'text') { out.push('@@window', t); continue; }
+			const sheet = kids(w).find((el) => str(el, 'AXRole') === 'AXSheet');
+			const button = sheet ? find(sheet, (el) => str(el, 'AXRole') === 'AXButton' && str(el, 'AXTitle') === 'Terminate') : get(w, 'AXCloseButton');
+			if (button) $.AXUIElementPerformAction(button, $('AXPress'));
+		}
+		return out.join('\n');
+	}
+	JXA
+}
+# How many ping lines the Terminal windows running hostping printed.
+pings() {
+	term_ax text "$HP" | grep -cE '^ping *$'
+}
+# Closes the Terminal windows whose text has $1; true once none is left.
+term_closed() {
+	term_ax close "$1"
+	[ -z "$(term_ax text "$1")" ]
+}
+# True when the Terminal view has a row for each task named.
+has_rows() {
+	for _t in "$@"; do [ -n "$(lk_find "$FW" AXGroup "terminal.task.$_t")" ] || return 1; done
+}
+reopen_fixture() {
+	{ [ -n "$(app_pid)" ] || open $STACKS "$APP"; } && lk_wait Projects 20 && { lk_windows | grep -qxF "$FW" || lk_open_project "$FIX"; } && lk_wait "$FW" 20
+}
 
 FW="Lookout — fixture"
+# Lookout types each host task into Terminal as this line.
+HP="cd '$FIX' && while true; do echo ping; sleep 5; done"
 BW="Lookout — fixture-b"
 FIXB=$(cd "$HERE/../gate-m0/fixture-b" && pwd)
 running() {
@@ -1431,6 +1482,27 @@ elif [ -z "$ONLY" ]; then
 	fi
 fi
 
+if { [ -z "$ONLY" ] && $FIX_UP; } || [ "$ONLY" = host ]; then
+	echo "== Host tasks"
+	check "no Terminal window is left from an earlier run" 'wait_until 15 "old Terminal windows to close" "term_closed \"\$HP\""'
+	check "the Terminal view is read again with Command-R" 'lk_press "$FW" rail.terminal AXRadioButton && lk_key "$FW" r "command down"'
+	for t in hostping; do
+		check "Terminal lists $t with Start and a Host pill" 'wait_until 15 "$t, stopped" "lk_key \"\$FW\" r \"command down\"; [ \"\$(row_state \"\$FW\" task \"\$t\")\" = stopped ]" && lk_find "$FW" AXButton "terminal.task.$t.start" | grep -q . && lk_find "$FW" "*" "terminal.task.$t.host" | grep -q . && lk_find "$FW" "*" Host | grep -q .'
+	done
+	if check "Start on hostping opens Terminal, which prints ping" 'lk_press "$FW" terminal.task.hostping.start && { wait_until 20 "Lookout to say it started hostping" "lk_has \"\$FW\" \"start hostping\" || lk_has \"\$FW\" \"Started hostping\""; says "Lookout says" "$(lk_elements "$FW" | cut -f2,3 | grep -iE -A3 "start hostping|started hostping" | paste -sd "|" -)"; lk_has "$FW" "Started hostping"; } && wait_until 20 "ping in Terminal" "[ \"\$(pings)\" -ge 1 ]" || { says "Terminal windows" "$(term_ax text "" | grep -c @@window)"; false; }'; then
+		check "hostping still says Start, and no Lookout window opened for it" '[ "$(row_state "$FW" task hostping)" = stopped ] && [ -z "$(win_like "fixture: hostping — ")" ]'
+		if check "Command-Q quits Lookout with no dialog" 'lk_key "$FW" q "command down"; wait_for_quit 10'; then
+			check "with Lookout closed, hostping still prints ping" 'n=$(pings); says "pings so far" "$n"; wait_until 15 "a new ping" "[ \"\$(pings)\" -gt $n ]"'
+		else
+			skip "hostping running with Lookout closed" "Command-Q quit Lookout"
+		fi
+		check "Lookout opened again with the fixture window" 'reopen_fixture && lk_press "$FW" rail.terminal AXRadioButton'
+		check "the hostping Terminal window closed" 'wait_until 15 "the hostping Terminal window to close" "term_closed \"\$HP\""'
+	else
+		skip "hostping with Lookout closed" "hostping started in Terminal"
+	fi
+fi
+
 m4_memory_and_idle() {
 	echo "== M4 memory and idle"
 	check "two project windows are open" '{ lk_windows | grep -qxF "$BW" || lk_open_project "$FIXB"; } && lk_wait "$BW" 10 && { file_windows | tail -n +4 | while IFS= read -r w; do lk_close "$w"; done; } && wait_until 10 "two project windows" "[ \"\$(lk_windows | grep -c \"^Lookout — \")\" = 2 ]"'
@@ -1444,7 +1516,7 @@ m4_memory_and_idle() {
 	check "no git child process is left" '[ -z "$(git_children "$pid")" ]'
 }
 
-case "$ONLY" in m4 | m5 | m6 | m6-budget | memory) ;; *)
+case "$ONLY" in m4 | m5 | m6 | m6-budget | memory | host) ;; *)
 	echo "== M3 Changes and Files"
 	check "Changes says No changes / Working tree matches HEAD." 'lk_press "$FW" rail.changes AXRadioButton && { wait_has "$FW" "No changes" 15 || { says "git status" "$(git -C "$FIX" status --porcelain | paste -sd "|" -)"; false; }; } && lk_has "$FW" "Working tree matches HEAD."'
 	check "Changes shows mount/marker as modified, with its added count (made from the container while Lookout was behind)" 'back_to_terminal; [ -e "$FIX/m3-new.ts" ] || devcontainer exec --workspace-folder "$FIX" sh -c "printf \"one\\ntwo\\nthree\\n\" >m3-new.ts && echo changed >>mount/marker && mkdir -p m3-ignored && printf \"*\\n\" >m3-ignored/.gitignore && echo x >m3-ignored/out.bin" >/dev/null; lk_front "$FW"; says "Changes selected" "$(lk_value "$FW" AXRadioButton rail.changes)"; lk_press "$FW" rail.changes AXRadioButton; marker_add=$(git -C "$FIX" diff --numstat -- mount/marker | cut -f1); keep marker_add; says added "+$marker_add"; change_is mount/marker modified 15 && row_has "$FW" marker "+$marker_add"'
@@ -1489,7 +1561,7 @@ case "$ONLY" in m4 | m5 | m6 | m6-budget | memory) ;; *)
 	;;
 esac
 
-case "$ONLY" in m3 | m5 | m6 | m6-budget) ;; *)
+case "$ONLY" in m3 | m5 | m6 | m6-budget | host) ;; *)
 	echo "== M4 File and diff windows"
 	check "the M4 test changes are made" '[ -e "$FIX/m4-new.rs" ] || devcontainer exec --workspace-folder "$FIX" sh -c "printf \"fn main() {\n    // hi\n    let n = 3;\n}\n\" >m4-new.rs && echo changed >>mount/marker" >/dev/null; [ -e "$FIX/.devcontainer/devcontainer-lock.json.m4" ] || mv "$FIX/.devcontainer/devcontainer-lock.json" "$FIX/.devcontainer/devcontainer-lock.json.m4"; [ -e "$FIX/m4-new.rs" ] && [ -e "$FIX/.devcontainer/devcontainer-lock.json.m4" ]'
 	MW="marker — fixture"
@@ -1687,6 +1759,11 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ] || [ "$ONLY" = 
 		check "Stop closed the shell window" '{ [ "$(container_status "$FW")" = stopped ] || lk_press "$FW" Stop; } && wait_until 25 "the shell window to close" "[ \"\$(terminals)\" = 0 ]"'
 		# fixture runs with --rm, so Stop also removes its container.
 		check "the fixture window says stopped" 'wait_until 10 "stopped" "[ \"\$(container_status \"\$FW\")\" = stopped ]"; says "status after Stop" "$(container_status "$FW")"; [ "$(container_status "$FW")" = stopped ]'
+		check "with the container stopped, Terminal lists every task" 'lk_press "$FW" rail.terminal AXRadioButton && lk_key "$FW" r "command down" && wait_until 10 "every task" "has_rows claude server ticker check hostping"'
+		check "with the container stopped, claude's Start is disabled" 'e=$(lk_enabled "$FW" AXButton terminal.task.claude.start); says enabled "${e:-none}"; [ "$e" = false ]'
+		check "with the container stopped, + New terminal is disabled" 'e=$(lk_enabled "$FW" AXButton terminal.newTerminal); says enabled "${e:-none}"; [ "$e" = false ]'
+		check "with the container stopped, hostping opens Terminal, which prints ping" 'lk_press "$FW" terminal.task.hostping.start && wait_until 20 "ping in Terminal" "[ \"\$(pings)\" -ge 1 ]"'
+		check "the hostping Terminal window closed" 'wait_until 15 "the hostping Terminal window to close" "term_closed \"\$HP\""'
 		FIX_UP=false
 		if check "Start showed Container starting…" ': >"$FIX/m10-stack.txt"; lk_press "$FW" rail.files AXRadioButton; { lk_has "$FW" "Container starting…" || [ "$(container_status "$FW")" = running ] || lk_press "$FW" Start; } && wait_has "$FW" "Container starting…" 10'; then
 			check "a Delete toast stacked below it" 'open_file_menu m10-stack.txt && popup_click Delete && wait_has "$FW" "Moved m10-stack.txt to the Trash" 5 && all=$(lk_find "$FW" AXGroup toast | sort -n -k2); moved=$(lk_find "$FW" AXGroup "Moved m10-stack.txt to the Trash"); says "toast centers, top to bottom; the Moved toast" "$(echo $all), $moved"; [ "$(echo "$all" | wc -l)" -ge 2 ] && [ "$(echo "$all" | tail -1)" = "$moved" ]'

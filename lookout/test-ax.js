@@ -6,6 +6,7 @@
 // rect: "x y width height" of the first element with ROLE ("*" for any) whose value or name is NAME.
 // badge: the value description, such as a rail badge count, of the first element with ROLE whose name is NAME.
 // label: the name of the first element with ROLE whose name or id is NAME.
+// enabled: true or false, whether the first element with ROLE whose name or id is NAME can be used.
 // rows: each code row's text, top to bottom.
 // menu: title, x, y, width, height of each item of the open pop-up menu (WINDOW is ignored).
 // press: presses the first element with ROLE whose name is NAME; prints "pressed", "press failed: CODE" or "not found".
@@ -100,6 +101,13 @@ function run(argv) {
 		walk(win, (el, e) => { if (e.AXRole === role && named(e, n)) { if (e.AXValue !== undefined) lines.push(text(e)); return true; } });
 	} else if (cmd === 'label') {
 		walk(win, (el, e) => { if (e.AXRole === role && named(e, n)) { lines.push(name(e)); return true; } });
+	} else if (cmd === 'enabled') {
+		walk(win, (el, e) => {
+			if (e.AXRole !== role || !named(e, n)) return false;
+			const v = Ref();
+			if ($.AXUIElementCopyAttributeValue(el, $('AXEnabled'), v) === 0) lines.push(String(ObjC.castRefToObject(v[0]).js));
+			return true;
+		});
 	} else if (cmd === 'badge') {
 		walk(win, (el, e) => { if (e.AXRole === role && named(e, n)) { if (e.AXValueDescription) lines.push(e.AXValueDescription); return true; } });
 	} else if (cmd === 'rect') {

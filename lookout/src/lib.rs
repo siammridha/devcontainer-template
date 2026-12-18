@@ -5,6 +5,7 @@ pub mod diff;
 pub mod env;
 pub mod git;
 pub mod history;
+pub mod host;
 pub mod icons;
 pub mod lists;
 pub mod projects;
