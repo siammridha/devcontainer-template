@@ -22,8 +22,8 @@ const ROW: f64 = 52.0;
 const BUTTON_GAP: f64 = 6.0;
 const NOTE_INK: Rgba = Rgba(SOFT, 0.32);
 
-/// A bar button: title, accessibility label, accessibility id and action.
-pub type Button = (&'static str, &'static str, &'static str, Sel);
+/// A bar button: title, SF Symbol, accessibility label, accessibility id and action.
+pub type Button = (&'static str, &'static str, &'static str, &'static str, Sel);
 
 pub fn frame(
     mtm: MainThreadMarker,
@@ -64,15 +64,15 @@ pub fn build(
     note: Option<&str>,
     target: &AnyObject,
 ) -> Retained<NSView> {
-    let button = button.map(|(title, label, id, action)| {
+    let button = button.map(|(title, symbol, label, id, action)| {
         let spec = GlassButtonSpec {
             title: Some(title),
-            icon: None,
+            icon: Some((Icon::Symbol(symbol), None, 20.0)),
             style: ButtonStyle::Plain,
             id,
             label,
         };
-        glass_text_button(mtm, spec, action, 0, Some(target))
+        glass_text_button(mtm, spec, action, 0, Some(target), 30.0)
     });
     let (root, top) = frame(mtm, title, button.as_deref().map(|b| b as &NSView));
     let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::ZERO);
@@ -196,6 +196,7 @@ fn terminal(
         sel!(editTasks:),
         0,
         Some(target),
+        30.0,
     );
     stack.place(&header(mtm, "Tasks", Some(&edit)));
     let mut index = 0;
@@ -411,7 +412,7 @@ fn terminal_row(
         Primary::Start => sel!(startRow:),
         Primary::Open | Primary::Show => sel!(openRow:),
     };
-    let button = glass_text_button(mtm, spec, action, index as isize, Some(target));
+    let button = glass_text_button(mtm, spec, action, index as isize, Some(target), 30.0);
     let dot = match row.state {
         State::Stopped => None,
         State::Exited => Some((RED, state)),
@@ -474,7 +475,7 @@ fn port_row(
             id: &id,
             label,
         };
-        let button = glass_icon_button(mtm, spec, action, host as isize, Some(target));
+        let button = glass_icon_button(mtm, spec, action, host as isize, Some(target), 36.0);
         add(&group, &button);
         eq(&button.leadingAnchor(), &group.leadingAnchor(), x);
         eq(&button.topAnchor(), &group.topAnchor(), 0.0);

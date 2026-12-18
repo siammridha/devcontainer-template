@@ -797,7 +797,7 @@ pub fn build(
             id,
             label,
         };
-        let button = glass_icon_button(mtm, spec, action, 0, Some(target));
+        let button = glass_icon_button(mtm, spec, action, 0, Some(target), 36.0);
         add(&actions, &button);
         eq(&button.leadingAnchor(), &actions.leadingAnchor(), x);
         eq(&button.topAnchor(), &actions.topAnchor(), 0.0);

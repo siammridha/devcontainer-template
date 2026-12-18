@@ -1357,11 +1357,12 @@ pub fn glass_text_button(
     action: Sel,
     tag: isize,
     target: Option<&AnyObject>,
+    height: f64,
 ) -> Retained<GlassButton> {
     let button = glass_button(mtm, spec, action, tag, target);
     button.setControlSize(NSControlSize::Large);
     button.sizeToFit();
-    size(&button, button.frame().size.width, 36.0);
+    size(&button, button.frame().size.width, height);
     button
 }
 
@@ -1371,12 +1372,13 @@ pub fn glass_icon_button(
     action: Sel,
     tag: isize,
     target: Option<&AnyObject>,
+    side: f64,
 ) -> Retained<GlassButton> {
     let tip = NSString::from_str(spec.label);
     let button = glass_button(mtm, spec, action, tag, target);
     button.setControlSize(NSControlSize::ExtraLarge);
     button.setToolTip(Some(&tip));
-    size(&button, 36.0, 36.0);
+    size(&button, side, side);
     button
 }
 
@@ -1405,7 +1407,7 @@ pub fn glass_icon_group(
             id: item.id,
             label: item.label,
         };
-        let button = glass_icon_button(mtm, spec, item.action, item.tag, target);
+        let button = glass_icon_button(mtm, spec, item.action, item.tag, target, 36.0);
         // A glass bezel runs its own SwiftUI graph; the group's glass already sits under these buttons.
         button.setBordered(false);
         button.setContentTintColor(Some(&hex(DIM)));
