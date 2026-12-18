@@ -1367,10 +1367,10 @@ elif [ -z "$ONLY" ]; then
 	done
 	check "ticker shows its command" 'lk_has "$FW" "while true; do date; sleep 5; done"'
 	check "a note is under the list" 'lk_has "$FW" "Tasks and terminals keep running in the background."'
-	check "ticker turns detached when started" '{ [ -z "$(lk_find "$FW" AXButton terminal.task.ticker.start)" ] || lk_press "$FW" terminal.task.ticker.start; } && wait_until 15 "ticker to run" "has_session ticker && [ \"\$(row_state \"\$FW\" task ticker)\" = detached ]"'
-	check "ticker's row has a detached pill and Open" 'lk_find "$FW" "*" terminal.task.ticker.state | grep -q . && wait_until 10 "Open ticker" "lk_find \"\$FW\" AXButton \"Open ticker\" | grep -q ."'
+	check "ticker opens its window when started" '{ [ -z "$(lk_find "$FW" AXButton terminal.task.ticker.start)" ] || lk_press "$FW" terminal.task.ticker.start; } && wait_until 15 "ticker to run" "has_session ticker" && lk_wait "fixture: ticker — while true; do date; sleep 5; done" 20'
+	check "ticker's row has an attached pill and Show" 'lk_find "$FW" "*" terminal.task.ticker.state | grep -q . && wait_until 10 "Show ticker" "lk_find \"\$FW\" AXButton \"Show ticker\" | grep -q ."'
 	check "the ticker session runs in the container" 'has_session ticker'
-	if check "Open on ticker opened its terminal window" 'TW="fixture: ticker — while true; do date; sleep 5; done"; keep TW; { lk_windows | grep -qxF "$TW" || lk_press "$FW" terminal.task.ticker.open; } && lk_wait "$TW" 20'; then
+	if check "the ticker window is open" 'TW="fixture: ticker — while true; do date; sleep 5; done"; keep TW; { lk_windows | grep -qxF "$TW" || lk_press "$FW" terminal.task.ticker.open; } && lk_wait "$TW" 20'; then
 		check "the ticker window prints the date" 'wait_until 15 "a date" "[ \"\$(year_count \"\$TW\")\" -gt 0 ]"'
 		check "it prints a new date about every 5 seconds" 'd=$(last_date "$TW"); says "dates on screen, last" "$(year_count "$TW"), $d"; wait_until 15 "a new date" "[ \"\$(last_date \"\$TW\")\" != \"\$d\" ]"; says "last date now" "$(last_date "$TW")"; [ "$(last_date "$TW")" != "$d" ]'
 		check "the terminal is #0e0e10" 'lk_front "$TW"; read_rect "$(win_rect "$TW")"; c=$(look_at mean "$((RX + 20)) $((RY + RH - 6)) 20 3"); says color "$c"; echo "$c" | awk "{ d = 0; split(\"14 14 16\", w, \" \"); for (i = 1; i <= 3; i++) { x = \$i - w[i]; if (x < 0) x = -x; if (x > d) d = x }; exit !(d <= 4) }"'
@@ -1389,11 +1389,13 @@ elif [ -z "$ONLY" ]; then
 		skip "the ticker window's dates, look and reopening it" "Open on ticker opened its window"
 	fi
 	# check ends after 3 s, so its checks press Start themselves when it shows, which a retry needs too.
-	check "check runs when started" '{ [ -z "$(lk_find "$FW" AXButton terminal.task.check.start)" ] || lk_press "$FW" terminal.task.check.start; } && wait_until 10 "check to run" "has_session check"'
+	check "check runs and opens its window when started" '{ [ -z "$(lk_find "$FW" AXButton terminal.task.check.start)" ] || lk_press "$FW" terminal.task.check.start; } && wait_until 10 "check to run" "has_session check" && wait_win_like "fixture: check — " 10'
 	check "check shows exited after it ends and Command-R" 'wait_until 25 "check to exit" "lk_key \"\$FW\" r \"command down\"; [ \"\$(row_state \"\$FW\" task check)\" = exited ]"'
+	check "the check window closed" 'CK=$(win_like "fixture: check — "); { [ -z "$CK" ] || lk_close "$CK"; } && wait_until 10 "the check window to close" "[ -z \"\$(win_like \"fixture: check — \")\" ]"'
 	check "check has Start again" 'lk_find "$FW" AXButton terminal.task.check.start | grep -q .'
-	check "check runs again when started again" '{ [ -z "$(lk_find "$FW" AXButton terminal.task.check.start)" ] || lk_press "$FW" terminal.task.check.start; } && wait_until 10 "check to run" "[ \"\$(row_state \"\$FW\" task check)\" = detached ]"'
+	check "check runs again when started again" '{ [ -z "$(lk_find "$FW" AXButton terminal.task.check.start)" ] || lk_press "$FW" terminal.task.check.start; } && wait_until 10 "check to run" "[ \"\$(row_state \"\$FW\" task check)\" = attached ]" && wait_win_like "fixture: check — " 10'
 	check "check shows exited again, with no error" 'wait_until 25 "check to exit" "lk_key \"\$FW\" r \"command down\"; [ \"\$(row_state \"\$FW\" task check)\" = exited ]" && ! lk_has "$FW" rror'
+	check "the check window closed again" 'CK=$(win_like "fixture: check — "); { [ -z "$CK" ] || lk_close "$CK"; } && wait_until 10 "the check window to close" "[ -z \"\$(win_like \"fixture: check — \")\" ]"'
 
 	echo "== Claude"
 	if check "Open on claude opened its terminal window" '{ [ -z "$(lk_find "$FW" AXButton terminal.task.claude.start)" ] || lk_press "$FW" terminal.task.claude.start; }; wait_until 10 "claude to run" "[ \"\$(row_state \"\$FW\" task claude)\" != stopped ]" && { [ -n "$(win_like "fixture: claude — ")" ] || lk_press "$FW" terminal.task.claude.open; } && wait_win_like "fixture: claude — " 15 && CW=$(win_like "fixture: claude — ") && keep CW'; then

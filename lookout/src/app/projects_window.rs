@@ -181,6 +181,7 @@ impl ProjectsWindow {
             sel!(addProject:),
             0,
             Some(&this),
+            36.0,
         );
         add(&footer, &open);
         eq(&footer.trailingAnchor(), &open.trailingAnchor(), 16.0);

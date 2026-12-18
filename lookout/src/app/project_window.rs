@@ -271,7 +271,7 @@ define_class!(
             } else {
                 sessions::start_cmd(path, &row.name, &row.cmd)
             };
-            self.run_session_cmd(cmd, &row.name, None);
+            self.run_session_cmd(cmd, &row.name, Some(row.name.clone()));
         }
 
         #[unsafe(method(selectView:))]
@@ -1397,7 +1397,8 @@ impl ProjectWindow {
             _ => {}
         }
         let button = running.then_some((
-            "+ New terminal",
+            "New terminal",
+            "plus",
             "New terminal",
             "terminal.newTerminal",
             sel!(newTerminal:),
