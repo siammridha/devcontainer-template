@@ -2,6 +2,7 @@
 # Run on the Mac: lookout/test-on-mac.sh, or lookout/test-on-mac.sh m3 (or m4, m5, m6, m6-budget or memory) for only those checks. Each run first builds the app in the Tart VM with vm-build.sh, when an app file changed since the last build.
 # It runs in a loop: it pauses on each FAIL until Claude writes build/continue, build/retry, build/rewind or build/verdict, and after each run it waits for Claude's verdict in build/verdict (rerun or done).
 # The verdict stop, or Ctrl-C, ends it with Lookout and its windows left open; starting it again goes on from the step it was on, saved in build/progress.
+# lookout/test-on-mac.sh skip runs no tests: each time Claude writes build in build/verdict it quits Lookout, builds the app and opens the new build; done in build/verdict, or Ctrl-C, ends it.
 set -u
 
 # The run is a copy in build/, so its own folder is passed in.
@@ -19,6 +20,39 @@ build_app() {
 	_hash=$(source_hash)
 	VM_HOST="$(tart ip rtc-build)" sh "$HERE/vm-build.sh" >"$HERE/build/build.log" 2>&1 && echo "$_hash" >"$HERE/build/built.hash"
 }
+
+if [ -z "${LOOKOUT_TEST_HERE:-}" ] && [ "${1:-}" = skip ]; then
+	STATUS="$HERE/build/status"
+	VERDICT="$HERE/build/verdict"
+	mkdir -p "$HERE/build"
+	rm -f "$VERDICT"
+	while true; do
+		echo "skip waiting" >"$STATUS"
+		echo "Tests skipped. Waiting for Claude's verdict (build or done)…"
+		while [ ! -e "$VERDICT" ]; do sleep 2; done
+		verdict=$(cat "$VERDICT")
+		rm -f "$VERDICT"
+		echo "Claude: $verdict"
+		if [ "$verdict" = done ]; then
+			rm -f "$STATUS"
+			exit 0
+		fi
+		[ "$verdict" = build ] || continue
+		pkill -x Lookout 2>/dev/null
+		i=0
+		while pgrep -x Lookout >/dev/null && [ $i -lt 20 ]; do sleep 0.5; i=$((i + 1)); done
+		echo "skip building" >"$STATUS"
+		echo "Building Lookout.app (log in build/build.log)…"
+		if ! build_app; then
+			echo "skip failed" >"$STATUS"
+			echo "Build failed (see build/build.log)."
+			continue
+		fi
+		open "$APP"
+		echo "skip opened" >"$STATUS"
+		echo "Built and opened Lookout."
+	done
+fi
 
 # Claude reads build/status and the results from the container and answers in build/verdict.
 if [ -z "${LOOKOUT_TEST_HERE:-}" ]; then
@@ -1432,14 +1466,14 @@ case "$ONLY" in m4 | m5 | m6 | m6-budget | memory) ;; *)
 	else
 		skip "renaming the new file" "New File and its name field"
 	fi
-	if check "right-clicking a file shows Rename and Move to Trash" 'rm -f "$FIX/m10-renamed.txt"; : >"$FIX/m10-menu.txt"; open_file_menu m10-menu.txt; items=$(lk_popup | cut -f1 | paste -sd, -); says "menu items" "${items:-none}"; [ "$items" = "Rename,Move to Trash" ]'; then
+	if check "right-clicking a file shows Rename and Delete" 'rm -f "$FIX/m10-renamed.txt"; : >"$FIX/m10-menu.txt"; open_file_menu m10-menu.txt; items=$(lk_popup | cut -f1 | paste -sd, -); says "menu items" "${items:-none}"; [ "$items" = "Rename,Delete" ]'; then
 		if check "its Rename opened the name field and Enter renamed it on disk" '{ [ -n "$(lk_popup)" ] || open_file_menu m10-menu.txt; } && popup_click Rename && wait_until 5 "the name field" "lk_find \"\$FW\" AXTextField files.rename | grep -q ." && lk_front "$FW" && lk -e "keystroke \"m10-renamed.txt\"" -e "key code 36" >/dev/null && wait_until 5 "m10-renamed.txt on disk" "[ -f \"\$FIX/m10-renamed.txt\" ] && [ ! -e \"\$FIX/m10-menu.txt\" ]" && wait_has "$FW" m10-renamed.txt 5'; then
-			check "its Move to Trash took it off the disk and the tree, with a Moved toast" 'open_file_menu m10-renamed.txt && popup_click "Move to Trash" && wait_until 5 "m10-renamed.txt to leave the disk" "[ ! -e \"\$FIX/m10-renamed.txt\" ]" && wait_has "$FW" "Moved m10-renamed.txt to the Trash" 3 && wait_until 5 "the row to go" "[ -z \"\$(lk_find \"\$FW\" AXButton files.file.m10-renamed.txt)\" ]"'
+			check "its Delete took it off the disk and the tree, with a Moved toast" 'open_file_menu m10-renamed.txt && popup_click Delete && wait_until 5 "m10-renamed.txt to leave the disk" "[ ! -e \"\$FIX/m10-renamed.txt\" ]" && wait_has "$FW" "Moved m10-renamed.txt to the Trash" 3 && wait_until 5 "the row to go" "[ -z \"\$(lk_find \"\$FW\" AXButton files.file.m10-renamed.txt)\" ]"'
 		else
-			skip "Move to Trash" "the renamed file"
+			skip "Delete" "the renamed file"
 		fi
 	else
-		skip "Rename and Move to Trash" "the file menu"
+		skip "Rename and Delete" "the file menu"
 	fi
 	check "New Folder then Escape kept untitled folder" 'if lk_find "$FW" AXTextField files.rename | grep -q .; then lk_front "$FW"; lk -e "key code 36" >/dev/null; wait_until 5 "the open name field to close" "! lk_find \"\$FW\" AXTextField files.rename | grep -q ." || { says "a name field from before stays open" "$(lk_value "$FW" AXTextField files.rename)"; false; } || return 1; fi; rm -rf "$FIX"/untitled\ folder*; wait_gone "$FW" "untitled folder" 10 || return 1; lk_press "$FW" files.newFolder && wait_until 5 "the name field" "lk_find \"\$FW\" AXTextField files.rename | grep -q ." && lk_front "$FW" && lk -e "key code 53" >/dev/null && { wait_until 5 "the name field to close" "! lk_find \"\$FW\" AXTextField files.rename | grep -q ." || { says "name field still open after Escape" "$(lk_value "$FW" AXTextField files.rename)"; false; }; } && { says "on disk" "$(ls -d "$FIX"/untitled* 2>/dev/null | xargs -I{} basename {} | paste -sd , -)"; says "folder cell" "$(lk_label "$FW" AXButton "files.folder.untitled folder")"; [ -d "$FIX/untitled folder" ]; } && wait_until 5 "the untitled folder cell" "lk_find \"\$FW\" AXButton \"files.folder.untitled folder\" | grep -q ."'
 	check "Collapse Folders closed every open folder" '{ [ -n "$(lk_find "$FW" AXButton files.file..devcontainer/devcontainer.json)" ] || lk_press "$FW" files.folder..devcontainer; } && wait_until 5 "devcontainer.json" "lk_find \"\$FW\" AXButton files.file..devcontainer/devcontainer.json | grep -q ." && lk_press "$FW" files.collapse && wait_until 5 "the folders to close" "[ -z \"\$(lk_find \"\$FW\" AXButton files.file..devcontainer/devcontainer.json)\" ]" && [ -z "$(lk_find "$FW" AXButton files.file.m3-ignored/out.bin)" ]'
@@ -1653,7 +1687,7 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ] || [ "$ONLY" = 
 		check "the fixture window says stopped" 'wait_until 10 "stopped" "[ \"\$(container_status \"\$FW\")\" = stopped ]"; says "status after Stop" "$(container_status "$FW")"; [ "$(container_status "$FW")" = stopped ]'
 		FIX_UP=false
 		if check "Start showed Container starting…" ': >"$FIX/m10-stack.txt"; lk_press "$FW" rail.files AXRadioButton; { lk_has "$FW" "Container starting…" || [ "$(container_status "$FW")" = running ] || lk_press "$FW" Start; } && wait_has "$FW" "Container starting…" 10'; then
-			check "a Move to Trash toast stacked below it" 'open_file_menu m10-stack.txt && popup_click "Move to Trash" && wait_has "$FW" "Moved m10-stack.txt to the Trash" 5 && all=$(lk_find "$FW" AXGroup toast | sort -n -k2); moved=$(lk_find "$FW" AXGroup "Moved m10-stack.txt to the Trash"); says "toast centers, top to bottom; the Moved toast" "$(echo $all), $moved"; [ "$(echo "$all" | wc -l)" -ge 2 ] && [ "$(echo "$all" | tail -1)" = "$moved" ]'
+			check "a Delete toast stacked below it" 'open_file_menu m10-stack.txt && popup_click Delete && wait_has "$FW" "Moved m10-stack.txt to the Trash" 5 && all=$(lk_find "$FW" AXGroup toast | sort -n -k2); moved=$(lk_find "$FW" AXGroup "Moved m10-stack.txt to the Trash"); says "toast centers, top to bottom; the Moved toast" "$(echo $all), $moved"; [ "$(echo "$all" | wc -l)" -ge 2 ] && [ "$(echo "$all" | tail -1)" = "$moved" ]'
 			# A retry finds the container running, so it stops and starts it again to see the toasts.
 			check "Container starting… stayed until the container ran, then Container started replaced it" '{ [ "$(container_status "$FW")" != running ] || { lk_press "$FW" Stop && wait_until 25 "stopped" "[ \"\$(container_status \"\$FW\")\" = stopped ]" && lk_press "$FW" Start && wait_has "$FW" "Container starting…" 10; }; } && starting_stays' 360
 		else

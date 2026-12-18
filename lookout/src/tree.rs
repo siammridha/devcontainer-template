@@ -229,6 +229,57 @@ pub fn moved_path(path: &str, old: &str, new: &str) -> Option<String> {
     (rest.is_empty() || rest.starts_with('/')).then(|| format!("{new}{rest}"))
 }
 
+/// How a click changes the selection: a plain click, Command-click or Shift-click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    Only,
+    Toggle,
+    Range,
+}
+
+/// The selection after a click on `clicked`, with `order` the rows from top to bottom.
+pub fn pick(
+    order: &[String],
+    selection: &[String],
+    anchor: Option<&str>,
+    clicked: &str,
+    how: Pick,
+) -> Vec<String> {
+    match how {
+        Pick::Only => vec![clicked.to_string()],
+        Pick::Toggle if selection.iter().any(|p| p == clicked) => selection
+            .iter()
+            .filter(|p| *p != clicked)
+            .cloned()
+            .collect(),
+        Pick::Toggle => {
+            let mut picked = selection.to_vec();
+            picked.push(clicked.to_string());
+            picked
+        }
+        Pick::Range => {
+            let at = |path: &str| order.iter().position(|p| p == path);
+            match (anchor.and_then(at), at(clicked)) {
+                (Some(a), Some(c)) => order[a.min(c)..=a.max(c)].to_vec(),
+                _ => vec![clicked.to_string()],
+            }
+        }
+    }
+}
+
+/// The paths left once those inside another of them are dropped, since trashing a folder takes them along.
+pub fn outermost(paths: &[String]) -> Vec<String> {
+    paths
+        .iter()
+        .filter(|p| {
+            !paths
+                .iter()
+                .any(|q| q != *p && moved_path(p, q, "").is_some())
+        })
+        .cloned()
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Badges {
     pub changes: usize,
@@ -593,6 +644,52 @@ mod tests {
             "src/routes"
         );
         assert_eq!(new_item_dir(Some("README.md"), false), "");
+    }
+
+    #[test]
+    fn a_plain_click_selects_only_the_clicked_row() {
+        let order = strings(&["a", "b", "c"]);
+        let picked = pick(&order, &strings(&["a", "b"]), Some("a"), "c", Pick::Only);
+        assert_eq!(picked, strings(&["c"]));
+    }
+
+    #[test]
+    fn command_click_adds_or_removes_the_clicked_row() {
+        let order = strings(&["a", "b", "c"]);
+        let added = pick(&order, &strings(&["a"]), Some("a"), "c", Pick::Toggle);
+        assert_eq!(added, strings(&["a", "c"]));
+        let removed = pick(&order, &added, Some("c"), "a", Pick::Toggle);
+        assert_eq!(removed, strings(&["c"]));
+    }
+
+    #[test]
+    fn shift_click_selects_the_rows_from_the_anchor_in_either_direction() {
+        let order = strings(&["a", "b", "c", "d"]);
+        let down = pick(&order, &strings(&["b"]), Some("b"), "d", Pick::Range);
+        assert_eq!(down, strings(&["b", "c", "d"]));
+        let up = pick(&order, &down, Some("b"), "a", Pick::Range);
+        assert_eq!(up, strings(&["a", "b"]));
+    }
+
+    #[test]
+    fn shift_click_with_no_anchor_selects_only_the_clicked_row() {
+        let order = strings(&["a", "b"]);
+        assert_eq!(pick(&order, &[], None, "b", Pick::Range), strings(&["b"]));
+        let gone = pick(&order, &[], Some("x"), "b", Pick::Range);
+        assert_eq!(gone, strings(&["b"]));
+    }
+
+    #[test]
+    fn outermost_drops_paths_inside_another_selected_folder() {
+        let paths = strings(&["src", "src/main.rs", "srcs.txt", "README.md"]);
+        assert_eq!(
+            outermost(&paths),
+            strings(&["src", "srcs.txt", "README.md"])
+        );
+    }
+
+    fn strings(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|p| p.to_string()).collect()
     }
 
     #[test]

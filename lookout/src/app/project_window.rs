@@ -8,9 +8,9 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityRadioButtonRole, NSBackingStoreType, NSButton, NSControl,
-    NSControlSize, NSFloatingWindowLevel, NSFont, NSFontWeightBold, NSFontWeightSemibold,
-    NSGlassEffectView, NSImageScaling, NSImageView, NSLayoutYAxisAnchor, NSMenuItem,
-    NSNormalWindowLevel, NSPasteboard, NSPasteboardTypeString, NSProgressIndicator,
+    NSControlSize, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel, NSFont, NSFontWeightBold,
+    NSFontWeightSemibold, NSGlassEffectView, NSImageScaling, NSImageView, NSLayoutYAxisAnchor,
+    NSMenuItem, NSNormalWindowLevel, NSPasteboard, NSPasteboardTypeString, NSProgressIndicator,
     NSProgressIndicatorStyle, NSScreen, NSTableView, NSTextField, NSTitlebarSeparatorStyle, NSView,
     NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
@@ -126,7 +126,11 @@ pub struct Ivars {
     history: RefCell<Option<Retained<HistoryView>>>,
     repo: RefCell<Option<Option<Repo>>>,
     expanded: RefCell<HashSet<String>>,
+    /// The row last clicked, which New File and New Folder go next to.
     selected_path: RefCell<Option<String>>,
+    selection: RefCell<Vec<String>>,
+    /// Where a Shift-click range starts: the last row clicked without Shift.
+    anchor: RefCell<Option<String>>,
     /// Empty folders made here, which git does not list.
     new_folders: RefCell<Vec<String>>,
     /// A just-made item whose name field opens once its row is shown.
@@ -298,14 +302,45 @@ define_class!(
             let row = sender.and_then(|table| {
                 ivars.file_list.borrow().as_ref()?.row(pressed_row(table))
             });
-            let Some(row) = row else { return };
+            let Some(row) = row else {
+                if sender.is_some_and(|table| table.clickedRow() == -1) {
+                    self.select_one(None);
+                    self.show_selected_view();
+                }
+                return;
+            };
+            let flags = NSEvent::modifierFlags_class();
+            let how = if flags.contains(NSEventModifierFlags::Command) {
+                tree::Pick::Toggle
+            } else if flags.contains(NSEventModifierFlags::Shift) {
+                tree::Pick::Range
+            } else {
+                tree::Pick::Only
+            };
+            if how != tree::Pick::Only {
+                let order = ivars.file_list.borrow().as_ref().map(|list| list.paths());
+                let picked = tree::pick(
+                    &order.unwrap_or_default(),
+                    &ivars.selection.borrow(),
+                    ivars.anchor.borrow().as_deref(),
+                    &row.path,
+                    how,
+                );
+                ivars.selection.replace(picked);
+                if how == tree::Pick::Toggle || ivars.anchor.borrow().is_none() {
+                    ivars.anchor.replace(Some(row.path.clone()));
+                }
+                ivars.selected_path.replace(Some(row.path));
+                return self.show_selected_view();
+            }
             match row.kind {
                 TreeKind::Folder { .. } => {
                     let mut expanded = ivars.expanded.borrow_mut();
                     if !expanded.remove(&row.path) {
                         expanded.insert(row.path.clone());
                     }
-                    ivars.selected_path.replace(Some(row.path));
+                    drop(expanded);
+                    self.select_one(Some(row.path));
                 }
                 TreeKind::File { change } => {
                     if ivars.selected.get() == CHANGES {
@@ -313,7 +348,7 @@ define_class!(
                     } else {
                         self.open_file(&row.path, View::File, None);
                     }
-                    ivars.selected_path.replace(Some(row.path));
+                    self.select_one(Some(row.path));
                 }
             }
             self.show_selected_view();
@@ -352,9 +387,27 @@ define_class!(
 
         #[unsafe(method(trashFile:))]
         fn trash_file(&self, sender: &NSMenuItem) {
-            if let Some(path) = menu_path(sender) {
-                self.trash_item(&path);
+            let Some(path) = menu_path(sender) else { return };
+            let selection = self.ivars().selection.borrow().clone();
+            if selection.len() > 1 && selection.contains(&path) {
+                self.trash_items(&tree::outermost(&selection));
+            } else {
+                self.trash_items(&[path]);
             }
+        }
+
+        #[unsafe(method(trashSelected:))]
+        fn trash_selected(&self, _sender: Option<&AnyObject>) {
+            if self.can_trash_selection() {
+                let selection = self.ivars().selection.borrow().clone();
+                self.trash_items(&tree::outermost(&selection));
+            }
+        }
+
+        // A disabled item lets Cmd-Delete reach the text field or terminal that has focus.
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            item.action() != Some(sel!(trashSelected:)) || self.can_trash_selection()
         }
 
         #[unsafe(method(syncAction:))]
@@ -597,6 +650,8 @@ impl ProjectWindow {
             repo: RefCell::new(None),
             expanded: RefCell::new(HashSet::new()),
             selected_path: RefCell::new(None),
+            selection: RefCell::new(Vec::new()),
+            anchor: RefCell::new(None),
             new_folders: RefCell::new(Vec::new()),
             to_rename: RefCell::new(None),
             closed_sessions: RefCell::new(Vec::new()),
@@ -1416,7 +1471,7 @@ impl ProjectWindow {
             Ok(rows) => rows,
             Err((title, detail)) => return self.show_empty("Files", title, detail),
         };
-        let selected = ivars.selected_path.borrow().clone();
+        let selected = ivars.selection.borrow().clone();
         let rename = ivars
             .to_rename
             .borrow()
@@ -1492,7 +1547,7 @@ impl ProjectWindow {
             open = open.rsplit_once('/').map_or("", |(parent, _)| parent);
         }
         drop(expanded);
-        ivars.selected_path.replace(Some(path.clone()));
+        self.select_one(Some(path.clone()));
         ivars.to_rename.replace(Some(path));
         self.show_selected_view();
         self.read_git();
@@ -1544,36 +1599,71 @@ impl ProjectWindow {
         ivars.expanded.replace(expanded);
         let selected = ivars.selected_path.borrow().as_deref().map(moved);
         ivars.selected_path.replace(selected);
+        let selection = ivars.selection.borrow().iter().map(|p| moved(p)).collect();
+        ivars.selection.replace(selection);
+        let anchor = ivars.anchor.borrow().as_deref().map(moved);
+        ivars.anchor.replace(anchor);
         self.show_selected_view();
         self.read_git();
     }
 
-    fn trash_item(&self, path: &str) {
+    fn trash_items(&self, paths: &[String]) {
         let ivars = self.ivars();
-        let name = path.rsplit('/').next().unwrap_or(path);
-        let url = NSURL::fileURLWithPath(&NSString::from_str(
-            &ivars.project.path.join(path).to_string_lossy(),
-        ));
-        let trashed =
-            NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url, None);
-        if let Err(e) = trashed {
-            return self.toast(
-                Tone::Error,
-                &format!("Couldn't move {name} to the Trash"),
-                &e.localizedDescription().to_string(),
-            );
+        let mut trashed = Vec::new();
+        for path in paths {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let url = NSURL::fileURLWithPath(&NSString::from_str(
+                &ivars.project.path.join(path).to_string_lossy(),
+            ));
+            match NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url, None)
+            {
+                Ok(()) => trashed.push(path.as_str()),
+                Err(e) => self.toast(
+                    Tone::Error,
+                    &format!("Couldn't move {name} to the Trash"),
+                    &e.localizedDescription().to_string(),
+                ),
+            }
         }
-        self.toast(Tone::Ok, &format!("Moved {name} to the Trash"), "");
-        let gone = ivars
-            .selected_path
-            .borrow()
-            .as_deref()
-            .is_some_and(|p| tree::moved_path(p, path, "").is_some());
-        if gone {
-            ivars.selected_path.replace(None);
+        match trashed.as_slice() {
+            [] => return,
+            [path] => {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                self.toast(Tone::Ok, &format!("Moved {name} to the Trash"), "");
+            }
+            many => self.toast(
+                Tone::Ok,
+                &format!("Moved {} items to the Trash", many.len()),
+                "",
+            ),
+        }
+        let gone = |p: &String| trashed.iter().any(|t| tree::moved_path(p, t, "").is_some());
+        ivars.selection.borrow_mut().retain(|p| !gone(p));
+        for slot in [&ivars.selected_path, &ivars.anchor] {
+            if slot.borrow().as_ref().is_some_and(gone) {
+                slot.replace(None);
+            }
         }
         self.show_selected_view();
         self.read_git();
+    }
+
+    fn can_trash_selection(&self) -> bool {
+        let ivars = self.ivars();
+        !ivars.selection.borrow().is_empty()
+            && ivars
+                .file_list
+                .borrow()
+                .as_ref()
+                .is_some_and(|list| list.has_focus())
+    }
+
+    /// Selects just this path, as a plain click does.
+    fn select_one(&self, path: Option<String>) {
+        let ivars = self.ivars();
+        ivars.selected_path.replace(path.clone());
+        ivars.anchor.replace(path.clone());
+        ivars.selection.replace(path.into_iter().collect());
     }
 
     /// The working tree's changes and the history together.
@@ -1600,7 +1690,7 @@ impl ProjectWindow {
         };
         let rows = change_rows(&repo.changes);
         let clean = rows.is_empty();
-        let selected = ivars.selected_path.borrow().clone();
+        let selected = ivars.selection.borrow().clone();
         if let (Some(history), Some(list)) = (&*ivars.history.borrow(), &*ivars.file_list.borrow())
         {
             list.set(rows, selected);

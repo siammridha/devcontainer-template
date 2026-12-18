@@ -592,6 +592,8 @@ fn main_menu(mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
             &[
                 ("Open Project…", "o", Some(sel!(openProjectFolder:))),
                 ("Projects…", "⇧0", Some(sel!(showProjects:))),
+                ("", "", None),
+                ("Move to Trash", "\u{8}", Some(sel!(trashSelected:))),
             ][..],
         ),
         (
