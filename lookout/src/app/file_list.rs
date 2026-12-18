@@ -6,16 +6,18 @@ use std::time::SystemTime;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{
-    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+    AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    sel,
 };
 use objc2_app_kit::{
     NSAccessibility, NSColor, NSControl, NSControlTextEditingDelegate, NSEvent, NSFocusRingType,
     NSFont, NSFontAttributeName, NSFontDescriptor, NSFontWeightBold,
     NSForegroundColorAttributeName, NSLayoutConstraintOrientation, NSMenu, NSMenuItem, NSRectFill,
-    NSScrollView, NSStrikethroughStyleAttributeName, NSTableColumn, NSTableColumnResizingOptions,
-    NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTableViewGridLineStyle,
-    NSTableViewSelectionHighlightStyle, NSTableViewStyle, NSTextAlignment, NSTextField,
-    NSTextFieldDelegate, NSTextView, NSView, NSViewBoundsDidChangeNotification,
+    NSResponder, NSScrollView, NSStrikethroughStyleAttributeName, NSTableColumn,
+    NSTableColumnResizingOptions, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
+    NSTableViewGridLineStyle, NSTableViewSelectionHighlightStyle, NSTableViewStyle,
+    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTextView, NSView,
+    NSViewBoundsDidChangeNotification,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSBundle, NSData, NSDictionary,
@@ -28,10 +30,10 @@ use lookout::icons::Icon;
 use lookout::tree::{FileRow, Kind};
 
 use super::style::{
-    DIM, GIT_ADDED, GIT_CONFLICT, GIT_DELETED, GIT_IGNORED, GIT_MODIFIED, GIT_UNTRACKED, GREEN,
-    GroupItem, Icon as StyleIcon, RED, Rgba, SEL, VS_FOREGROUND, WHITE, add, at_most, dot, eq,
-    fill_width, glass_icon_group, hex, icon, press_row, show_menu_image, shrinks, text,
-    track_hover,
+    ButtonStyle, DIM, GIT_ADDED, GIT_CONFLICT, GIT_DELETED, GIT_IGNORED, GIT_MODIFIED,
+    GIT_UNTRACKED, GREEN, GlassButtonSpec, Icon as StyleIcon, RED, Rgba, SEL, VS_FOREGROUND, WHITE,
+    add, at_most, dot, eq, fill_width, glass_icon_button, hex, panel, press_row, shrinks, size,
+    text, track_hover,
 };
 use super::{in_background, list_view};
 
@@ -95,7 +97,7 @@ pub struct CellIvars {
     selected: bool,
     label: String,
     renaming: bool,
-    /// The tree's path for its Rename and Move to Trash menu; none in the Changes list.
+    /// The tree's path for its Rename and Delete menu; none in the Changes list.
     menu_path: Option<String>,
 }
 
@@ -210,7 +212,7 @@ define_class!(
 );
 
 impl FileCell {
-    /// Rename and Move to Trash, sent to the table's target with the path as the item's object.
+    /// Rename and Delete, sent to the table's target with the path as the item's object.
     fn menu(&self) -> Option<Retained<NSMenu>> {
         let path = self.ivars().menu_path.as_deref()?;
         let table = self.enclosingScrollView()?.documentView()?;
@@ -218,20 +220,18 @@ impl FileCell {
         let mtm = self.mtm();
         let menu = NSMenu::new(mtm);
         let file = NSString::from_str(path);
-        for (title, symbol, action) in [
-            ("Rename", "pencil", sel!(renameFile:)),
-            ("Move to Trash", "trash", sel!(trashFile:)),
+        for (title, action, key) in [
+            ("Rename", sel!(renameFile:), ""),
+            ("Delete", sel!(trashFile:), "\u{8}"),
         ] {
             let item = unsafe {
                 NSMenuItem::initWithTitle_action_keyEquivalent(
                     NSMenuItem::alloc(mtm),
                     &NSString::from_str(title),
                     Some(action),
-                    ns_string!(""),
+                    &NSString::from_str(key),
                 )
             };
-            item.setImage(Some(&icon(symbol, title)));
-            show_menu_image(&item);
             unsafe {
                 item.setTarget(Some(&target));
                 item.setRepresentedObject(Some(&file));
@@ -448,7 +448,7 @@ pub struct ListIvars {
     flat: bool,
     project: PathBuf,
     rows: RefCell<Vec<FileRow>>,
-    selected: RefCell<Option<String>>,
+    selected: RefCell<Vec<String>>,
     table: Retained<NSTableView>,
     /// New files are counted one at a time, only once their row is on screen.
     counts: RefCell<HashMap<String, Counted>>,
@@ -458,7 +458,7 @@ pub struct ListIvars {
     generation: Cell<u32>,
     /// The path whose name is being typed; rows that arrive meanwhile wait in `waiting`.
     renaming: RefCell<Option<String>>,
-    waiting: RefCell<Option<(Vec<FileRow>, Option<String>)>>,
+    waiting: RefCell<Option<(Vec<FileRow>, Vec<String>)>>,
     cancelled: Cell<bool>,
     renamed: RefCell<Option<Renamed>>,
 }
@@ -562,7 +562,7 @@ define_class!(
                     }
                     self.enqueue(&row.path);
                 }
-                let selected = ivars.selected.borrow().as_deref() == Some(row.path.as_str());
+                let selected = ivars.selected.borrow().contains(&row.path);
                 let area = if ivars.flat { "changes" } else { "files" };
                 let renaming = ivars.renaming.borrow().as_deref() == Some(row.path.as_str());
                 let rename = renaming.then_some(self);
@@ -578,7 +578,7 @@ impl FileList {
         self.ivars().rows.borrow().get(index).cloned()
     }
 
-    pub fn set(&self, rows: Vec<FileRow>, selected: Option<String>) {
+    pub fn set(&self, rows: Vec<FileRow>, selected: Vec<String>) {
         let ivars = self.ivars();
         // Reloading would end the typing in the rename field.
         if ivars.renaming.borrow().is_some() {
@@ -624,6 +624,43 @@ impl FileList {
                 ivars.renaming.replace(None);
             }
         }
+    }
+
+    /// Ends an open name field as a click elsewhere would, keeping the typed name.
+    pub fn end_rename(&self) {
+        let ivars = self.ivars();
+        if ivars.renaming.borrow().is_none() {
+            return;
+        }
+        let table = &ivars.table;
+        if let Some(window) = table.window() {
+            window.makeFirstResponder(Some(table));
+        }
+        if ivars.renaming.borrow().is_some() {
+            return;
+        }
+        let _: () = unsafe {
+            msg_send![NSObject::class(), cancelPreviousPerformRequestsWithTarget: self, selector: sel!(finishRename), object: None::<&AnyObject>]
+        };
+        let _: () = unsafe { msg_send![self, finishRename] };
+    }
+
+    pub fn has_focus(&self) -> bool {
+        let table = &self.ivars().table;
+        table
+            .window()
+            .and_then(|w| w.firstResponder())
+            .is_some_and(|r| std::ptr::eq(&*r, AsRef::<NSResponder>::as_ref(&**table)))
+    }
+
+    /// The rows' paths from top to bottom.
+    pub fn paths(&self) -> Vec<String> {
+        self.ivars()
+            .rows
+            .borrow()
+            .iter()
+            .map(|r| r.path.clone())
+            .collect()
     }
 
     pub fn take_renamed(&self) -> Option<Renamed> {
@@ -727,41 +764,46 @@ pub fn build(
     mtm: MainThreadMarker,
     project: &Path,
     rows: Vec<FileRow>,
-    selected: Option<String>,
+    selected: Vec<String>,
     target: &AnyObject,
 ) -> (Retained<NSView>, Retained<FileList>) {
-    let item = |icon, action, label, id| GroupItem {
-        icon: StyleIcon::Symbol(icon),
-        action,
-        side: 15.0,
-        label,
-        id,
-        tag: 0,
-    };
-    let actions = glass_icon_group(
-        mtm,
-        &[
-            item(
-                "doc.badge.plus",
-                sel!(newFile:),
-                "New File",
-                "files.newFile",
-            ),
-            item(
-                "folder.badge.plus",
-                sel!(newFolder:),
-                "New Folder",
-                "files.newFolder",
-            ),
-            item(
-                "minus.square",
-                sel!(collapseFolders:),
-                "Collapse Folders",
-                "files.collapse",
-            ),
-        ],
-        Some(target),
-    );
+    let actions = panel(mtm, None, 0.0);
+    let items = [
+        (
+            "doc.badge.plus",
+            sel!(newFile:),
+            "New File",
+            "files.newFile",
+        ),
+        (
+            "folder.badge.plus",
+            sel!(newFolder:),
+            "New Folder",
+            "files.newFolder",
+        ),
+        (
+            "minus.square",
+            sel!(collapseFolders:),
+            "Collapse Folders",
+            "files.collapse",
+        ),
+    ];
+    let mut x = 0.0;
+    for (icon, action, label, id) in items {
+        let spec = GlassButtonSpec {
+            title: None,
+            icon: Some((StyleIcon::Symbol(icon), None, 15.0)),
+            style: ButtonStyle::Plain,
+            id,
+            label,
+        };
+        let button = glass_icon_button(mtm, spec, action, 0, Some(target));
+        add(&actions, &button);
+        eq(&button.leadingAnchor(), &actions.leadingAnchor(), x);
+        eq(&button.topAnchor(), &actions.topAnchor(), 0.0);
+        x += 36.0 + GAP;
+    }
+    size(&actions, x - GAP, 36.0);
     let (root, top) = list_view::frame(mtm, "Files", Some(&actions));
     let (scroll, list) = table(mtm, project, false, rows, selected, target);
     add(&root, &scroll);
@@ -777,7 +819,7 @@ pub fn table(
     project: &Path,
     flat: bool,
     rows: Vec<FileRow>,
-    selected: Option<String>,
+    selected: Vec<String>,
     target: &AnyObject,
 ) -> (Retained<NSScrollView>, Retained<FileList>) {
     let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::ZERO);
