@@ -1447,6 +1447,11 @@ impl ProjectWindow {
     /// Makes "untitled" or "untitled folder" in the selected folder, then opens its name field.
     fn new_item(&self, folder: bool) {
         let ivars = self.ivars();
+        // Rows wait while a name field is open, so the new row would never get its own field.
+        let list = ivars.file_list.borrow().clone();
+        if let Some(list) = list {
+            list.end_rename();
+        }
         if !matches!(&*ivars.repo.borrow(), Some(Some(_))) {
             return;
         }

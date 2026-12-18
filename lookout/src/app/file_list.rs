@@ -6,7 +6,8 @@ use std::time::SystemTime;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{
-    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+    AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    sel,
 };
 use objc2_app_kit::{
     NSAccessibility, NSColor, NSControl, NSControlTextEditingDelegate, NSEvent, NSFocusRingType,
@@ -28,10 +29,10 @@ use lookout::icons::Icon;
 use lookout::tree::{FileRow, Kind};
 
 use super::style::{
-    DIM, GIT_ADDED, GIT_CONFLICT, GIT_DELETED, GIT_IGNORED, GIT_MODIFIED, GIT_UNTRACKED, GREEN,
-    GroupItem, Icon as StyleIcon, RED, Rgba, SEL, VS_FOREGROUND, WHITE, add, at_most, dot, eq,
-    fill_width, glass_icon_group, hex, icon, press_row, show_menu_image, shrinks, text,
-    track_hover,
+    ButtonStyle, DIM, GIT_ADDED, GIT_CONFLICT, GIT_DELETED, GIT_IGNORED, GIT_MODIFIED,
+    GIT_UNTRACKED, GREEN, GlassButtonSpec, Icon as StyleIcon, RED, Rgba, SEL, VS_FOREGROUND, WHITE,
+    add, at_most, dot, eq, fill_width, glass_icon_button, hex, icon, panel, press_row,
+    show_menu_image, shrinks, size, text, track_hover,
 };
 use super::{in_background, list_view};
 
@@ -626,6 +627,25 @@ impl FileList {
         }
     }
 
+    /// Ends an open name field as a click elsewhere would, keeping the typed name.
+    pub fn end_rename(&self) {
+        let ivars = self.ivars();
+        if ivars.renaming.borrow().is_none() {
+            return;
+        }
+        let table = &ivars.table;
+        if let Some(window) = table.window() {
+            window.makeFirstResponder(Some(table));
+        }
+        if ivars.renaming.borrow().is_some() {
+            return;
+        }
+        let _: () = unsafe {
+            msg_send![NSObject::class(), cancelPreviousPerformRequestsWithTarget: self, selector: sel!(finishRename), object: None::<&AnyObject>]
+        };
+        let _: () = unsafe { msg_send![self, finishRename] };
+    }
+
     pub fn take_renamed(&self) -> Option<Renamed> {
         self.ivars().renamed.take()
     }
@@ -730,38 +750,43 @@ pub fn build(
     selected: Option<String>,
     target: &AnyObject,
 ) -> (Retained<NSView>, Retained<FileList>) {
-    let item = |icon, action, label, id| GroupItem {
-        icon: StyleIcon::Symbol(icon),
-        action,
-        side: 15.0,
-        label,
-        id,
-        tag: 0,
-    };
-    let actions = glass_icon_group(
-        mtm,
-        &[
-            item(
-                "doc.badge.plus",
-                sel!(newFile:),
-                "New File",
-                "files.newFile",
-            ),
-            item(
-                "folder.badge.plus",
-                sel!(newFolder:),
-                "New Folder",
-                "files.newFolder",
-            ),
-            item(
-                "minus.square",
-                sel!(collapseFolders:),
-                "Collapse Folders",
-                "files.collapse",
-            ),
-        ],
-        Some(target),
-    );
+    let actions = panel(mtm, None, 0.0);
+    let items = [
+        (
+            "doc.badge.plus",
+            sel!(newFile:),
+            "New File",
+            "files.newFile",
+        ),
+        (
+            "folder.badge.plus",
+            sel!(newFolder:),
+            "New Folder",
+            "files.newFolder",
+        ),
+        (
+            "minus.square",
+            sel!(collapseFolders:),
+            "Collapse Folders",
+            "files.collapse",
+        ),
+    ];
+    let mut x = 0.0;
+    for (icon, action, label, id) in items {
+        let spec = GlassButtonSpec {
+            title: None,
+            icon: Some((StyleIcon::Symbol(icon), None, 15.0)),
+            style: ButtonStyle::Plain,
+            id,
+            label,
+        };
+        let button = glass_icon_button(mtm, spec, action, 0, Some(target));
+        add(&actions, &button);
+        eq(&button.leadingAnchor(), &actions.leadingAnchor(), x);
+        eq(&button.topAnchor(), &actions.topAnchor(), 0.0);
+        x += 36.0 + GAP;
+    }
+    size(&actions, x - GAP, 36.0);
     let (root, top) = list_view::frame(mtm, "Files", Some(&actions));
     let (scroll, list) = table(mtm, project, false, rows, selected, target);
     add(&root, &scroll);

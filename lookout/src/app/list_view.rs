@@ -12,13 +12,14 @@ use objc2_foundation::{NSRect, NSString};
 use lookout::lists::{Body, PortRow, Primary, Row, State, TaskRows};
 
 use super::style::{
-    AMBER, ButtonStyle, DIM, GREEN, GlassButtonSpec, GroupItem, HOVER, INK, Icon, LINE, Panel,
-    PillKind, RED, Rgba, SOFT, WHITE, WIN, add, at_most, eq, fill_width, glass_icon_button,
-    glass_icon_group, glass_text_button, hex, panel, pill as glass_pill, rounded, shrinks, size,
-    status_dot, symbol_view, text, track_hover,
+    AMBER, ButtonStyle, DIM, GREEN, GlassButtonSpec, HOVER, INK, Icon, LINE, Panel, PillKind, RED,
+    Rgba, SOFT, WHITE, WIN, add, at_most, eq, fill_width, glass_icon_button, glass_text_button,
+    hex, panel, pill as glass_pill, rounded, shrinks, size, status_dot, symbol_view, text,
+    track_hover,
 };
 
 const ROW: f64 = 52.0;
+const BUTTON_GAP: f64 = 6.0;
 const NOTE_INK: Rgba = Rgba(SOFT, 0.32);
 
 /// A bar button: title, accessibility label, accessibility id and action.
@@ -453,29 +454,33 @@ fn port_row(
     } else {
         "not listening"
     };
-    let copy = format!("{ax}.copy");
-    let open = format!("{ax}.open");
-    let item = |symbol, action, label, id| GroupItem {
-        icon: Icon::Symbol(symbol),
-        action,
-        side: 15.0,
-        label,
-        id,
-        tag: host as isize,
-    };
-    let group = glass_icon_group(
-        mtm,
-        &[
-            item("doc.on.doc", sel!(copyURL:), "Copy URL", &copy),
-            item(
-                "arrow.up.right.square",
-                sel!(openURL:),
-                "Open in browser",
-                &open,
-            ),
-        ],
-        Some(target),
-    );
+    let group = panel(mtm, None, 0.0);
+    let items = [
+        ("doc.on.doc", sel!(copyURL:), "Copy URL", "copy"),
+        (
+            "arrow.up.right.square",
+            sel!(openURL:),
+            "Open in browser",
+            "open",
+        ),
+    ];
+    let mut x = 0.0;
+    for (symbol, action, label, id) in items {
+        let id = format!("{ax}.{id}");
+        let spec = GlassButtonSpec {
+            title: None,
+            icon: Some((Icon::Symbol(symbol), None, 15.0)),
+            style: ButtonStyle::Plain,
+            id: &id,
+            label,
+        };
+        let button = glass_icon_button(mtm, spec, action, host as isize, Some(target));
+        add(&group, &button);
+        eq(&button.leadingAnchor(), &group.leadingAnchor(), x);
+        eq(&button.topAnchor(), &group.topAnchor(), 0.0);
+        x += 36.0 + BUTTON_GAP;
+    }
+    size(&group, x - BUTTON_GAP, 36.0);
     let kind = if row.listening {
         PillKind::Attached
     } else {
