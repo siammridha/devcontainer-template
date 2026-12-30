@@ -2172,7 +2172,7 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ] || [ "$ONLY" = 
 
 	echo "== M6 Menus"
 	check "Lookout menu: About Lookout, a line, Change Project List Location…, a line, Quit Lookout ⌘Q" 'menu_is Lookout "$(printf "About Lookout||\n-||\nChange Project List Location…||\n-||\nQuit Lookout|q|0")"'
-	check "File menu: Open Project… ⌘O, Projects… ⇧⌘0" 'menu_is File "$(printf "Open Project…|o|0\nProjects…|0|1")"'
+	check "File menu: Open Project… ⌘O, Projects… ⇧⌘0, a line, Duplicate ⌘D, Move to Trash ⌘⌫" 'menu_is File "$(printf "Open Project…|o|0\nProjects…|0|1\n-||\nDuplicate|d|0\nMove to Trash|\b|0")"'
 	check "About Lookout opened a window with the Lookout name" 'lk_menu Lookout "About Lookout"; wait_until 5 "the About window" "lk -e \"return value of every static text of window 1\" | grep -q Lookout"'
 	# Command-W closes the front window, so it is pressed only while the front one is not a project, Projects, file or terminal window.
 	check "the About and Projects windows closed" 'case "$(front_window)" in "Lookout — "* | Projects | *" — fixture"* | "fixture: "*) ;; *) lk -e "keystroke \"w\" using command down" >/dev/null ;; esac; { ! lk_windows | grep -qx Projects || lk_close Projects; }; wait_until 5 "the Projects window to close" "! lk_windows | grep -qx Projects"'
