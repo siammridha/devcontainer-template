@@ -14,6 +14,9 @@ Run them on your Mac, not in a dev container.
 - `fixture-b/` is a second, smaller test project. It uses the same Dockerfile
   and asks for the same host port (18080), so opening both tests Lookout's
   port remap. The gate script doesn't use it.
+- `badimg/` asks for an image that doesn't exist, so it always fails to start.
+  Open it in Lookout to see a failed start and its red error lines in the
+  container log. The gate script doesn't use it.
 
 ## Test projects for Lookout
 
