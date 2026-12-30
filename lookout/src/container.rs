@@ -1,3 +1,4 @@
+use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -35,11 +36,37 @@ impl Cmd {
                 stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
             },
-            Err(e) => Output {
-                ok: false,
-                stdout: String::new(),
-                stderr: format!("{}: {e}", self.program),
-            },
+            Err(e) => self.not_run(e),
+        }
+    }
+
+    pub fn run_merged(&self) -> Output {
+        self.merged().unwrap_or_else(|e| self.not_run(e))
+    }
+
+    fn merged(&self) -> io::Result<Output> {
+        let (mut reader, writer) = io::pipe()?;
+        // The Command must be a temporary: while it lives it holds the writers and the read never ends.
+        let mut child = Command::new(&self.program)
+            .args(&self.args)
+            .stdin(Stdio::null())
+            .stdout(writer.try_clone()?)
+            .stderr(writer)
+            .spawn()?;
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        Ok(Output {
+            ok: child.wait()?.success(),
+            stdout: String::from_utf8_lossy(&bytes).into_owned(),
+            stderr: String::new(),
+        })
+    }
+
+    fn not_run(&self, e: io::Error) -> Output {
+        Output {
+            ok: false,
+            stdout: String::new(),
+            stderr: format!("{}: {e}", self.program),
         }
     }
 }
@@ -315,7 +342,7 @@ pub fn up(workspace: &Path, rebuild: bool) -> Output {
         start_cmd(workspace)
     };
     let Some(json) = remapped_config(workspace) else {
-        return cmd.run();
+        return cmd.run_merged();
     };
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -335,7 +362,7 @@ pub fn up(workspace: &Path, rebuild: bool) -> Output {
         "--override-config".to_string(),
         file.to_string_lossy().into_owned(),
     ]);
-    let out = cmd.run();
+    let out = cmd.run_merged();
     let _ = std::fs::remove_file(&file);
     out
 }
@@ -357,7 +384,7 @@ fn remapped_config(workspace: &Path) -> Option<String> {
 }
 
 pub fn start_stopped(workspace: &Path) -> Output {
-    let mut out = start_cmd(workspace).run();
+    let mut out = start_cmd(workspace).run_merged();
     if out.ok {
         return out;
     }
@@ -718,6 +745,43 @@ mod tests {
         assert_eq!(start_cmd(ws).program, "devcontainer");
         assert_eq!(stop_cmd("abc"), Cmd::new("docker", &["stop", "abc"]));
         assert_eq!(start_kiri_cmd(), Cmd::new("kiri", &["start"]));
+    }
+
+    fn merged(script: &str) -> Output {
+        Cmd::new("sh", &["-c", script]).run_merged()
+    }
+
+    #[test]
+    fn merged_output_keeps_the_order_of_both_streams() {
+        let out = merged("echo one; echo two >&2; echo three");
+        assert!(out.ok);
+        assert_eq!(out.stdout, "one\ntwo\nthree\n");
+        assert_eq!(out.stderr, "");
+    }
+
+    #[test]
+    fn merged_output_keeps_a_failing_exit_code() {
+        let out = merged("echo bad >&2; exit 3");
+        assert!(!out.ok);
+        assert_eq!(out.stdout, "bad\n");
+    }
+
+    #[test]
+    fn merged_output_of_a_missing_program_names_it() {
+        let out = Cmd::new("lookout-no-such-program", &[]).run_merged();
+        assert!(!out.ok);
+        assert!(out.stderr.starts_with("lookout-no-such-program: "));
+    }
+
+    #[test]
+    fn merged_output_does_not_hang_on_big_output() {
+        let out = merged("head -c 200000 /dev/zero; head -c 200000 /dev/zero >&2");
+        assert_eq!(out.stdout.len(), 400_000);
+    }
+
+    #[test]
+    fn merged_output_reads_bad_utf8_lossily() {
+        assert_eq!(merged("printf '\\377ok'").stdout, "\u{FFFD}ok");
     }
 
     #[test]
