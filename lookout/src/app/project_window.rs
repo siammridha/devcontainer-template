@@ -1,20 +1,23 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::io::Read;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use block2::RcBlock;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSAccessibilityRadioButtonRole, NSBackingStoreType, NSButton, NSControl,
-    NSControlSize, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel,
-    NSFont, NSFontWeightBold, NSFontWeightSemibold, NSGlassEffectView, NSImageScaling, NSImageView,
-    NSLayoutYAxisAnchor, NSMenu, NSMenuItem, NSModalResponseOK, NSNormalWindowLevel, NSOpenPanel,
-    NSPasteboard, NSPasteboardTypeString, NSProgressIndicator, NSProgressIndicatorStyle, NSScreen,
+    NSAccessibility, NSAccessibilityRadioButtonRole, NSAlert, NSAlertFirstButtonReturn,
+    NSBackingStoreType, NSButton, NSControl, NSControlSize, NSControlStateValueOn, NSEvent,
+    NSEventModifierFlags, NSFloatingWindowLevel, NSFont, NSFontWeightBold, NSFontWeightSemibold,
+    NSGlassEffectView, NSImageScaling, NSImageView, NSLayoutYAxisAnchor, NSMenu, NSMenuItem,
+    NSModalResponse, NSModalResponseOK, NSNormalWindowLevel, NSOpenPanel, NSPasteboard,
+    NSPasteboardTypeString, NSProgressIndicator, NSProgressIndicatorStyle, NSScreen,
     NSSharingServicePicker, NSTableView, NSTextField, NSTitlebarSeparatorStyle, NSView, NSWindow,
     NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
     NSWorkspaceOpenConfiguration,
@@ -41,7 +44,7 @@ use lookout::lists::{
     Body, Ports, Row, State as RowState, is_claude, open_command, port_counts, ports_body,
     shown_command, terminal_body,
 };
-use lookout::menus::{self, Ctx, Entry, Item as MenuItem, Place};
+use lookout::menus::{self, ChangeCtx, Ctx, Item as MenuItem, Place};
 use lookout::projects::Project;
 use lookout::refresh::Throttle;
 use lookout::sessions::{self, Session, Sessions, next_shell_name};
@@ -85,8 +88,7 @@ const MAC_APP_TYPES: [&str; 3] = [
     "com.adobe.pdf",
 ];
 
-// Right-click items not listed here show greyed until their own tasks route them.
-const ROUTED: [MenuItem; 18] = [
+const ROUTED: [MenuItem; 25] = [
     MenuItem::Open,
     MenuItem::OpenWith,
     MenuItem::OpenPreview,
@@ -105,6 +107,13 @@ const ROUTED: [MenuItem; 18] = [
     MenuItem::NewFolder,
     MenuItem::NewFolderWithSelection,
     MenuItem::ShowHiddenFiles,
+    MenuItem::OpenChanges,
+    MenuItem::OpenFile,
+    MenuItem::OpenFileHead,
+    MenuItem::Stage,
+    MenuItem::Unstage,
+    MenuItem::Discard,
+    MenuItem::AddToGitignore,
 ];
 
 const VIEWS: [(&str, &str, &str); 4] = [
@@ -528,6 +537,11 @@ define_class!(
         #[unsafe(method_id(filesMenu:))]
         fn files_menu_for(&self, list: &FileList) -> Retained<NSMenu> {
             self.files_menu(list.take_menu_row())
+        }
+
+        #[unsafe(method_id(changesMenu:))]
+        fn changes_menu_for(&self, list: &FileList) -> Option<Retained<NSMenu>> {
+            list.take_menu_row().map(|row| self.changes_menu(row))
         }
 
         #[unsafe(method(menuItem:))]
@@ -1930,13 +1944,7 @@ impl ProjectWindow {
             hidden_shown: super::show_hidden(),
             change: None,
         };
-        let entries: Vec<Entry> = menus::items(&ctx)
-            .into_iter()
-            .map(|e| Entry {
-                enabled: e.enabled && ROUTED.contains(&e.item),
-                ..e
-            })
-            .collect();
+        let entries = menus::items(&ctx);
         ivars.menu_place.set(place);
         ivars.menu_targets.replace(targets);
         let mtm = self.mtm();
@@ -2028,7 +2036,210 @@ impl ProjectWindow {
             MenuItem::CopyRelativePath => self.copy_path(&targets.join("\n")),
             MenuItem::ShowInFinder => self.show_in_finder(&targets),
             MenuItem::OpenInTerminal => self.terminal_in(&dir),
+            MenuItem::OpenChanges => {
+                if let [path] = targets.as_slice() {
+                    let status = self.change_at(path).map(|c| c.status);
+                    self.open_file(path, View::Diff, status);
+                }
+            }
+            MenuItem::OpenFile => {
+                if let [path] = targets.as_slice()
+                    && !self.open_media(path)
+                {
+                    self.open_file(path, View::File, None);
+                }
+            }
+            MenuItem::OpenFileHead => {
+                if let [path] = targets.as_slice() {
+                    self.open_file(path, View::Head, None);
+                }
+            }
+            MenuItem::Stage => {
+                if let [path] = targets.as_slice() {
+                    let path = path.clone();
+                    self.change_git(
+                        "Couldn't stage the changes",
+                        move |_| vec![git::stage_args(&path)],
+                        None,
+                    );
+                }
+            }
+            MenuItem::Unstage => {
+                if let [path] = targets.as_slice() {
+                    let path = path.clone();
+                    self.change_git(
+                        "Couldn't unstage the changes",
+                        move |root| vec![git::unstage_args(&path, git::has_head(root))],
+                        None,
+                    );
+                }
+            }
+            MenuItem::Discard => {
+                if let [path] = targets.as_slice() {
+                    self.ask_discard(path);
+                }
+            }
+            MenuItem::AddToGitignore => {
+                if let [path] = targets.as_slice() {
+                    self.add_to_gitignore(path);
+                }
+            }
             _ => {}
+        }
+    }
+
+    fn changes_menu(&self, row: FileRow) -> Retained<NSMenu> {
+        let ivars = self.ivars();
+        self.select_one(Some(row.path.clone()));
+        self.show_selected_view();
+        self.quick_look_follow();
+        let root = &ivars.project.path;
+        let folder = row.path.ends_with('/');
+        let change = match &row.kind {
+            TreeKind::File {
+                change: Some(change),
+            } => ChangeCtx {
+                folder,
+                deleted: change.status == git::Status::Deleted,
+                staged: change.stage.staged,
+                unstaged: change.stage.unstaged,
+                head_text: !folder
+                    && git::in_head(root, &row.path)
+                    && matches!(
+                        git::blob_text(root, "HEAD", &row.path),
+                        Ok(git::Text::Text(_))
+                    ),
+                tracked: change.status != git::Status::Untracked,
+            },
+            _ => ChangeCtx {
+                folder,
+                ..ChangeCtx::default()
+            },
+        };
+        let ctx = Ctx {
+            place: Place::Change,
+            text: false,
+            markdown: false,
+            can_paste: false,
+            same_folder: false,
+            hidden_shown: false,
+            change: Some(change),
+        };
+        ivars.menu_place.set(Place::Change);
+        ivars.menu_targets.replace(vec![row.path]);
+        file_list::build_menu(&menus::items(&ctx), self, self.mtm())
+    }
+
+    fn change_at(&self, path: &str) -> Option<git::Change> {
+        match &*self.ivars().repo.borrow() {
+            Some(Some(repo)) => repo.changes.iter().find(|c| c.path == path).cloned(),
+            _ => None,
+        }
+    }
+
+    fn change_git(
+        &self,
+        failure: &'static str,
+        commands: impl FnOnce(&Path) -> Vec<Vec<String>> + Send + 'static,
+        trash: Option<String>,
+    ) {
+        let root = self.ivars().project.path.clone();
+        in_background(
+            self,
+            self.mtm(),
+            move || {
+                let result = commands(&root).iter().try_for_each(|args| {
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    let out = git::git(&root, &args).run();
+                    if out.ok {
+                        Ok(())
+                    } else {
+                        Err(git::failed(&out))
+                    }
+                });
+                (failure, result, trash)
+            },
+            |this, (failure, result, trash)| match (result, trash) {
+                (Ok(()), Some(path)) => this.trash_items(&[path]),
+                (Ok(()), None) => this.read_git(),
+                (Err(e), _) => {
+                    this.toast(Tone::Error, failure, &e);
+                    this.read_git();
+                }
+            },
+        );
+    }
+
+    fn ask_discard(&self, path: &str) {
+        let in_head = git::in_head(&self.ivars().project.path, path);
+        let staged = self.change_at(path).is_some_and(|c| c.stage.staged);
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let alert = NSAlert::new(self.mtm());
+        alert.setMessageText(&NSString::from_str(&format!(
+            "Discard changes to “{name}”?"
+        )));
+        alert.setInformativeText(&NSString::from_str(if in_head {
+            "This can't be undone."
+        } else {
+            "This can't be undone. The file will be moved to the Trash."
+        }));
+        alert
+            .addButtonWithTitle(&NSString::from_str("Discard"))
+            .setKeyEquivalent(&NSString::from_str(""));
+        alert
+            .addButtonWithTitle(&NSString::from_str("Cancel"))
+            .setKeyEquivalent(&NSString::from_str("\r"));
+        let weak = Weak::new(self);
+        let path = path.to_string();
+        let answered = RcBlock::new(move |response: NSModalResponse| {
+            let Some(this) = weak.load() else {
+                return;
+            };
+            if response != NSAlertFirstButtonReturn {
+                return;
+            }
+            let path = path.clone();
+            if in_head {
+                this.change_git(
+                    "Couldn't discard the changes",
+                    move |_| vec![git::discard_args(&path)],
+                    None,
+                );
+            } else {
+                let untrack = path.clone();
+                this.change_git(
+                    "Couldn't discard the changes",
+                    move |_| {
+                        if staged {
+                            vec![git::untrack_args(&untrack)]
+                        } else {
+                            Vec::new()
+                        }
+                    },
+                    Some(path),
+                );
+            }
+        });
+        alert.beginSheetModalForWindow_completionHandler(self.window(), Some(&answered));
+    }
+
+    fn add_to_gitignore(&self, path: &str) {
+        let file = self.ivars().project.path.join(".gitignore");
+        let existing = match std::fs::read_to_string(&file) {
+            Ok(text) => Ok(text),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(e),
+        };
+        let written = existing.and_then(|existing| {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&file)?
+                .write_all(git::gitignore_line(&existing, path).as_bytes())
+        });
+        match written {
+            Ok(()) => self.read_git(),
+            Err(e) => self.toast(Tone::Error, "Couldn't add to .gitignore", &e.to_string()),
         }
     }
 

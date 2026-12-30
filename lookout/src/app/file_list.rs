@@ -111,7 +111,7 @@ pub struct CellIvars {
     selected: bool,
     label: String,
     renaming: bool,
-    /// Off for Changes rows and for the row being renamed.
+    /// Off for the row being renamed.
     menu: bool,
 }
 
@@ -209,7 +209,7 @@ define_class!(
         // The table's menu selects the clicked row, and the reload must not pop the menu from a removed cell.
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
-            match self.files_table() {
+            match self.table() {
                 Some(table) => table.rightMouseDown(event),
                 None => {
                     let _: () = unsafe { msg_send![super(self), rightMouseDown: event] };
@@ -229,25 +229,79 @@ define_class!(
         #[unsafe(method(lookoutMenu))]
         fn lookout_menu(&self) {
             // -1 means the cell left the table before this delayed call ran.
-            if let Some(table) = self.files_table()
+            if let Some(table) = self.table()
                 && let row = table.rowForView(self)
                 && row >= 0
             {
-                table.show_menu(row);
+                match table.downcast::<FilesTable>() {
+                    Ok(files) => files.show_menu(row),
+                    Err(table) => {
+                        if let Ok(changes) = table.downcast::<ChangesTable>() {
+                            changes.show_menu(row);
+                        }
+                    }
+                }
             }
         }
     }
 );
 
 impl FileCell {
-    fn files_table(&self) -> Option<Retained<FilesTable>> {
+    fn table(&self) -> Option<Retained<NSTableView>> {
         if !self.ivars().menu {
             return None;
         }
         self.enclosingScrollView()?
             .documentView()?
-            .downcast::<FilesTable>()
+            .downcast::<NSTableView>()
             .ok()
+    }
+}
+
+define_class!(
+    #[unsafe(super(NSTableView, NSControl, NSView, NSResponder))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LookoutChangesTable"]
+    pub struct ChangesTable;
+
+    impl ChangesTable {
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            if event.modifierFlags().contains(NSEventModifierFlags::Control) {
+                self.rightMouseDown(event);
+            } else {
+                let _: () = unsafe { msg_send![super(self), mouseDown: event] };
+            }
+        }
+
+        #[unsafe(method_id(menuForEvent:))]
+        fn menu_for_event(&self, event: &NSEvent) -> Option<Retained<NSMenu>> {
+            let point = self.convertPoint_fromView(event.locationInWindow(), None);
+            self.menu_at(self.rowAtPoint(point))
+        }
+    }
+);
+
+impl ChangesTable {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        unsafe { msg_send![Self::alloc(mtm), initWithFrame: NSRect::ZERO] }
+    }
+
+    fn menu_at(&self, row: isize) -> Option<Retained<NSMenu>> {
+        let delegate = unsafe { self.delegate() }?;
+        let object: &AnyObject = delegate.as_ref();
+        let list = object.downcast_ref::<FileList>()?;
+        let target = self.target()?;
+        list.set_menu_row(Some(list.row(row)?));
+        unsafe { msg_send![&*target, changesMenu: list] }
+    }
+
+    pub fn show_menu(&self, row: isize) {
+        if let Some(menu) = self.menu_at(row) {
+            let rect = self.rectOfRow(row);
+            let at = NSPoint::new(rect.origin.x, rect.origin.y + rect.size.height);
+            menu.popUpMenuPositioningItem_atLocation_inView(None, at, Some(self));
+        }
     }
 }
 
@@ -366,7 +420,7 @@ pub fn cell(
         selected,
         label,
         renaming: rename.is_some(),
-        menu: !flat && rename.is_none(),
+        menu: rename.is_none(),
     });
     let view: Retained<FileCell> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
     view.setAccessibilityIdentifier(Some(&NSString::from_str(&id)));
@@ -1398,7 +1452,7 @@ pub fn table(
         right: 0.0,
     });
     let table = if flat {
-        NSTableView::initWithFrame(NSTableView::alloc(mtm), NSRect::ZERO)
+        Retained::into_super(ChangesTable::new(mtm))
     } else {
         Retained::into_super(FilesTable::new(mtm))
     };

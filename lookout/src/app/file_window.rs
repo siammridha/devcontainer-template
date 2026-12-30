@@ -48,6 +48,7 @@ pub enum View {
     /// A commit's change to the file, compared with its first parent.
     Commit(String),
     Preview,
+    Head,
 }
 
 pub type Key = (PathBuf, String, View);
@@ -176,6 +177,15 @@ fn commit_body(project: &Path, path: &str, name: &str, hash: &str) -> (Body, Str
     (diff_body(name, old, new), versus)
 }
 
+fn file_body(name: &str, text: String, marks: Vec<Mark>) -> Body {
+    Body::File {
+        spans: syntax::highlight(name, &text),
+        width: widest(text.lines()),
+        lines: text.lines().map(str::to_string).collect(),
+        marks,
+    }
+}
+
 fn load(project: &Path, path: &str, view: &View, git_dir: Option<&Path>) -> Loaded {
     let file = project.join(path);
     let stamps = stamps(&file, git_dir);
@@ -187,6 +197,21 @@ fn load(project: &Path, path: &str, view: &View, git_dir: Option<&Path>) -> Load
             body,
             exists: file.is_file(),
             versus: Some(versus),
+        };
+    }
+    if *view == View::Head {
+        let body = match git::blob_text(project, "HEAD", path) {
+            Err(e) => Body::Empty("Couldn't read the repository", e),
+            Ok(Text::Binary) => binary(),
+            Ok(Text::TooBig) => too_big(),
+            Ok(Text::Missing) => Body::Empty("Not in the last commit", String::new()),
+            Ok(Text::Text(text)) => file_body(name, diff::one_ending(text), Vec::new()),
+        };
+        return Loaded {
+            stamps,
+            body,
+            exists: file.is_file(),
+            versus: None,
         };
     }
     let new = match git::read_text(&file) {
@@ -218,12 +243,7 @@ fn load(project: &Path, path: &str, view: &View, git_dir: Option<&Path>) -> Load
                 Some(Ok(Text::Missing)) => diff::marks(&diff::lines(None, Some(&new))),
                 _ => Vec::new(),
             };
-            Body::File {
-                spans: syntax::highlight(name, &new),
-                width: widest(new.lines()),
-                lines: new.lines().map(str::to_string).collect(),
-                marks,
-            }
+            file_body(name, new, marks)
         }
     };
     Loaded {
@@ -921,6 +941,7 @@ impl FileWindow {
         let title = match view {
             View::Commit(hash) => format!("{name} — {project_name} · {}", history::short(hash)),
             View::Preview => format!("{name} — Preview"),
+            View::Head => format!("{name} — HEAD"),
             _ => format!("{name} — {project_name}"),
         };
         window.setFrame_display(frame, false);

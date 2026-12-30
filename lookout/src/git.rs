@@ -127,7 +127,7 @@ impl Branch {
     }
 }
 
-pub(crate) fn git(project: &Path, args: &[&str]) -> Cmd {
+pub fn git(project: &Path, args: &[&str]) -> Cmd {
     let folder = project.to_string_lossy();
     // English messages, so "not a git repository" can be matched; no prompt, since there is no terminal.
     let mut all = vec![
@@ -377,7 +377,7 @@ pub fn ignored_event(rel: &str) -> bool {
         .is_some_and(|i| parts.len() > i + 2)
 }
 
-pub(crate) fn failed(out: &crate::container::Output) -> String {
+pub fn failed(out: &crate::container::Output) -> String {
     match out.stderr.trim() {
         "" => "The command failed".to_string(),
         e => e.to_string(),
