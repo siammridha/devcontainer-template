@@ -1519,6 +1519,7 @@ drag() {
 drag_to() {
 	_flags=0
 	[ "${5:-}" = option ] && _flags=0x80000
+	[ "${5:-}" = command ] && _flags=0x100000
 	_space=false
 	[ "${7:-}" = space ] && _space=true
 	osascript -l JavaScript -e "ObjC.import('CoreGraphics');
@@ -2033,6 +2034,9 @@ case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host) ;; *)
 			skip "the Finder drags onto box" "a Finder window at files-finder showing from-finder.txt"
 		fi
 		check "the Finder window at files-finder closes, the folder is removed, and files-test is as it was" 'finder_close && rm -rf "$FINDER_DIR" && drop_reset'
+		check "dragging from the empty part up to the files-test/a.txt row selects every row from a.txt down" 'files_test_at open && want=$(files_rows | grep -xF -A999 files-test/a.txt | paste -sd " " -) && says "rows from a.txt down" "$want" && [ -n "$want" ] && from=$(files_empty_point) && to=$(files_row_at file.files-test/a.txt) && lk_front "$FW" && drag_to $from $to - 0 && files_selected_is "$want"'
+		check "the same box with ⌘ held, after files-test and a.txt are selected, keeps files-test, drops a.txt and adds the rows below it" 'files_test_at open && lk -e "key code 125 using shift down" >/dev/null && files_selected_is "files-test files-test/a.txt" && want="files-test $(files_rows | grep -xF -A999 files-test/a.txt | tail -n +2 | paste -sd " " -)" && says "files-test and the rows below a.txt" "$want" && [ "$want" != "files-test " ] && from=$(files_empty_point) && to=$(files_row_at file.files-test/a.txt) && lk_front "$FW" && drag_to $from $to command 0 && files_selected_is "$want"'
+		check "a plain click on the empty part clears the selection" 'files_test_at open && at=$(files_empty_point) && lk_front "$FW" && click_at $at && files_selected_is ""'
 		if check "files-test/big is made with 500 folders of 10 files" 'make_files_big && files_test_at open && files_row_shows folder.files-test/big 15' 60; then
 			# Shift-↓ puts the cursor on box, the row after big's last file, so the list scrolls that file into view.
 			if check "Option-→ on big and box shows big/d499/f9.txt within 5 s" 'files_test_at open && files_down_to files-test/big && lk -e "key code 125 using shift down" >/dev/null && files_selected_is "files-test/big files-test/box" && t0=$(date +%s) && lk -e "key code 124 using option down" >/dev/null && files_row_shows file.files-test/big/d499/f9.txt 5 && says "it showed in" "$(($(date +%s) - t0)) s"'; then

@@ -7,15 +7,17 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSControl, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSResponder,
-    NSSpringLoadingDestination, NSSpringLoadingOptions, NSTableView, NSView,
+    NSBox, NSBoxType, NSControl, NSDraggingInfo, NSEvent, NSEventMask, NSEventModifierFlags,
+    NSEventTrackingRunLoopMode, NSEventType, NSResponder, NSSpringLoadingDestination,
+    NSSpringLoadingOptions, NSTableView, NSTitlePosition, NSView, NSWindow, NSWindowOrderingMode,
 };
-use objc2_foundation::NSRect;
+use objc2_foundation::{NSDate, NSPoint, NSRect, NSSize};
 use objc2_quick_look_ui::QLPreviewPanel;
 
 use lookout::file_nav::{self, Mods};
 
 use super::file_list::FileList;
+use super::style::{Rgba, WHITE, hex};
 
 define_class!(
     #[unsafe(super(NSTableView, NSControl, NSView, NSResponder))]
@@ -43,6 +45,19 @@ define_class!(
                 }
                 _ => {
                     let _: () = unsafe { msg_send![super(self), keyDown: event] };
+                }
+            }
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            let below_rows = self.rowAtPoint(self.point(event)) == -1;
+            match (below_rows, self.window(), self.list(), self.target()) {
+                (true, Some(window), Some(list), Some(target)) => {
+                    self.track_box(event, &window, &list, &target);
+                }
+                _ => {
+                    let _: () = unsafe { msg_send![super(self), mouseDown: event] };
                 }
             }
         }
@@ -158,5 +173,59 @@ impl FilesTable {
 
     fn closed_folder_at(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> Option<String> {
         self.list()?.closed_folder_at(info)
+    }
+
+    fn point(&self, event: &NSEvent) -> NSPoint {
+        self.convertPoint_fromView(event.locationInWindow(), None)
+    }
+
+    fn track_box(&self, event: &NSEvent, window: &NSWindow, list: &FileList, target: &AnyObject) {
+        window.makeFirstResponder(Some(self));
+        let toggle = event.modifierFlags().contains(NSEventModifierFlags::Command);
+        let start = self.point(event);
+        let outline = NSBox::new(self.mtm());
+        outline.setBoxType(NSBoxType::Custom);
+        outline.setTitlePosition(NSTitlePosition::NoTitle);
+        outline.setBorderWidth(1.0);
+        outline.setBorderColor(&hex(Rgba(WHITE, 0.4)));
+        outline.setFillColor(&hex(Rgba(WHITE, 0.12)));
+        self.send_box(&outline, NSRect::new(start, NSSize::ZERO), list, target, toggle);
+        while let Some(next) = window.nextEventMatchingMask_untilDate_inMode_dequeue(
+            NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp,
+            Some(&NSDate::distantFuture()),
+            unsafe { NSEventTrackingRunLoopMode },
+            true,
+        ) {
+            if next.r#type() == NSEventType::LeftMouseUp {
+                break;
+            }
+            self.autoscroll(&next);
+            let end = self.point(&next);
+            let corner = NSPoint::new(start.x.min(end.x), start.y.min(end.y));
+            let size = NSSize::new((end.x - start.x).abs(), (end.y - start.y).abs());
+            self.send_box(&outline, NSRect::new(corner, size), list, target, toggle);
+        }
+        outline.removeFromSuperview();
+        let _: () = unsafe { msg_send![target, filesBoxed: list] };
+    }
+
+    fn send_box(
+        &self,
+        outline: &NSBox,
+        rect: NSRect,
+        list: &FileList,
+        target: &AnyObject,
+        toggle: bool,
+    ) {
+        let rows = self.rowsInRect(rect);
+        let paths = (rows.location..rows.location + rows.length)
+            .filter_map(|i| list.row(i as isize))
+            .map(|row| row.path)
+            .collect();
+        list.set_boxed(paths, toggle);
+        let _: () = unsafe { msg_send![target, filesBoxed: list] };
+        outline.setFrame(rect);
+        // The reload puts row views back above the box.
+        self.addSubview_positioned_relativeTo(outline, NSWindowOrderingMode::Above, None);
     }
 }

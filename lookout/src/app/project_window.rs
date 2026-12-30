@@ -131,6 +131,8 @@ pub struct Ivars {
     repo: RefCell<Option<Option<Repo>>>,
     pub(super) expanded: RefCell<HashSet<String>>,
     pub(super) sprung: RefCell<Vec<String>>,
+    /// The selection when the selection box started, while it is held.
+    pub(super) box_base: RefCell<Option<Vec<String>>>,
     /// The row last clicked, which New File and New Folder go next to.
     pub(super) selected_path: RefCell<Option<String>>,
     pub(super) selection: RefCell<Vec<String>>,
@@ -432,6 +434,17 @@ define_class!(
         fn files_spring(&self, list: &FileList) {
             if let Some(folder) = list.take_spring() {
                 self.spring_open(folder);
+            }
+        }
+
+        // Sent with nothing stored when the mouse goes up.
+        #[unsafe(method(filesBoxed:))]
+        fn files_boxed(&self, list: &FileList) {
+            match list.take_boxed() {
+                Some((paths, toggle)) => self.boxed(paths, toggle),
+                None => {
+                    self.ivars().box_base.replace(None);
+                }
             }
         }
 
@@ -760,6 +773,7 @@ impl ProjectWindow {
             repo: RefCell::new(None),
             expanded: RefCell::new(HashSet::new()),
             sprung: RefCell::new(Vec::new()),
+            box_base: RefCell::new(None),
             selected_path: RefCell::new(None),
             selection: RefCell::new(Vec::new()),
             anchor: RefCell::new(None),

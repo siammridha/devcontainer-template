@@ -487,6 +487,7 @@ pub struct ListIvars {
     drop_accepted: Cell<bool>,
     springing: Cell<bool>,
     pending_spring: RefCell<Option<String>>,
+    pending_box: RefCell<Option<(Vec<String>, bool)>>,
 }
 
 pub struct PendingDrop {
@@ -977,6 +978,14 @@ impl FileList {
         self.ivars().pending_spring.take()
     }
 
+    pub fn set_boxed(&self, paths: Vec<String>, toggle: bool) {
+        self.ivars().pending_box.replace(Some((paths, toggle)));
+    }
+
+    pub fn take_boxed(&self) -> Option<(Vec<String>, bool)> {
+        self.ivars().pending_box.take()
+    }
+
     pub fn closed_folder_at(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> Option<String> {
         let index = self.row_under(info)?;
         let rows = self.ivars().rows.borrow();
@@ -1331,6 +1340,7 @@ pub fn table(
         drop_accepted: Cell::new(false),
         springing: Cell::new(false),
         pending_spring: RefCell::new(None),
+        pending_box: RefCell::new(None),
     });
     let list: Retained<FileList> = unsafe { msg_send![super(list), init] };
     if flat {

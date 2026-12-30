@@ -257,6 +257,20 @@ impl ProjectWindow {
         self.quick_look_follow();
     }
 
+    pub(super) fn boxed(&self, paths: Vec<String>, toggle: bool) {
+        let ivars = self.ivars();
+        let selection = {
+            let mut base = ivars.box_base.borrow_mut();
+            let before = base.get_or_insert_with(|| ivars.selection.borrow().clone());
+            file_nav::box_pick(before, &paths, toggle)
+        };
+        ivars.anchor.replace(selection.first().cloned());
+        ivars.selected_path.replace(selection.last().cloned());
+        ivars.selection.replace(selection);
+        self.show_selected_view();
+        self.quick_look_follow();
+    }
+
     pub(super) fn drag_began(&self, paths: Vec<String>) {
         let ivars = self.ivars();
         let dragged: HashSet<&String> = paths.iter().collect();
