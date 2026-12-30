@@ -437,7 +437,7 @@ fn show_hidden() -> bool {
 pub fn hidden_changed() {
     let windows: Vec<_> = STATE.with(|s| s.project_windows.borrow().values().cloned().collect());
     for window in windows {
-        window.show_selected_view();
+        window.hidden_changed();
     }
 }
 

@@ -97,6 +97,14 @@ impl Dir {
             None => self.dirs.contains_key(path),
         }
     }
+
+    fn has_unlisted_hidden(&self, path: &str) -> bool {
+        let (name, rest) = path.split_once('/').unwrap_or((path, ""));
+        match self.dirs.get(name) {
+            Some(dir) => !rest.is_empty() && dir.has_unlisted_hidden(rest),
+            None => path.split('/').any(|n| HIDDEN.contains(&n)),
+        }
+    }
 }
 
 fn by_name(a: &str, b: &str) -> Ordering {
@@ -126,7 +134,8 @@ pub fn tree_rows(
         root.insert(path, true, show_hidden);
     }
     for path in new_folders {
-        if !root.has_dir(path) {
+        // Inserting it would count the hidden folder as listed; reading that folder from disk finds it.
+        if !root.has_dir(path) && !root.has_unlisted_hidden(path) {
             root.insert(&format!("{path}/"), false, show_hidden);
         }
     }
@@ -706,6 +715,26 @@ mod tests {
             ["nested", "  .git", "  b.rs", "src", "  .svn", "  a.rs"]
         );
         assert_eq!(ignored(&rows), ["nested/.git", "src/.svn"]);
+    }
+
+    #[test]
+    fn show_hidden_keeps_git_gray_with_a_new_folder_inside() {
+        let repo = Repo::default();
+        let read_dir = |path: &str| match path {
+            "" => vec![".git/".to_string()],
+            ".git" => ["hooks/", "untitled folder/", "HEAD"]
+                .map(String::from)
+                .to_vec(),
+            _ => Vec::new(),
+        };
+        let expanded = HashSet::from([".git".to_string()]);
+        let new = [".git/untitled folder".to_string()];
+        let rows = tree_rows(&repo, &expanded, &read_dir, &new, true);
+        assert_eq!(
+            names(&rows),
+            [".git", "  hooks", "  untitled folder", "  HEAD"]
+        );
+        assert_eq!(ignored(&rows).len(), 4);
     }
 
     #[test]

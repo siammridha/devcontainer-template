@@ -54,7 +54,9 @@ impl ProjectWindow {
                     .iter()
                     .filter(picked)
                     .filter(|r| matches!(r.kind, Kind::Folder { .. }))
-                    .flat_map(|r| file_nav::folders_inside(&r.path, &read_dir, false))
+                    .flat_map(|r| {
+                        file_nav::folders_inside(&r.path, &read_dir, super::show_hidden())
+                    })
                     .collect();
                 ivars.expanded.borrow_mut().extend(folders);
             }

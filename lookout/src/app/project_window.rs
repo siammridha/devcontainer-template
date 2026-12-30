@@ -134,6 +134,7 @@ pub struct Ivars {
     pub(super) anchor: RefCell<Option<String>>,
     /// Empty folders made here, which git does not list.
     new_folders: RefCell<Vec<String>>,
+    prune_selection: Cell<bool>,
     /// A just-made item whose name field opens once its row is shown.
     pub(super) to_rename: RefCell<Option<String>>,
     /// The letters typed to select a row, and when the last one came.
@@ -675,6 +676,7 @@ impl ProjectWindow {
             selection: RefCell::new(Vec::new()),
             anchor: RefCell::new(None),
             new_folders: RefCell::new(Vec::new()),
+            prune_selection: Cell::new(false),
             to_rename: RefCell::new(None),
             typed: RefCell::new((String::new(), None)),
             closed_sessions: RefCell::new(Vec::new()),
@@ -1516,6 +1518,9 @@ impl ProjectWindow {
                     &ivars.new_folders.borrow(),
                     super::show_hidden(),
                 );
+                if ivars.prune_selection.take() {
+                    self.keep_selected(&rows);
+                }
                 if rows.is_empty() {
                     Err(("No files", ""))
                 } else {
@@ -1552,6 +1557,20 @@ impl ProjectWindow {
         if let Some(path) = rename {
             ivars.to_rename.replace(None);
             list.start_rename(&path);
+        }
+    }
+
+    pub(super) fn hidden_changed(&self) {
+        self.ivars().prune_selection.set(!super::show_hidden());
+        self.show_selected_view();
+    }
+
+    fn keep_selected(&self, rows: &[tree::FileRow]) {
+        let ivars = self.ivars();
+        let shown = |path: &str| rows.iter().any(|r| r.path == path);
+        ivars.selection.borrow_mut().retain(|p| shown(p));
+        for slot in [&ivars.selected_path, &ivars.anchor] {
+            slot.borrow_mut().take_if(|p| !shown(p));
         }
     }
 
