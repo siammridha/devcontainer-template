@@ -271,11 +271,38 @@ impl ProjectWindow {
     }
 
     pub(super) fn dragged_to_trash(&self, dragged: Vec<String>) {
+        self.close_sprung(None);
         self.trash_items(&tree::outermost(&dragged));
     }
 
     pub(super) fn drag_ended(&self) {
+        self.close_sprung(None);
         self.read_git();
+    }
+
+    pub(super) fn spring_open(&self, folder: String) {
+        let ivars = self.ivars();
+        ivars.expanded.borrow_mut().insert(folder.clone());
+        ivars.sprung.borrow_mut().push(folder);
+        let list = ivars.file_list.borrow().clone();
+        if let Some(list) = list {
+            list.spring(|| self.show_selected_view());
+        }
+    }
+
+    pub(super) fn close_sprung(&self, drop_dir: Option<&str>) {
+        let ivars = self.ivars();
+        let sprung = ivars.sprung.take();
+        if sprung.is_empty() {
+            return;
+        }
+        {
+            let mut expanded = ivars.expanded.borrow_mut();
+            for folder in file_nav::spring_close(&sprung, drop_dir) {
+                expanded.remove(&folder);
+            }
+        }
+        self.show_selected_view();
     }
 
     pub(super) fn quick_look_follow(&self) {
@@ -335,6 +362,7 @@ impl ProjectWindow {
         if let Some(list) = list {
             list.end_rename();
         }
+        self.close_sprung(Some(&drop.into));
         for (name, e) in &drop.errors {
             self.toast(Tone::Error, &format!("Couldn't receive {name}"), e);
         }

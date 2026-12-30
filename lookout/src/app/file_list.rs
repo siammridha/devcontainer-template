@@ -484,6 +484,9 @@ pub struct ListIvars {
     pending_key: Cell<Option<Key>>,
     pending_drop: RefCell<Option<PendingDrop>>,
     drops: Cell<u32>,
+    drop_accepted: Cell<bool>,
+    springing: Cell<bool>,
+    pending_spring: RefCell<Option<String>>,
 }
 
 pub struct PendingDrop {
@@ -640,7 +643,8 @@ define_class!(
             _row: isize,
             _operation: NSTableViewDropOperation,
         ) -> NSDragOperation {
-            let Some((_, into, copy)) = self.plan_drop(table, info) else {
+            self.ivars().drop_accepted.set(false);
+            let Some((_, into, copy)) = self.plan_drop(info) else {
                 return NSDragOperation::None;
             };
             let folder = self.index_of(&into).map_or(-1, |i| i as isize);
@@ -655,12 +659,12 @@ define_class!(
         #[unsafe(method(tableView:acceptDrop:row:dropOperation:))]
         fn accept_drop(
             &self,
-            table: &NSTableView,
+            _table: &NSTableView,
             info: &ProtocolObject<dyn NSDraggingInfo>,
             _row: isize,
             _operation: NSTableViewDropOperation,
         ) -> bool {
-            match self.plan_drop(table, info) {
+            let accepted = match self.plan_drop(info) {
                 Some((Dragged::Files(items), into, copy)) => {
                     self.send_drop(PendingDrop {
                         items,
@@ -673,7 +677,9 @@ define_class!(
                 }
                 Some((Dragged::Promises, into, _)) => self.receive(info, into),
                 None => false,
-            }
+            };
+            self.ivars().drop_accepted.set(accepted);
+            accepted
         }
     }
 
@@ -810,10 +816,15 @@ impl FileList {
 
     pub fn set(&self, rows: Vec<FileRow>, selected: Vec<String>) {
         let ivars = self.ivars();
+        let springing = ivars.springing.get();
+        let held = ivars.dragging.borrow().is_some() && !springing;
         // Reloading would end the typing in the rename field, or move the rows under a held drag.
-        if ivars.renaming.borrow().is_some() || ivars.dragging.borrow().is_some() {
+        if ivars.renaming.borrow().is_some() || held {
             ivars.waiting.replace(Some((rows, selected)));
             return;
+        }
+        if springing {
+            ivars.waiting.take();
         }
         ivars.generation.set(ivars.generation.get().wrapping_add(1));
         ivars.checked.borrow_mut().clear();
@@ -946,6 +957,39 @@ impl FileList {
         self.ivars().pending_drop.take()
     }
 
+    pub fn take_drop_accepted(&self) -> bool {
+        self.ivars().drop_accepted.take()
+    }
+
+    // A sprung folder's rows must show during the held drag that `set` otherwise waits out.
+    pub fn spring(&self, show: impl FnOnce()) {
+        let springing = &self.ivars().springing;
+        springing.set(true);
+        show();
+        springing.set(false);
+    }
+
+    pub fn set_spring(&self, folder: String) {
+        self.ivars().pending_spring.replace(Some(folder));
+    }
+
+    pub fn take_spring(&self) -> Option<String> {
+        self.ivars().pending_spring.take()
+    }
+
+    pub fn closed_folder_at(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> Option<String> {
+        let index = self.row_under(info)?;
+        let rows = self.ivars().rows.borrow();
+        let row = rows.get(index)?;
+        matches!(row.kind, Kind::Folder { open: false, .. }).then(|| row.path.clone())
+    }
+
+    fn row_under(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> Option<usize> {
+        let table = &self.ivars().table;
+        let point = table.convertPoint_fromView(info.draggingLocation(), None);
+        usize::try_from(table.rowAtPoint(point)).ok()
+    }
+
     fn send_drop(&self, drop: PendingDrop) {
         let ivars = self.ivars();
         ivars.pending_drop.replace(Some(drop));
@@ -957,16 +1001,13 @@ impl FileList {
     // Called on every pointer move of a drag, so no git reads or folder scans here.
     fn plan_drop(
         &self,
-        table: &NSTableView,
         info: &ProtocolObject<dyn NSDraggingInfo>,
     ) -> Option<(Dragged, String, bool)> {
         let ivars = self.ivars();
         if ivars.flat {
             return None;
         }
-        let point = table.convertPoint_fromView(info.draggingLocation(), None);
-        let over = usize::try_from(table.rowAtPoint(point)).ok();
-        let into = file_ops::drop_dir(&ivars.rows.borrow(), over);
+        let into = file_ops::drop_dir(&ivars.rows.borrow(), self.row_under(info));
         let board = info.draggingPasteboard();
         let items = file_urls(&board);
         if items.is_empty() {
@@ -1287,6 +1328,9 @@ pub fn table(
         pending_key: Cell::new(None),
         pending_drop: RefCell::new(None),
         drops: Cell::new(0),
+        drop_accepted: Cell::new(false),
+        springing: Cell::new(false),
+        pending_spring: RefCell::new(None),
     });
     let list: Retained<FileList> = unsafe { msg_send![super(list), init] };
     if flat {

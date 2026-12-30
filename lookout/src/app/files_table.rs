@@ -1,7 +1,15 @@
+use std::cell::RefCell;
+
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
-use objc2_app_kit::{NSControl, NSEvent, NSEventModifierFlags, NSResponder, NSTableView, NSView};
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
+use objc2::{
+    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
+    sel,
+};
+use objc2_app_kit::{
+    NSControl, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSResponder,
+    NSSpringLoadingDestination, NSSpringLoadingOptions, NSTableView, NSView,
+};
 use objc2_foundation::NSRect;
 use objc2_quick_look_ui::QLPreviewPanel;
 
@@ -13,6 +21,7 @@ define_class!(
     #[unsafe(super(NSTableView, NSControl, NSView, NSResponder))]
     #[thread_kind = MainThreadOnly]
     #[name = "LookoutFilesTable"]
+    #[ivars = RefCell<Option<String>>]
     pub struct FilesTable;
 
     impl FilesTable {
@@ -69,12 +78,72 @@ define_class!(
             }
         }
     }
+
+    unsafe impl NSObjectProtocol for FilesTable {}
+
+    unsafe impl NSSpringLoadingDestination for FilesTable {
+        #[unsafe(method(springLoadingEntered:))]
+        fn spring_loading_entered(
+            &self,
+            info: &ProtocolObject<dyn NSDraggingInfo>,
+        ) -> NSSpringLoadingOptions {
+            self.ivars().replace(self.closed_folder_at(info));
+            NSSpringLoadingOptions::Enabled
+        }
+
+        // Disabling once restarts the system's delay, so each folder waits its own full delay.
+        #[unsafe(method(springLoadingUpdated:))]
+        fn spring_loading_updated(
+            &self,
+            info: &ProtocolObject<dyn NSDraggingInfo>,
+        ) -> NSSpringLoadingOptions {
+            let folder = self.closed_folder_at(info);
+            if *self.ivars().borrow() == folder {
+                return NSSpringLoadingOptions::Enabled;
+            }
+            self.ivars().replace(folder);
+            NSSpringLoadingOptions::Disabled
+        }
+
+        #[unsafe(method(springLoadingActivated:draggingInfo:))]
+        fn spring_loading_activated(
+            &self,
+            activated: bool,
+            info: &ProtocolObject<dyn NSDraggingInfo>,
+        ) {
+            if !activated {
+                return;
+            }
+            if let (Some(list), Some(target)) = (self.list(), self.target())
+                && let Some(folder) = list.closed_folder_at(info)
+            {
+                list.set_spring(folder);
+                let _: () = unsafe { msg_send![&*target, filesSpring: &*list] };
+            }
+        }
+
+        #[unsafe(method(springLoadingHighlightChanged:))]
+        fn spring_loading_highlight_changed(&self, _info: &ProtocolObject<dyn NSDraggingInfo>) {}
+
+        #[unsafe(method(draggingEnded:))]
+        fn dragging_ended(&self, info: &ProtocolObject<dyn NSDraggingInfo>) {
+            if NSTableView::class().responds_to(sel!(draggingEnded:)) {
+                let _: () = unsafe { msg_send![super(self), draggingEnded: info] };
+            }
+            // A drop has already closed them, or will once its promised files arrive.
+            if let (Some(list), Some(target)) = (self.list(), self.target())
+                && !list.take_drop_accepted()
+            {
+                let _: () = unsafe { msg_send![&*target, filesDragFinished: &*list] };
+            }
+        }
+    }
 );
 
 impl FilesTable {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let table: Retained<Self> =
-            unsafe { msg_send![Self::alloc(mtm), initWithFrame: NSRect::ZERO] };
+        let this = Self::alloc(mtm).set_ivars(RefCell::new(None));
+        let table: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         table.setAllowsTypeSelect(false);
         // NSTableView turns off Select All (Cmd+A) unless several rows may be selected.
         table.setAllowsMultipleSelection(true);
@@ -85,5 +154,9 @@ impl FilesTable {
         let delegate = unsafe { self.delegate() }?;
         let object: &AnyObject = delegate.as_ref();
         object.downcast_ref::<FileList>().map(|l| l.retain())
+    }
+
+    fn closed_folder_at(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> Option<String> {
+        self.list()?.closed_folder_at(info)
     }
 }

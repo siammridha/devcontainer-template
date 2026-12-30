@@ -130,6 +130,7 @@ pub struct Ivars {
     history: RefCell<Option<Retained<HistoryView>>>,
     repo: RefCell<Option<Option<Repo>>>,
     pub(super) expanded: RefCell<HashSet<String>>,
+    pub(super) sprung: RefCell<Vec<String>>,
     /// The row last clicked, which New File and New Folder go next to.
     pub(super) selected_path: RefCell<Option<String>>,
     pub(super) selection: RefCell<Vec<String>>,
@@ -425,6 +426,18 @@ define_class!(
             if !list.take_ended_in_trash() {
                 self.drag_ended();
             }
+        }
+
+        #[unsafe(method(filesSpring:))]
+        fn files_spring(&self, list: &FileList) {
+            if let Some(folder) = list.take_spring() {
+                self.spring_open(folder);
+            }
+        }
+
+        #[unsafe(method(filesDragFinished:))]
+        fn files_drag_finished(&self, _list: &FileList) {
+            self.close_sprung(None);
         }
 
         #[unsafe(method(filesDropped:))]
@@ -746,6 +759,7 @@ impl ProjectWindow {
             history: RefCell::new(None),
             repo: RefCell::new(None),
             expanded: RefCell::new(HashSet::new()),
+            sprung: RefCell::new(Vec::new()),
             selected_path: RefCell::new(None),
             selection: RefCell::new(Vec::new()),
             anchor: RefCell::new(None),

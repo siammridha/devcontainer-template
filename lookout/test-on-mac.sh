@@ -1113,6 +1113,20 @@ drop_reset() {
 	mkdir -p "$FIX/files-test/box" || return 1
 	for _f in a.txt b.txt box/inner.txt; do echo "$_f" >"$FIX/files-test/$_f"; done
 }
+# The system's spring-loading delay in seconds; unset means 0.5.
+spring_delay() {
+	defaults read -g com.apple.springing.delay 2>/dev/null || echo 0.5
+}
+# Unset means on.
+spring_off() {
+	[ "$(defaults read -g com.apple.springing.enabled 2>/dev/null)" = 0 ]
+}
+# Prints the middle of the Files list's bottom edge.
+files_bottom_edge() {
+	read_rect "$(lk_rect "$FW" AXScrollArea "scroll area" | awk '{ printf "%d %d %d %d\n", $1, $2, $3, $4 }')"
+	says "list" "$RX $RY $RW $RH"
+	[ "$RH" -gt 0 ] && echo "$((RX + RW / 2)) $((RY + RH - 4))"
+}
 # Prints each item in files-test/box with its content, joined by |.
 box_state() {
 	for _f in "$FIX/files-test/box/"*; do printf '%s=%s|' "${_f##*/}" "$(cat "$_f" 2>/dev/null)"; done
@@ -1515,6 +1529,18 @@ drag_to() {
 		for (let t = 0; t < ${6:-0} * 10; t++) { ev(6, $3, $4); delay(0.1); }
 		if ($_space) { for (const down of [true, false]) { post(\$.CGEventCreateKeyboardEvent(null, 49, down)); delay(0.05); } delay(0.2); }
 		ev(2, $3, $4); delay(0.2);" >/dev/null 2>>"$RESULTS"
+}
+# Drags from $1 $2 to $3 $4, presses Space there when $6 is space, holds $5 s, then drops at once on $7 $8.
+drag_via() {
+	_space=false
+	[ "$6" = space ] && _space=true
+	osascript -l JavaScript -e "ObjC.import('CoreGraphics');
+		const ev = (t, x, y) => { const e = \$.CGEventCreateMouseEvent(null, t, \$.CGPointMake(x, y), 0); \$.CGEventSetIntegerValueField(e, 1, 1); \$.CGEventPost(0, e); };
+		ev(5, $1, $2); delay(0.2); ev(1, $1, $2); delay(0.1);
+		for (let i = 1; i <= 10; i++) { ev(6, $1 + ($3 - $1) * i / 10, $2 + ($4 - $2) * i / 10); delay(0.03); }
+		if ($_space) { for (const down of [true, false]) { \$.CGEventPost(0, \$.CGEventCreateKeyboardEvent(null, 49, down)); delay(0.05); } }
+		for (let t = 0; t < $5 * 10; t++) { ev(6, $3, $4); delay(0.1); }
+		ev(6, $7, $8); delay(0.05); ev(2, $7, $8); delay(0.2);" >/dev/null 2>>"$RESULTS"
 }
 # A failed try can leave the button down, which would turn the next click into a drag.
 release_mouse() {
@@ -1954,7 +1980,29 @@ case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host) ;; *)
 			skip "Stop on the drop clash" "the name-clash sheet on dropping a.txt onto box"
 		fi
 		# Rows that come in during a drag wait for it to end, so the drop still lands on box.
-		check "a new files-test/a-new/c.txt during a held drag onto box changes the Changes badge while the drag is held, a.txt still drops into box, and the a-new row shows after" 'held=1 dpid=; drop_reset && files_test_at open && from=$(files_row_at file.files-test/a.txt) && to=$(files_row_at folder.files-test/box) && badge=$(changes_badge) && says "Changes badge before" "${badge:-none}" && lk_front "$FW" && { drag_to $from $to - 8 & dpid=$!; } && wait_until 5 "the drag to hold over box" "pointer_held_at $to" && mkdir "$FIX/files-test/a-new" && echo c.txt >"$FIX/files-test/a-new/c.txt" && wait_until 6 "the Changes badge to change" "[ \"\$(changes_badge)\" != \"\$badge\" ]" && says "Changes badge during the drag" "$(changes_badge)" && pointer_held_at $to && held=0; says "drag still held after the badge changed" "$([ $held = 0 ] && echo yes || echo no)"; [ -z "$dpid" ] || wait_until 12 "the drag to finish" "! kill -0 $dpid 2>/dev/null" || { kill $dpid 2>/dev/null; release_mouse; }; [ $held = 0 ] && wait_until 5 "a.txt to move into box" "[ -f \"\$FIX/files-test/box/a.txt\" ] && [ ! -e \"\$FIX/files-test/a.txt\" ]" && files_row_shows folder.files-test/a-new; ok=$?; rm -rf "$FIX/files-test/a-new"; [ $ok = 0 ]'
+		# The 8 s hold springs box open first (when spring-loading is on), so the git change comes after the spring and must wait.
+		check "a new files-test/a-new/c.txt during a held drag onto box changes the Changes badge while the drag is held, the a-new row waits, a.txt still drops into box, and the a-new row shows after" 'held=1 dpid=; drop_reset && files_test_at open && from=$(files_row_at file.files-test/a.txt) && to=$(files_row_at folder.files-test/box) && badge=$(changes_badge) && says "Changes badge before" "${badge:-none}" && lk_front "$FW" && { drag_to $from $to - 8 & dpid=$!; } && wait_until 5 "the drag to hold over box" "pointer_held_at $to" && { spring_off || files_row_shows file.files-test/box/inner.txt 3; } && mkdir "$FIX/files-test/a-new" && echo c.txt >"$FIX/files-test/a-new/c.txt" && wait_until 6 "the Changes badge to change" "[ \"\$(changes_badge)\" != \"\$badge\" ]" && says "Changes badge during the drag" "$(changes_badge)" && [ -z "$(lk_find "$FW" AXButton files.folder.files-test/a-new)" ] && pointer_held_at $to && held=0; says "drag still held after the badge changed" "$([ $held = 0 ] && echo yes || echo no)"; [ -z "$dpid" ] || wait_until 12 "the drag to finish" "! kill -0 $dpid 2>/dev/null" || { kill $dpid 2>/dev/null; release_mouse; }; [ $held = 0 ] && wait_until 5 "a.txt to move into box" "[ -f \"\$FIX/files-test/box/a.txt\" ] && [ ! -e \"\$FIX/files-test/a.txt\" ]" && files_row_shows folder.files-test/a-new; ok=$?; rm -rf "$FIX/files-test/a-new"; [ $ok = 0 ]'
+		spring_at=$(spring_delay)
+		spring_hold=$(awk -v d="$spring_at" 'BEGIN { print d + 0.5 }')
+		spring_wait=$(awk -v d="$spring_at" 'BEGIN { w = int(d + 0.5); if (w < d + 0.5) w++; print w }')
+		if spring_off; then
+			skip "the spring-loading checks" "spring-loading is off in System Settings"
+		else
+			if check "holding a drag of a.txt over the closed box for the delay plus 0.5 s shows box/inner.txt" 'spring_pid=; drop_reset && files_test_at open && from=$(files_row_at file.files-test/a.txt) && box=$(files_row_at folder.files-test/box) && top=$(files_row_at folder.files-test) && says "spring-loading delay" "$spring_at s" && lk_front "$FW" && { drag_via $from $box $((spring_wait + 4)) - $top & spring_pid=$!; } && wait_until 5 "the drag to hold over box" "pointer_held_at $box" && files_row_shows file.files-test/box/inner.txt "$spring_wait" && pointer_held_at $box; ok=$?; [ $ok = 0 ] || { [ -z "$spring_pid" ] || kill "$spring_pid" 2>/dev/null; release_mouse; }; [ $ok = 0 ]'; then
+				check "releasing the drag on files-test closes box again" 'if wait_until 12 "the drag to finish" "! kill -0 $spring_pid 2>/dev/null"; then files_row_gone file.files-test/box/inner.txt && [ -f "$FIX/files-test/a.txt" ]; else kill "$spring_pid" 2>/dev/null; release_mouse; false; fi'
+				check "dropping a.txt into the sprung box leaves box open" 'drop_reset && files_test_at open && from=$(files_row_at file.files-test/a.txt) && to=$(files_row_at folder.files-test/box) && lk_front "$FW" && drag_to $from $to - "$spring_hold" && wait_until 5 "a.txt to move into box" "[ -f \"\$FIX/files-test/box/a.txt\" ] && [ ! -e \"\$FIX/files-test/a.txt\" ]" && files_row_shows file.files-test/box/inner.txt'
+			else
+				skip "box closing after the drag, and the drop into a sprung box" "box opening under a held drag"
+			fi
+			# Dropped on the row under box: box/inner.txt if Space opened box, many if not.
+			if awk -v d="$spring_at" 'BEGIN { exit !(d >= 0.4) }'; then
+				check "pressing Space while over box opens it at once" 'drop_reset && rm -f "$FIX/files-test/many/a.txt" && files_test_at open && says "row under box" "$(files_rows | grep -A1 -xF files-test/box | tail -1)" && [ "$(files_rows | grep -A1 -xF files-test/box | tail -1)" = files-test/many ] && from=$(files_row_at file.files-test/a.txt) && box=$(files_row_at folder.files-test/box) && under=$(files_row_at folder.files-test/many) && lk_front "$FW" && drag_via $from $box 0.1 space $under && wait_until 5 "a.txt to leave files-test" "[ ! -e \"\$FIX/files-test/a.txt\" ]" && says "a.txt in box; in many" "$([ -f "$FIX/files-test/box/a.txt" ] && echo yes || echo no); $([ -f "$FIX/files-test/many/a.txt" ] && echo yes || echo no)" && [ -f "$FIX/files-test/box/a.txt" ]; ok=$?; rm -f "$FIX/files-test/many/a.txt"; [ $ok = 0 ]'
+			else
+				skip "Space opening box at once" "a spring-loading delay of at least 0.4 s, to tell Space from the delay"
+			fi
+		fi
+		# The drop at the edge moves box into many, so box is put back after.
+		check "holding a drag of box at the list's bottom edge for 2 s, with many open, shows many/f60.txt" 'drop_reset && rm -rf "$FIX/files-test/many/box" && files_test_at open && files_click folder.files-test/many && files_row_shows file.files-test/many/f01.txt && { [ -z "$(lk_find "$FW" AXButton files.file.files-test/many/f60.txt)" ] || { says "many/f60.txt" "on screen before the drag"; false; }; } && from=$(files_row_at folder.files-test/box) && edge=$(files_bottom_edge) && lk_front "$FW" && drag_to $from $edge - 2 && files_row_shows file.files-test/many/f60.txt 2; ok=$?; rm -rf "$FIX/files-test/many/box"; drop_reset; [ $ok = 0 ]'
 		if check "a Finder window at files-finder shows from-finder.txt" 'finder_close && rm -rf "$FINDER_DIR" && mkdir -p "$FINDER_DIR" && echo from-finder.txt >"$FINDER_DIR/from-finder.txt" && finder_open "$FINDER_DIR" && wait_until 5 "from-finder.txt in the Finder window" "finder_item_at from-finder.txt | grep -q ."'; then
 			check "dragging from-finder.txt from Finder onto box moves it out of files-finder" 'drop_reset && { [ -f "$FINDER_DIR/from-finder.txt" ] || echo from-finder.txt >"$FINDER_DIR/from-finder.txt"; } && files_test_at open && to=$(files_row_at folder.files-test/box) && finder_front && from=$(finder_item_at from-finder.txt) && says "from-finder.txt in Finder at" "${from:-none}" && [ -n "$from" ] && outside "$(win_rect "$FW")" $from && outside "$(finder_rect)" $to && drag_to $from $to - 1 && wait_until 5 "from-finder.txt to move into box" "[ -f \"\$FIX/files-test/box/from-finder.txt\" ] && [ ! -e \"\$FINDER_DIR/from-finder.txt\" ]"'
 			check "the same Finder drag with ⌥ copies from-finder.txt into box, and it stays in files-finder" 'drop_reset && { [ -f "$FINDER_DIR/from-finder.txt" ] || echo from-finder.txt >"$FINDER_DIR/from-finder.txt"; } && files_test_at open && to=$(files_row_at folder.files-test/box) && finder_front && from=$(finder_item_at from-finder.txt) && says "from-finder.txt in Finder at" "${from:-none}" && [ -n "$from" ] && outside "$(win_rect "$FW")" $from && outside "$(finder_rect)" $to && drag_to $from $to option 1 && wait_until 5 "box/from-finder.txt on disk" "[ -f \"\$FIX/files-test/box/from-finder.txt\" ]" && [ -f "$FINDER_DIR/from-finder.txt" ]'
