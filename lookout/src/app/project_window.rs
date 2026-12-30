@@ -65,7 +65,7 @@ use super::style::{
     Icon, Kind, Panel, RED, StatusDot, WIN, add, at_most, eq, fill, fill_width, glass, height_of,
     hex, icon_image, line, panel, pressed_row, shrinks, size, slide, status_dot, symbol_view, text,
 };
-use super::toast::{Toaster, Tone};
+use super::toast::{Log, Toaster, Tone};
 use super::toolbar::{Bar, Look, TaskLook, TaskStatus};
 use super::watch::Watcher;
 use super::{
@@ -1275,7 +1275,21 @@ impl ProjectWindow {
                         &out.stderr
                     };
                     let detail = last_lines(text, ERROR_LINES);
-                    ivars.toaster.finish(key, Tone::Error, failed, &detail);
+                    if matches!(doing, "starting…" | "restarting…") {
+                        let full = if out.stderr.trim().is_empty() {
+                            out.stdout
+                        } else {
+                            format!("{}\n{}", out.stdout, out.stderr)
+                        };
+                        let log = Log {
+                            project: ivars.project.path.clone(),
+                            name: ivars.project.name(),
+                            text: full,
+                        };
+                        ivars.toaster.finish_with_log(key, failed, &detail, log);
+                    } else {
+                        ivars.toaster.finish(key, Tone::Error, failed, &detail);
+                    }
                 }
                 this.refresh(true);
             },

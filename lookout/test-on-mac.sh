@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run on the Mac: lookout/test-on-mac.sh, or lookout/test-on-mac.sh m3 (or files, menus, m4, m5, m6, m6-budget, memory or host) for only those checks. Each run first builds the app in the Tart VM with vm-build.sh, when an app file changed since the last build.
+# Run on the Mac: lookout/test-on-mac.sh, or lookout/test-on-mac.sh m3 (or files, menus, log, m4, m5, m6, m6-budget, memory or host) for only those checks. Each run first builds the app in the Tart VM with vm-build.sh, when an app file changed since the last build.
 # It runs in a loop: it pauses on each FAIL until Claude writes build/continue, build/retry, build/rewind or build/verdict, and after each run it waits for Claude's verdict in build/verdict (rerun or done).
 # The verdict stop, or Ctrl-C, ends it with Lookout and its windows left open; starting it again goes on from the step it was on, saved in build/progress.
 # lookout/test-on-mac.sh skip runs no tests: each time Claude writes build in build/verdict it quits Lookout, builds the app and opens the new build; done in build/verdict, or Ctrl-C, ends it.
@@ -156,6 +156,7 @@ TMP6="$HERE/build/m6-tmp"
 TRACE="$TMP6/git-trace.log"
 BIG="$HERE/build/lookout-5000"
 PORTP="$HERE/build/lookout-port"
+BADIMG="$HERE/build/lookout-badimg"
 RESUME_AT=${LOOKOUT_RESUME:-}
 [ -n "$RESUME_AT" ] || : >"$RESULTS"
 # Errors from the shell itself would only show on your terminal, so they go to the results too.
@@ -606,6 +607,44 @@ make_portp() {
 	git -C "$PORTP" init -q -b lookout-test &&
 		git -C "$PORTP" add -A &&
 		tgit -C "$PORTP" commit -qm "port test"
+}
+make_badimg() {
+	rm -rf "$BADIMG"
+	mkdir -p "$BADIMG/.devcontainer" || return 1
+	printf '{ "image": "lookout-test-missing-image:none" }\n' >"$BADIMG/.devcontainer/devcontainer.json"
+	git -C "$BADIMG" init -q -b lookout-test &&
+		git -C "$BADIMG" add -A &&
+		tgit -C "$BADIMG" commit -qm "missing image test"
+}
+START_FAILED="Couldn't start the container"
+start_fails() {
+	_sf=$1
+	wait_until 10 "the container state" 's=$(container_status "$_sf"); [ -n "$s" ] && [ "$s" != reading ]' || return 1
+	if [ -z "$(lk_find "$1" AXGroup "$START_FAILED")" ] && [ "$(container_status "$1")" != starting ]; then
+		lk_press "$1" Start || return 1
+	fi
+	# Pulling the missing image can take a while; a running container ends the wait at once, since then the start did not fail.
+	wait_until 60 "the $START_FAILED toast" '[ -n "$(lk_find "$_sf" AXGroup "$START_FAILED")" ] || [ "$(container_status "$_sf")" = running ]'
+	says "container status" "$(container_status "$1")"
+	[ -n "$(lk_find "$1" AXGroup "$START_FAILED")" ] && hold_toast "$1" "$START_FAILED"
+}
+# The 6 s hide timer stops only when the pointer moves into the toast, so it comes in from the left.
+hold_toast() {
+	lk_front "$1"
+	read_rect "$(lk_rect "$1" AXGroup "$2" | awk '{ printf "%d %d %d %d\n", $1, $2, $3, $4 }')"
+	says "\"$2\" toast at" "$RX $RY $RW $RH"
+	[ "$RW" -gt 0 ] || return 1
+	move_to $((RX - 40)) $((RY + RH / 2)) && move_to $((RX + RW / 2)) $((RY + RH / 2))
+}
+# An earlier toast would pass for the new one; with the pointer off it, it hides by itself if the press closed another toast.
+toast_closed() {
+	_tc=$1 _tt=$2
+	if [ -n "$(lk_find "$1" AXGroup "$2")" ]; then
+		read_rect "$(lk_rect "$1" AXGroup "$2" | awk '{ printf "%d %d %d %d\n", $1, $2, $3, $4 }')"
+		[ "$RW" -gt 0 ] && move_to $((RX - 40)) $((RY + RH / 2))
+		ax press "$1" AXButton toast.close >/dev/null
+	fi
+	wait_until 10 "the \"$2\" toast to close" '[ -z "$(lk_find "$_tc" AXGroup "$_tt")" ]'
 }
 make_big() {
 	rm -rf "$BIG"
@@ -2012,7 +2051,7 @@ m4_memory_and_idle() {
 	check "no git child process is left" '[ -z "$(git_children "$pid")" ]'
 }
 
-case "$ONLY" in m4 | m5 | m6 | m6-budget | memory | host | files | menus) ;; *)
+case "$ONLY" in m4 | m5 | m6 | m6-budget | memory | host | files | menus | log) ;; *)
 	echo "== M3 Changes and Files"
 	check "Changes says No changes / Working tree matches HEAD." 'lk_press "$FW" rail.changes AXRadioButton && { wait_has "$FW" "No changes" 15 || { says "git status" "$(git -C "$FIX" status --porcelain | paste -sd "|" -)"; false; }; } && lk_has "$FW" "Working tree matches HEAD."'
 	check "Changes shows mount/marker as modified, with its added count (made from the container while Lookout was behind)" 'back_to_terminal; [ -e "$FIX/m3-new.ts" ] || devcontainer exec --workspace-folder "$FIX" sh -c "printf \"one\\ntwo\\nthree\\n\" >m3-new.ts && echo changed >>mount/marker && mkdir -p m3-ignored && printf \"*\\n\" >m3-ignored/.gitignore && echo x >m3-ignored/out.bin" >/dev/null; lk_front "$FW"; says "Changes selected" "$(lk_value "$FW" AXRadioButton rail.changes)"; lk_press "$FW" rail.changes AXRadioButton; marker_add=$(git -C "$FIX" diff --numstat -- mount/marker | cut -f1); keep marker_add; says added "+$marker_add"; change_is mount/marker modified 15 && row_has "$FW" marker "+$marker_add"'
@@ -2057,7 +2096,7 @@ case "$ONLY" in m4 | m5 | m6 | m6-budget | memory | host | files | menus) ;; *)
 	;;
 esac
 
-case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host | menus) ;; *)
+case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host | menus | log) ;; *)
 	echo "== Files drag and keys"
 	if check "files-test is made and shows in Files" 'lk_press "$FW" rail.files AXRadioButton && make_files_test && files_row_shows folder.files-test 15'; then
 		check "↓ with nothing selected selects the first row" 'files_none && first=$(files_rows | head -1) && says "first row" "$first" && lk -e "key code 125" >/dev/null && files_selected_is "$first"'
@@ -2244,7 +2283,7 @@ case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host | menus) ;; *)
 	;;
 esac
 
-case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host | files) ;; *)
+case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host | files | log) ;; *)
 	echo "== Right-click menus"
 	if check "menus-test is made and shows open in Files" 'lk_press "$FW" rail.files AXRadioButton && make_menus_test && files_row_shows folder.menus-test 15 && menus_test_open'; then
 		check "a file's menu shows the file items" 'menu_shows files.file.menus-test/a.txt "$MENU_FILE"'
@@ -2339,7 +2378,45 @@ case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host | files) ;; *)
 	;;
 esac
 
-case "$ONLY" in m3 | m5 | m6 | m6-budget | host | files | menus) ;; *)
+case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host | files | menus) ;; *)
+	echo "== Container log"
+	BIW="Lookout — lookout-badimg"
+	CLW="Container log — lookout-badimg"
+	if check "the lookout-badimg project is made" 'make_badimg' &&
+		check "the lookout-badimg window opened" '{ lk_windows | grep -qxF "$BIW" || lk_open_project "$BADIMG"; } && lk_wait "$BIW"'; then
+		if check "Start shows a toast labelled Couldn't start the container" 'start_fails "$BIW"' 90; then
+			if check "the toast has toast.log and no toast.more" 'start_fails "$BIW" && { tl=$(lk_find "$BIW" AXButton toast.log); tm=$(lk_find "$BIW" AXButton toast.more); says "toast.log, toast.more" "${tl:-none}, ${tm:-none}"; [ -n "$tl" ] && [ -z "$tm" ]; }' 90; then
+				if check "pressing toast.log opened Container log — lookout-badimg" '{ lk_windows | grep -qxF "$CLW" || { start_fails "$BIW" && lk_press "$BIW" toast.log; }; } && lk_wait "$CLW" 10' 90; then
+					if check "the Container log text holds lookout-test-missing-image" 't=$(lk_value "$CLW" AXTextArea "Container log"); says "log length, its end" "${#t}, $(printf %s "$t" | tail -c 200)"; case $t in *lookout-test-missing-image*) ;; *) false ;; esac'; then
+						check "the Container log shows error lines in red and the rest in ink" 'r=$(lk_rect "$CLW" AXScrollArea "scroll area"); got=$(look_at glyph "$r" ff453a f2f2f7); says "red, ink" "${got:-none} at ${r:-none}, hues $(look_at hues "$r")"; [ "$got" = "1 1" ]'
+						if check "a second failed Start, then Show log, leaves one log window, in front" 'toast_closed "$BIW" "$START_FAILED" && start_fails "$BIW" && lk_front "$BIW" && wait_until 5 "the lookout-badimg window in front" "[ \"\$(front_window)\" = \"\$BIW\" ]" && lk_press "$BIW" toast.log && { wait_until 5 "the log window in front" "[ \"\$(front_window)\" = \"\$CLW\" ]"; n=$(lk_windows | grep -cxF "$CLW"); says "log windows, front window" "$n, $(front_window)"; [ "$n" = 1 ] && [ "$(front_window)" = "$CLW" ]; }' 90; then
+							check "closing the log window took it off the window list" 'lk_close_wait "$CLW"'
+						else
+							skip "closing the log window" "a second Show log leaving one log window in front"
+						fi
+					else
+						skip "the red error lines, a second failed Start and closing the log window" "the log text holding lookout-test-missing-image"
+					fi
+				else
+					skip "the log text, the red error lines, a second failed Start and closing the log window" "toast.log opening the log window"
+				fi
+			else
+				skip "Show log, the log text, the red error lines, a second failed Start and closing the log window" "the toast having toast.log and no toast.more"
+			fi
+		else
+			skip "the toast's buttons, Show log, the log text, the red error lines, a second failed Start and closing the log window" "Start showing the Couldn't start the container toast"
+		fi
+		check "the lookout-badimg windows closed" 'for w in "$CLW" "$BIW"; do lk_windows | grep -qxF "$w" && lk_close "$w"; done; wait_until 5 "the windows to close" "! lk_windows | grep -qxF -e \"\$CLW\" -e \"\$BIW\""'
+	else
+		skip "the container log checks" "the lookout-badimg project and its window"
+	fi
+	check "the Projects window opened to remove lookout-badimg" '{ lk_windows | grep -qx Projects || { lk_front "$FW"; lk_menu File "Projects…" || { says "front window, File menu" "$(front_window), $(lk_menu_items File | paste -sd ";" -)"; false; }; }; } && lk_wait Projects' &&
+		check "removed lookout-badimg from the Projects window" 'remove_project lookout-badimg'
+	check "the lookout-badimg folder is removed" 'rm -rf "$BADIMG"; [ ! -e "$BADIMG" ]'
+	;;
+esac
+
+case "$ONLY" in m3 | m5 | m6 | m6-budget | host | files | menus | log) ;; *)
 	echo "== M4 File and diff windows"
 	check "the M4 test changes are made" '[ -e "$FIX/m4-new.rs" ] || devcontainer exec --workspace-folder "$FIX" sh -c "printf \"fn main() {\n    // hi\n    let n = 3;\n}\n\" >m4-new.rs && echo changed >>mount/marker" >/dev/null; [ -e "$FIX/.devcontainer/devcontainer-lock.json.m4" ] || mv "$FIX/.devcontainer/devcontainer-lock.json" "$FIX/.devcontainer/devcontainer-lock.json.m4"; [ -e "$FIX/m4-new.rs" ] && [ -e "$FIX/.devcontainer/devcontainer-lock.json.m4" ]'
 	MW="marker — fixture"
