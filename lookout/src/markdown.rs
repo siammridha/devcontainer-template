@@ -51,6 +51,8 @@ pub enum Block {
 }
 
 pub fn blocks(text: &str) -> Vec<Block> {
+    // NSTextView takes a stray `\r` as a paragraph break.
+    let text = &text.replace("\r\n", "\n");
     let mut parser = Parser::new();
     if parser
         .set_language(&tree_sitter_md::LANGUAGE.into())
@@ -826,6 +828,19 @@ mod tests {
     fn empty_file_is_empty() {
         assert!(blocks("").is_empty());
         assert!(blocks("\n\n  \n").is_empty());
+    }
+
+    #[test]
+    fn crlf_is_normalized() {
+        assert_eq!(plain(&para("a\r\nb")), "a b");
+        assert_eq!(
+            blocks("```\r\nx\r\ny\r\n```"),
+            vec![Block::Code {
+                lang: None,
+                text: "x\ny".into(),
+                quote: 0,
+            }]
+        );
     }
 
     #[test]
