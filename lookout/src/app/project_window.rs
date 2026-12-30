@@ -414,8 +414,8 @@ define_class!(
         }
 
         #[unsafe(method(filesDraggedToTrash:))]
-        fn files_dragged_to_trash(&self, _list: &FileList) {
-            self.dragged_to_trash();
+        fn files_dragged_to_trash(&self, list: &FileList) {
+            self.dragged_to_trash(list.take_dragged());
         }
 
         // Trashing has already read git.

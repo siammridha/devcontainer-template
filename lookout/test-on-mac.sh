@@ -1855,7 +1855,16 @@ case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host) ;; *)
 				else
 					skip "⌥⌘V moving a Finder file" "from-finder.txt copied in Finder and pasted on box"
 				fi
-				check "dragging the unselected files-test/README.md to the Finder window copies it into files-finder and selects it" 'rm -f "$FINDER_DIR/README.md"; { [ -f "$FIX/files-test/README.md" ] || echo README.md >"$FIX/files-test/README.md"; } && files_test_at open && files_row_shows file.files-test/README.md && from=$(lk_find "$FW" AXButton files.file.files-test/README.md | head -1) && says "README.md row at" "${from:-none}" && [ -n "$from" ] && to=$(finder_drop_point) && lk_front "$FW" && drag_to $from $to - 1 && wait_until 5 "files-finder/README.md on disk" "[ -f \"\$FINDER_DIR/README.md\" ]" && says "files-test/README.md still in files-test" "$([ -f "$FIX/files-test/README.md" ] && echo yes || echo no)" && files_selected_is files-test/README.md'
+				if check "dragging the unselected files-test/README.md to the Finder window puts it in files-finder" 'rm -f "$FINDER_DIR/README.md"; { [ -f "$FIX/files-test/README.md" ] || echo README.md >"$FIX/files-test/README.md"; } && files_test_at open && files_row_shows file.files-test/README.md && from=$(lk_find "$FW" AXButton files.file.files-test/README.md | head -1) && says "README.md row at" "${from:-none}" && [ -n "$from" ] && to=$(finder_drop_point) && lk_front "$FW" && drag_to $from $to - 1 && wait_until 5 "files-finder/README.md on disk" "[ -f \"\$FINDER_DIR/README.md\" ]" && says "files-test/README.md still in files-test" "$([ -f "$FIX/files-test/README.md" ] && echo yes || echo no)"'; then
+					# Finder moves on the same volume, and a moved row is gone, so its selection can't be read.
+					if [ -f "$FIX/files-test/README.md" ]; then
+						check "the dragged files-test/README.md is selected" 'files_selected_is files-test/README.md'
+					else
+						skip "the dragged files-test/README.md being selected" "files-test/README.md to stay in files-test"
+					fi
+				else
+					skip "the dragged files-test/README.md being selected" "README.md dragged into files-finder"
+				fi
 			else
 				skip "⌘V in Finder, Finder files copied and moved into Lookout, and README.md dragged to Finder" "a Finder window at build/files-finder"
 			fi

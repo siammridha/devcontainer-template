@@ -270,11 +270,8 @@ impl ProjectWindow {
         self.quick_look_follow();
     }
 
-    pub(super) fn dragged_to_trash(&self) {
-        let Some(list) = self.ivars().file_list.borrow().clone() else {
-            return;
-        };
-        self.trash_items(&tree::outermost(&list.take_dragged()));
+    pub(super) fn dragged_to_trash(&self, dragged: Vec<String>) {
+        self.trash_items(&tree::outermost(&dragged));
     }
 
     pub(super) fn drag_ended(&self) {
