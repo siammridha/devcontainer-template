@@ -7,6 +7,7 @@ use objc2_quick_look_ui::QLPreviewPanel;
 use lookout::file_nav::{self, Key, Left, Sel};
 use lookout::tree::{FileRow, Kind};
 
+use super::file_list;
 use super::file_window::View;
 use super::project_window::{ProjectWindow, list_dir};
 
@@ -99,15 +100,15 @@ impl ProjectWindow {
                 );
                 super::hidden_changed();
             }
-            Key::QuickLook => {
-                if let Some(panel) = unsafe { QLPreviewPanel::sharedPreviewPanel(self.mtm()) } {
-                    if panel.isVisible() {
-                        panel.orderOut(None);
-                    } else {
+            Key::QuickLook => match file_list::quick_look_shown(self.mtm()) {
+                Some(panel) => panel.orderOut(None),
+                None if !selection.is_empty() => {
+                    if let Some(panel) = unsafe { QLPreviewPanel::sharedPreviewPanel(self.mtm()) } {
                         panel.makeKeyAndOrderFront(None);
                     }
                 }
-            }
+                None => {}
+            },
         }
         self.show_selected_view();
         self.quick_look_follow();
@@ -132,13 +133,12 @@ impl ProjectWindow {
     }
 
     pub(super) fn quick_look_follow(&self) {
-        let mtm = self.mtm();
-        if !unsafe { QLPreviewPanel::sharedPreviewPanelExists(mtm) } {
+        let Some(panel) = file_list::quick_look_shown(self.mtm()) else {
             return;
-        }
-        if let Some(panel) = unsafe { QLPreviewPanel::sharedPreviewPanel(mtm) }
-            && panel.isVisible()
-        {
+        };
+        if self.ivars().selection.borrow().is_empty() {
+            panel.orderOut(None);
+        } else {
             unsafe { panel.reloadData() };
         }
     }

@@ -616,6 +616,37 @@ define_class!(
     }
 );
 
+// The panel does not retain its data source or delegate, so it must let go before this list is freed.
+impl Drop for FileList {
+    fn drop(&mut self) {
+        let mtm = self.mtm();
+        if !unsafe { QLPreviewPanel::sharedPreviewPanelExists(mtm) } {
+            return;
+        }
+        let Some(panel) = (unsafe { QLPreviewPanel::sharedPreviewPanel(mtm) }) else {
+            return;
+        };
+        // Raw pointers: retaining an object while it is being freed is not allowed.
+        let source: *mut AnyObject = unsafe { msg_send![&*panel, dataSource] };
+        let delegate: *mut AnyObject = unsafe { msg_send![&*panel, delegate] };
+        let this = (self as *const Self).cast::<AnyObject>();
+        if std::ptr::eq(source, this) || std::ptr::eq(delegate, this) {
+            unsafe {
+                panel.setDataSource(None);
+                panel.setDelegate(None);
+            }
+            panel.orderOut(None);
+        }
+    }
+}
+
+pub fn quick_look_shown(mtm: MainThreadMarker) -> Option<Retained<QLPreviewPanel>> {
+    if !unsafe { QLPreviewPanel::sharedPreviewPanelExists(mtm) } {
+        return None;
+    }
+    unsafe { QLPreviewPanel::sharedPreviewPanel(mtm) }.filter(|panel| panel.isVisible())
+}
+
 impl FileList {
     pub fn row(&self, index: isize) -> Option<FileRow> {
         let index = usize::try_from(index).ok()?;
