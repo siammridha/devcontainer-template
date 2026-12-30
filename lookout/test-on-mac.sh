@@ -1234,7 +1234,7 @@ menu_press() {
 }
 # Prints the centre of the app $1, or "$1 (default)", in the open Open With submenu, whose items are not at the menu's x $2.
 open_with_item() {
-	lk_popup | awk -F'\t' -v a="$1" -v x="$2" '($1 == a || $1 == a " (default)") && $2 != x && $3 > 0 && $4 > 0 { print int($2 + $4 / 2), int($3 + $5 / 2); exit }'
+	lk_popup | awk -F'\t' -v a="$1" -v x="$2" '($1 == a || $1 == a " (default)") && $2 != x && $4 > 0 && $5 > 0 { print int($2 + $4 / 2), int($3 + $5 / 2); exit }'
 }
 # Points at Open With in the open menu, then clicks the app $1 in its submenu.
 open_with_click() {
@@ -2252,7 +2252,7 @@ case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host | files) ;; *)
 		check "a folder's menu shows the folder items" 'menu_shows files.folder.menus-test/box "$MENU_FOLDER"'
 		check "the empty part of the list shows its own menu" 'menu_shows AXTable "$MENU_EMPTY"'
 		check "a.txt and b.txt selected show the many-items menu" 'menus_test_open && files_down_to menus-test/a.txt && lk -e "key code 125 using shift down" >/dev/null && files_selected_is "menus-test/a.txt menus-test/b.txt" && menu_shows files.file.menus-test/a.txt "$MENU_MANY"'
-		check "Copy Path put the full path of a.txt on the pasteboard" 'printf x | pbcopy && menu_press files.file.menus-test/a.txt "Copy Path" && pasteboard_text_is "$MT/a.txt"'
+		check "Copy Path put the full path of a.txt on the pasteboard" 'menus_test_open && files_down_to menus-test/a.txt && printf x | pbcopy && menu_press files.file.menus-test/a.txt "Copy Path" && pasteboard_text_is "$MT/a.txt"'
 		check "Copy Relative Path put menus-test/a.txt on the pasteboard" 'printf x | pbcopy && menu_press files.file.menus-test/a.txt "Copy Relative Path" && pasteboard_text_is menus-test/a.txt'
 		if check "Show in Finder brought Finder to the front at menus-test with a.txt selected" 'finder_close "$MT" && menu_press files.file.menus-test/a.txt "Show in Finder" && wait_until 10 "Finder in front at menus-test" "finder_in_front \"\$MT\"" && wait_until 5 "a.txt selected in Finder" "[ \"\$(finder_selection)\" = \"\$MT/a.txt\" ]" || { says "Finder selection" "$(finder_selection | paste -sd "|" -)"; false; }'; then
 			check "the menus-test Finder window closed" 'finder_close "$MT" && lk_front "$FW"'
@@ -2304,7 +2304,7 @@ case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host | files) ;; *)
 	if check "Changes shows samples/page.html as modified, with +1" 'lk_press "$FW" rail.changes AXRadioButton && git -C "$FIX" checkout -q HEAD -- samples/page.html && echo "<!-- menus 1 -->" >>"$FIX/samples/page.html" && change_is samples/page.html modified 15 && wait_row "$FW" page.html +1 10'; then
 		check "its menu shows the change items with Stage Changes" 'menu_shows changes.file.samples/page.html "$(menu_change "Stage Changes")"'
 		check "Open File (HEAD) opened page.html — HEAD" '{ lk_windows | grep -qxF "page.html — HEAD" || menu_press changes.file.samples/page.html "Open File (HEAD)"; } && lk_wait "page.html — HEAD" 10 && lk_close_wait "page.html — HEAD"'
-		if check "Stage Changes staged page.html" 'menu_press changes.file.samples/page.html "Stage Changes" && porcelain_is samples/page.html "M  samples/page.html"'; then
+		if check "Stage Changes staged page.html" '{ git -C "$FIX" diff --quiet -- samples/page.html || menu_press changes.file.samples/page.html "Stage Changes"; } && porcelain_is samples/page.html "M  samples/page.html"'; then
 			if check "with one more line unstaged, the menu shows Stage Changes and Unstage Changes" '{ grep -qxF "<!-- menus 2 -->" "$FIX/samples/page.html" || echo "<!-- menus 2 -->" >>"$FIX/samples/page.html"; } && porcelain_is samples/page.html "MM samples/page.html" && wait_row "$FW" page.html +2 10 && menu_shows changes.file.samples/page.html "$(menu_change "Stage Changes,Unstage Changes")"'; then
 				check "Unstage Changes unstaged page.html" 'menu_press changes.file.samples/page.html "Unstage Changes" && porcelain_is samples/page.html " M samples/page.html"'
 			else
@@ -2331,7 +2331,7 @@ case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host | files) ;; *)
 		skip "Discard Changes… on an untracked file" "menus-new.txt untracked in Changes"
 	fi
 	if check "Changes shows menus-ignore.txt as untracked" 'git -C "$FIX" checkout -q HEAD -- .gitignore && echo ignore >"$FIX/menus-ignore.txt" && change_is menus-ignore.txt untracked 15'; then
-		check "Add to .gitignore added /menus-ignore.txt, so git no longer lists the file" 'menu_press changes.file.menus-ignore.txt "Add to .gitignore" && porcelain_is menus-ignore.txt "" && porcelain_is .gitignore " M .gitignore" && last=$(tail -n 1 "$FIX/.gitignore") && says ".gitignore last line" "$last" && [ "$last" = /menus-ignore.txt ]'
+		check "Add to .gitignore added /menus-ignore.txt, so git no longer lists the file" '{ grep -qxF /menus-ignore.txt "$FIX/.gitignore" || menu_press changes.file.menus-ignore.txt "Add to .gitignore"; } && porcelain_is menus-ignore.txt "" && porcelain_is .gitignore " M .gitignore" && last=$(tail -n 1 "$FIX/.gitignore") && says ".gitignore last line" "$last" && [ "$last" = /menus-ignore.txt ]'
 	else
 		skip "Add to .gitignore" "menus-ignore.txt untracked in Changes"
 	fi
