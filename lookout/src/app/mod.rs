@@ -653,6 +653,10 @@ fn main_menu(mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
                 ("Changes", "1", Some(sel!(showChanges:))),
                 ("Refresh", "r", Some(sel!(refresh:))),
                 ("", "", None),
+                ("Bigger", "+", Some(sel!(makeTextLarger:))),
+                ("Smaller", "-", Some(sel!(makeTextSmaller:))),
+                ("Actual Size", "0", Some(sel!(makeTextStandardSize:))),
+                ("", "", None),
                 (
                     "Customize Toolbar…",
                     "",

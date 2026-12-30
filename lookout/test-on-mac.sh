@@ -1571,6 +1571,15 @@ win_rect() {
 term_text() {
 	lk -e "set all to entire contents of window \"$1\"" -e 'repeat with e in all' -e 'try' -e 'if role of e is "AXTextArea" then return value of e' -e 'end try' -e 'end repeat' -e 'return ""' | tr '\r' '\n'
 }
+# Prints the shell's rows and columns as "RxC", from stty in that window; $2 tags the output so an older answer is not read.
+term_size() {
+	lk_key "$1" "echo $2-\$(stty size | tr ' ' x)" && lk -e "key code 36" >/dev/null && wait_until 5 "the $2 size" "term_text \"$1\" | grep -q '$2-[0-9]'" && term_text "$1" | grep -o "$2-[0-9]*x[0-9]*" | tail -1 | cut -d- -f2
+}
+# Whether View → $1 can be picked with window $2 in front.
+view_item_enabled() {
+	lk_front "$2"
+	lk -e 'set frontmost to true' -e 'click menu bar item "View" of menu bar 1' -e 'repeat until exists menu 1 of menu bar item "View" of menu bar 1' -e 'end repeat' -e "set e to enabled of menu item \"$1\" of menu 1 of menu bar item \"View\" of menu bar 1" -e 'key code 53' -e 'return e'
+}
 # The text Speak Selection reads.
 term_selected() {
 	lk -e "set all to entire contents of window \"$1\"" -e 'repeat with e in all' -e 'try' -e 'if role of e is "AXTextArea" then return value of attribute "AXSelectedText" of e' -e 'end try' -e 'end repeat' -e 'return ""' | tr '\r' '\n'
@@ -2016,9 +2025,20 @@ elif [ -z "$ONLY" ]; then
 			# keystroke can't type ESC or BEL, so the OSC 52 sequence is typed as base64.
 			check "an OSC 52 copy in shell-1 reaches the clipboard" 'printf none | pbcopy; seq=$(printf "\033]52;c;%s\007" "$(printf lookout-osc52 | base64)" | base64); lk_key "$SW" "echo $seq | base64 -d" && lk -e "key code 36" >/dev/null && wait_until 5 "lookout-osc52 on the clipboard" "[ \"\$(pbpaste)\" = lookout-osc52 ]"; says clipboard "$(pbpaste)"; [ "$(pbpaste)" = lookout-osc52 ]'
 			check "after Select All, shell-1's selected text for Speak Selection is what Copy copies" 'printf none | pbcopy; lk_key "$SW" a "command down" && lk_key "$SW" c "command down" && wait_until 5 "the copy" "[ \"\$(pbpaste)\" != none ]" && sel=$(term_selected "$SW") && says "selected text, clipboard" "$(printf %s "$sel" | tail -2 | tr "\n" "|") / $(pbpaste | tail -2 | tr "\n" "|")" && printf %s "$sel" | grep -q lookout-42 && [ "$sel" = "$(pbpaste)" ]'
+			check "the View menu has Bigger ⌘+, Smaller ⌘−, Actual Size ⌘0" 'lk_front "$SW" && view=$(lk_menu_items View) && says "View menu" "$(printf "%s" "$view" | paste -sd ";" -)" && [ "$(printf "%s\n" "$view" | grep -A2 "^Bigger|" | paste -sd ";" -)" = "Bigger|+|0;Smaller|-|0;Actual Size|0|0" ]'
+			check "Bigger is on with shell-1 in front and off with the project window in front" 'on=$(view_item_enabled Bigger "$SW"); off=$(view_item_enabled Bigger "$FW"); says "Bigger with shell-1, with the project window" "$on, $off"; [ "$on" = true ] && [ "$off" = false ]'
+			if check "shell-1 reports its rows and columns with stty" 'SZ0=$(term_size "$SW" sz0) && keep SZ0 && says "rows x columns at 13 pt" "$SZ0" && [ -n "$SZ0" ]'; then
+				check "⌘+ makes shell-1's text bigger: fewer rows and columns" 'lk_key "$SW" "+" "command down" && s=$(term_size "$SW" sz1) && says "rows x columns" "$SZ0 → $s" && [ "${s%x*}" -lt "${SZ0%x*}" ] && [ "${s#*x}" -lt "${SZ0#*x}" ]'
+				check "⌘0 puts shell-1 back at 13 pt" 'lk_key "$SW" 0 "command down" && s=$(term_size "$SW" sz2) && says "rows x columns" "$s" && [ "$s" = "$SZ0" ]'
+				check "⌘− makes shell-1's text smaller: more rows and columns" 'lk_key "$SW" "-" "command down" && s=$(term_size "$SW" sz3) && says "rows x columns" "$SZ0 → $s" && [ "${s%x*}" -gt "${SZ0%x*}" ] && [ "${s#*x}" -gt "${SZ0#*x}" ]'
+				check "⌘= also makes it bigger, back to 13 pt" 'lk_key "$SW" "=" "command down" && s=$(term_size "$SW" sz4) && says "rows x columns" "$s" && [ "$s" = "$SZ0" ]'
+			else
+				skip "⌘+, ⌘0, ⌘− and ⌘= in shell-1" "shell-1 reports its rows and columns with stty"
+			fi
 		else
 			skip "an OSC 52 copy in shell-1" "typing in shell-1"
 			skip "shell-1's selected text for Speak Selection" "typing in shell-1"
+			skip "the View menu text size items and ⌘+, ⌘0, ⌘−, ⌘= in shell-1" "typing in shell-1"
 		fi
 		check "the shell-1 row says \$SHELL -l and attached" 'lk_press "$FW" rail.terminal AXRadioButton && wait_has "$FW" "\$SHELL -l" 10 && wait_until 5 "$SH attached" "[ \"\$(row_state \"\$FW\" session \"\$SH\")\" = attached ]" || { says "windows, fixture window texts" "$(lk_windows | tr "\n" ";") / $(lk_elements "$FW" | cut -f2,3 | tr "\t\n" " |" | cut -c1-800)"; false; }'
 		check "Show on ticker brought its window to the front" 'lk_press "$FW" terminal.task.ticker.open; wait_until 5 "ticker in front" "[ \"\$(front_window)\" = \"\$TW\" ]"'

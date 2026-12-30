@@ -32,6 +32,8 @@ use crate::cg_renderer::CGRenderer;
 use crate::{clipboard, keycode};
 
 const FONT_SIZE: f64 = 13.0;
+const MIN_FONT_SIZE: f64 = 9.0;
+const MAX_FONT_SIZE: f64 = 32.0;
 const LINE_HEIGHT: f64 = 1.5;
 
 struct ViewState {
@@ -51,8 +53,9 @@ impl Default for ViewState {
 pub struct TerminalViewIvars {
     terminal: Arc<Mutex<Terminal>>,
     renderer: RefCell<Option<CGRenderer>>,
-    cell_width: f64,
-    cell_height: f64,
+    font_size: Cell<f64>,
+    cell_width: Cell<f64>,
+    cell_height: Cell<f64>,
     state: Arc<ViewState>,
     is_selecting: Cell<bool>,
     auto_scroll_direction: Cell<i32>,
@@ -287,8 +290,8 @@ define_class!(
             let location_in_window = event.locationInWindow();
             let location = self.convert_point_from_view(location_in_window, None);
 
-            let col = (location.x / self.ivars().cell_width).floor().max(0.0) as usize;
-            let row = (location.y / self.ivars().cell_height).floor().max(0.0) as usize;
+            let col = (location.x / self.ivars().cell_width.get()).floor().max(0.0) as usize;
+            let row = (location.y / self.ivars().cell_height.get()).floor().max(0.0) as usize;
 
             let flags = event.modifierFlags();
             if flags.contains(NSEventModifierFlags::Command) {
@@ -378,8 +381,8 @@ define_class!(
             let location_in_window = event.locationInWindow();
             let location = self.convert_point_from_view(location_in_window, None);
 
-            let col = (location.x / self.ivars().cell_width).floor().max(0.0) as usize;
-            let row = (location.y / self.ivars().cell_height).floor().max(0.0) as usize;
+            let col = (location.x / self.ivars().cell_width.get()).floor().max(0.0) as usize;
+            let row = (location.y / self.ivars().cell_height.get()).floor().max(0.0) as usize;
 
             if self.report_mouse_button(event, MouseButton::Left, true) {
                 return;
@@ -457,8 +460,8 @@ define_class!(
                 if mouse::should_capture_mouse(mouse_mode) {
                     let location_in_window = event.locationInWindow();
                     let location = self.convert_point_from_view(location_in_window, None);
-                    let col = (location.x / self.ivars().cell_width).floor().max(0.0) as usize;
-                    let row = (location.y / self.ivars().cell_height).floor().max(0.0) as usize;
+                    let col = (location.x / self.ivars().cell_width.get()).floor().max(0.0) as usize;
+                    let row = (location.y / self.ivars().cell_height.get()).floor().max(0.0) as usize;
                     let modifiers = self.get_mouse_modifiers(event);
                     let button = if up {
                         MouseButton::WheelUp
@@ -547,8 +550,8 @@ define_class!(
             let location_in_window = event.locationInWindow();
             let location = self.convert_point_from_view(location_in_window, None);
 
-            let col = (location.x / self.ivars().cell_width).floor().max(0.0) as usize;
-            let row = (location.y / self.ivars().cell_height).floor().max(0.0) as usize;
+            let col = (location.x / self.ivars().cell_width.get()).floor().max(0.0) as usize;
+            let row = (location.y / self.ivars().cell_height.get()).floor().max(0.0) as usize;
 
             let terminal = self.ivars().terminal.lock();
             let absolute_line = terminal.screen().visible_row_to_absolute_line(row);
@@ -620,6 +623,36 @@ define_class!(
             self.post_selection_changed();
         }
 
+        #[unsafe(method(makeTextLarger:))]
+        fn action_make_text_larger(&self, _sender: Option<&AnyObject>) {
+            self.set_font_size(self.ivars().font_size.get() + 1.0);
+        }
+
+        #[unsafe(method(makeTextSmaller:))]
+        fn action_make_text_smaller(&self, _sender: Option<&AnyObject>) {
+            self.set_font_size(self.ivars().font_size.get() - 1.0);
+        }
+
+        #[unsafe(method(makeTextStandardSize:))]
+        fn action_make_text_standard_size(&self, _sender: Option<&AnyObject>) {
+            self.set_font_size(FONT_SIZE);
+        }
+
+        // The View menu's Bigger item holds ⌘+, so ⌘= (the same key without Shift) is caught here.
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            use objc2_app_kit::NSEventModifierFlags;
+
+            let flags = event.modifierFlags() & NSEventModifierFlags::DeviceIndependentFlagsMask;
+            let key = event.charactersIgnoringModifiers().map(|c| c.to_string());
+            if flags == NSEventModifierFlags::Command && key.as_deref() == Some("=") {
+                self.set_font_size(self.ivars().font_size.get() + 1.0);
+                true
+            } else {
+                unsafe { msg_send![super(self), performKeyEquivalent: event] }
+            }
+        }
+
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
             if self.report_mouse_button(event, MouseButton::Right, false) {
@@ -629,8 +662,8 @@ define_class!(
             let location_in_window = event.locationInWindow();
             let location = self.convert_point_from_view(location_in_window, None);
 
-            let col = (location.x / self.ivars().cell_width).floor().max(0.0) as usize;
-            let row = (location.y / self.ivars().cell_height).floor().max(0.0) as usize;
+            let col = (location.x / self.ivars().cell_width.get()).floor().max(0.0) as usize;
+            let row = (location.y / self.ivars().cell_height.get()).floor().max(0.0) as usize;
 
             let terminal = self.ivars().terminal.lock();
             let absolute_line = terminal.screen().visible_row_to_absolute_line(row);
@@ -829,8 +862,8 @@ define_class!(
         ) -> NSRect {
             let terminal = self.ivars().terminal.lock();
             let cursor = &terminal.screen().cursor;
-            let cell_width = self.ivars().cell_width;
-            let cell_height = self.ivars().cell_height;
+            let cell_width = self.ivars().cell_width.get();
+            let cell_height = self.ivars().cell_height.get();
 
             let x = cursor.col as f64 * cell_width;
             let y = cursor.row as f64 * cell_height;
@@ -855,6 +888,14 @@ define_class!(
         }
     }
 );
+
+fn theme() -> Theme {
+    let mut theme = Theme::dark();
+    // Lookout's terminal colors, also the window's background.
+    theme.colors.background = Rgb::new(0x0e, 0x0e, 0x10);
+    theme.colors.foreground = Rgb::new(0xe6, 0xe6, 0xea);
+    theme
+}
 
 impl TerminalView {
     // The range is in UTF-16 units, as NSString counts.
@@ -902,11 +943,7 @@ impl TerminalView {
         program: String,
         args: Vec<String>,
     ) -> Result<Retained<Self>, String> {
-        let mut theme = Theme::dark();
-        // Lookout's terminal colors, also the window's background.
-        theme.colors.background = Rgb::new(0x0e, 0x0e, 0x10);
-        theme.colors.foreground = Rgb::new(0xe6, 0xe6, 0xea);
-        let renderer = CGRenderer::new(mtm, FONT_SIZE, LINE_HEIGHT, &theme, false);
+        let renderer = CGRenderer::new(mtm, FONT_SIZE, LINE_HEIGHT, &theme(), false);
         let (cell_width, cell_height) = renderer.cell_size();
 
         let pty_config = PtyConfig {
@@ -928,8 +965,9 @@ impl TerminalView {
         let this = mtm.alloc::<Self>().set_ivars(TerminalViewIvars {
             terminal: terminal.clone(),
             renderer: RefCell::new(Some(renderer)),
-            cell_width,
-            cell_height,
+            font_size: Cell::new(FONT_SIZE),
+            cell_width: Cell::new(cell_width),
+            cell_height: Cell::new(cell_height),
             state: state.clone(),
             is_selecting: Cell::new(false),
             auto_scroll_direction: Cell::new(0),
@@ -997,8 +1035,8 @@ impl TerminalView {
 
     pub fn handle_resize(&self) {
         let frame = self.frame();
-        let cell_width = self.ivars().cell_width;
-        let cell_height = self.ivars().cell_height;
+        let cell_width = self.ivars().cell_width.get();
+        let cell_height = self.ivars().cell_height.get();
 
         log::debug!(
             "handle_resize: frame={}x{}, cell={}x{}",
@@ -1022,6 +1060,31 @@ impl TerminalView {
             drop(terminal);
             log::debug!("Resized terminal to {}x{}", cols, rows);
         }
+    }
+
+    fn set_font_size(&self, size: f64) {
+        let size = size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        if size == self.ivars().font_size.get() {
+            return;
+        }
+        let renderer = CGRenderer::new(
+            MainThreadMarker::from(self),
+            size,
+            LINE_HEIGHT,
+            &theme(),
+            false,
+        );
+        let (cell_width, cell_height) = renderer.cell_size();
+        *self.ivars().renderer.borrow_mut() = Some(renderer);
+        self.ivars().font_size.set(size);
+        self.ivars().cell_width.set(cell_width);
+        self.ivars().cell_height.set(cell_height);
+        let mut terminal = self.ivars().terminal.lock();
+        terminal.screen_mut().set_cell_height_hint(cell_height);
+        terminal.screen_mut().set_cell_width_hint(cell_width);
+        drop(terminal);
+        self.handle_resize();
+        self.set_needs_display();
     }
 
     fn write_to_pty(&self, data: &[u8]) {
@@ -1101,8 +1164,12 @@ impl TerminalView {
         }
 
         let location = self.convert_point_from_view(event.locationInWindow(), None);
-        let col = (location.x / self.ivars().cell_width).floor().max(0.0) as usize;
-        let row = (location.y / self.ivars().cell_height).floor().max(0.0) as usize;
+        let col = (location.x / self.ivars().cell_width.get())
+            .floor()
+            .max(0.0) as usize;
+        let row = (location.y / self.ivars().cell_height.get())
+            .floor()
+            .max(0.0) as usize;
         let modifiers = self.get_mouse_modifiers(event);
 
         if let Some(seq) =
