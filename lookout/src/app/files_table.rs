@@ -189,7 +189,9 @@ impl FilesTable {
         outline.setBorderWidth(1.0);
         outline.setBorderColor(&hex(Rgba(WHITE, 0.4)));
         outline.setFillColor(&hex(Rgba(WHITE, 0.12)));
-        self.send_box(&outline, NSRect::new(start, NSSize::ZERO), list, target, toggle);
+        let mut sent = None;
+        let first = NSRect::new(start, NSSize::ZERO);
+        self.draw_box(&outline, first, list, target, toggle, &mut sent);
         while let Some(next) = window.nextEventMatchingMask_untilDate_inMode_dequeue(
             NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp,
             Some(&NSDate::distantFuture()),
@@ -203,29 +205,41 @@ impl FilesTable {
             let end = self.point(&next);
             let corner = NSPoint::new(start.x.min(end.x), start.y.min(end.y));
             let size = NSSize::new((end.x - start.x).abs(), (end.y - start.y).abs());
-            self.send_box(&outline, NSRect::new(corner, size), list, target, toggle);
+            let rect = NSRect::new(corner, size);
+            self.draw_box(&outline, rect, list, target, toggle, &mut sent);
         }
         outline.removeFromSuperview();
         let _: () = unsafe { msg_send![target, filesBoxed: list] };
     }
 
-    fn send_box(
+    // Each send re-reads every open folder, so an unchanged box sends nothing.
+    fn draw_box(
         &self,
         outline: &NSBox,
         rect: NSRect,
         list: &FileList,
         target: &AnyObject,
         toggle: bool,
+        sent: &mut Option<(Vec<String>, bool)>,
     ) {
-        let rows = self.rowsInRect(rect);
-        let paths = (rows.location..rows.location + rows.length)
+        outline.setFrame(rect);
+        // An empty rect touches no rows, and a straight up or down drag has no width.
+        let band = NSRect::new(
+            NSPoint::new(0.0, rect.origin.y),
+            NSSize::new(self.bounds().size.width, rect.size.height.max(1.0)),
+        );
+        let rows = self.rowsInRect(band);
+        let paths: Vec<String> = (rows.location..rows.location + rows.length)
             .filter_map(|i| list.row(i as isize))
             .map(|row| row.path)
             .collect();
-        list.set_boxed(paths, toggle);
-        let _: () = unsafe { msg_send![target, filesBoxed: list] };
-        outline.setFrame(rect);
-        // The reload puts row views back above the box.
+        let boxed = (paths, toggle);
+        if sent.as_ref() != Some(&boxed) {
+            list.set_boxed(boxed.0.clone(), toggle);
+            let _: () = unsafe { msg_send![target, filesBoxed: list] };
+            *sent = Some(boxed);
+        }
+        // A reload, from this send or from git, puts row views back above the box.
         self.addSubview_positioned_relativeTo(outline, NSWindowOrderingMode::Above, None);
     }
 }
