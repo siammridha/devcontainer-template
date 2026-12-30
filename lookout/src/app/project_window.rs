@@ -1628,6 +1628,7 @@ impl ProjectWindow {
         self.select_one(Some(path.clone()));
         ivars.to_rename.replace(Some(path));
         self.show_selected_view();
+        self.quick_look_follow();
         self.read_git();
     }
 
@@ -1682,6 +1683,7 @@ impl ProjectWindow {
         let anchor = ivars.anchor.borrow().as_deref().map(moved);
         ivars.anchor.replace(anchor);
         self.show_selected_view();
+        self.quick_look_follow();
         self.read_git();
     }
 
@@ -1723,6 +1725,7 @@ impl ProjectWindow {
             }
         }
         self.show_selected_view();
+        self.quick_look_follow();
         self.read_git();
     }
 
