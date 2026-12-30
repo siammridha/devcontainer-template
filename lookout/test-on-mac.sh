@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run on the Mac: lookout/test-on-mac.sh, or lookout/test-on-mac.sh m3 (or m4, m5, m6, m6-budget, memory or host) for only those checks. Each run first builds the app in the Tart VM with vm-build.sh, when an app file changed since the last build.
+# Run on the Mac: lookout/test-on-mac.sh, or lookout/test-on-mac.sh m3 (or files, m4, m5, m6, m6-budget, memory or host) for only those checks. Each run first builds the app in the Tart VM with vm-build.sh, when an app file changed since the last build.
 # It runs in a loop: it pauses on each FAIL until Claude writes build/continue, build/retry, build/rewind or build/verdict, and after each run it waits for Claude's verdict in build/verdict (rerun or done).
 # The verdict stop, or Ctrl-C, ends it with Lookout and its windows left open; starting it again goes on from the step it was on, saved in build/progress.
 # lookout/test-on-mac.sh skip runs no tests: each time Claude writes build in build/verdict it quits Lookout, builds the app and opens the new build; done in build/verdict, or Ctrl-C, ends it.
@@ -859,6 +859,88 @@ popup_click() {
 	# shellcheck disable=SC2086
 	[ -n "$_item" ] && click_at $_item
 }
+lk_selected() { ax selected "$1"; }
+# Prints the path of each row of the Files tree on screen, top to bottom.
+files_rows() {
+	lk_elements "$FW" | awk -F'\t' '$8 ~ /^files\.(file|folder)\./ { p = $8; sub(/^files\.(file|folder)\./, "", p); print $5 "\t" p }' | sort -n | cut -f2-
+}
+# Waits up to $2 seconds (default 5) for the Files row files.$1, such as file.files-test/a.txt, to show on screen.
+files_row_shows() {
+	_row=$1
+	wait_until "${2:-5}" "files.$1 on screen" '[ -n "$(lk_find "$FW" AXButton "files.$_row")" ]'
+}
+files_row_gone() {
+	_row=$1
+	wait_until "${2:-5}" "files.$1 to leave the screen" '[ -z "$(lk_find "$FW" AXButton "files.$_row")" ]'
+}
+# Waits up to 5 s for the Files selection, top to bottom and joined by spaces, to be $1.
+files_selected_is() {
+	_sel=$1
+	wait_until 5 "the selection $1" '[ "$(lk_selected "$FW" | paste -sd " " -)" = "$_sel" ]' && return 0
+	says "selected" "$(lk_selected "$FW" | paste -sd " " -)"
+	return 1
+}
+# Clicks the Files row files.$1 with the mouse, which also gives the list focus.
+files_click() {
+	_at=$(lk_find "$FW" AXButton "files.$1" | head -1)
+	says "files.$1 at" "${_at:-none}"
+	[ -n "$_at" ] || return 1
+	lk_front "$FW"
+	# shellcheck disable=SC2086
+	click_at $_at
+}
+# Closes every folder, then clicks files-test so it alone is selected, the list has focus, and files-test is open ($1 open) or closed ($1 closed).
+files_test_at() {
+	_shut=$1
+	lk_press "$FW" files.collapse && files_row_gone file.files-test/a.txt || return 1
+	files_click folder.files-test && files_row_shows file.files-test/a.txt && files_selected_is files-test || return 1
+	[ "$_shut" = open ] && return 0
+	files_click folder.files-test && files_row_gone file.files-test/a.txt && files_selected_is files-test
+}
+# Closes every folder, then clicks the empty part of the Files list under the rows, which selects nothing and gives the list focus.
+files_none() {
+	lk_press "$FW" files.collapse && files_row_gone file.files-test/a.txt || return 1
+	read_rect "$(lk_rect "$FW" AXScrollArea "scroll area" | awk '{ printf "%d %d %d %d\n", $1, $2, $3, $4 }')"
+	_bottom=$(lk_elements "$FW" | awk -F'\t' '$8 ~ /^files\.(file|folder)\./ && $5 + $7 > b { b = $5 + $7 } END { printf "%d\n", b }')
+	_y=$((RY + RH - 12))
+	says "list; bottom of the last row; click at y" "$RX $RY $RW $RH; $_bottom; $_y"
+	[ "$RH" -gt 0 ] && [ "$_y" -gt "$_bottom" ] || return 1
+	lk_front "$FW"
+	click_at $((RX + RW / 2)) "$_y"
+	files_selected_is ""
+}
+# Presses ↓ once for each row from the one selected row down to $1, then waits for $1 to be selected.
+files_down_to() {
+	_to=$1
+	_from=$(lk_selected "$FW")
+	[ -n "$_from" ] && [ "$(printf '%s\n' "$_from" | grep -c .)" = 1 ] || { says "selected before ↓" "$(printf '%s' "$_from" | paste -sd " " -)"; return 1; }
+	_n=$(files_rows | awk -v a="$_from" -v b="$_to" '$0 == a { i = NR } $0 == b { j = NR } END { n = (i && j > i) ? j - i : 0; print n }')
+	says "↓ presses from $_from to $_to" "$_n"
+	[ "$_n" -gt 0 ] || return 1
+	lk_front "$FW"
+	lk -e "repeat $_n times" -e 'key code 125' -e 'end repeat' >/dev/null
+	files_selected_is "$_to"
+}
+# Waits up to 5 s for every Files row on screen, more than one, to be selected.
+files_all_selected() {
+	wait_until 5 "every row selected" '[ "$(lk_selected "$FW" | grep -c .)" = "$(files_rows | grep -c .)" ]'
+	_rc=$?
+	says "selected of rows" "$(lk_selected "$FW" | grep -c .) of $(files_rows | grep -c .)"
+	[ $_rc = 0 ] && [ "$(files_rows | grep -c .)" -gt 1 ]
+}
+make_files_test() {
+	rm -rf "$FIX/files-test"
+	mkdir -p "$FIX/files-test/box" "$FIX/files-test/many" || return 1
+	for _f in a.txt b.txt README.md box/inner.txt; do echo "$_f" >"$FIX/files-test/$_f"; done
+	awk 'BEGIN { for (i = 1; i <= 60; i++) printf "f%02d.txt\n", i }' | (cd "$FIX/files-test/many" && xargs touch)
+}
+make_files_big() {
+	rm -rf "$FIX/files-test/big"
+	mkdir -p "$FIX/files-test/big" || return 1
+	(cd "$FIX/files-test/big" &&
+		awk 'BEGIN { for (i = 0; i < 500; i++) printf "d%03d\n", i }' | xargs mkdir &&
+		awk 'BEGIN { for (i = 0; i < 500; i++) for (j = 0; j < 10; j++) printf "d%03d/f%d.txt\n", i, j }' | xargs touch)
+}
 # While the fixture container is not running yet, Container starting… must stay; then Container started replaces it.
 starting_stays() {
 	_end=$(($(date +%s) + 300))
@@ -1419,7 +1501,7 @@ elif [ -z "$ONLY" ]; then
 	check "ticker shows its command" 'lk_has "$FW" "while true; do date; sleep 5; done"'
 	check "a note is under the list" 'lk_has "$FW" "Tasks and terminals keep running in the background."'
 	check "ticker opens its window when started" '{ [ -z "$(lk_find "$FW" AXButton terminal.task.ticker.start)" ] || lk_press "$FW" terminal.task.ticker.start; } && wait_until 15 "ticker to run" "has_session ticker" && lk_wait "fixture: ticker — while true; do date; sleep 5; done" 20'
-	check "ticker's row has an attached pill and Show" 'lk_find "$FW" "*" terminal.task.ticker.state | grep -q . && wait_until 10 "Show ticker" "lk_find \"\$FW\" AXButton \"Show ticker\" | grep -q ."'
+	check "ticker's row has an attached pill and Show" 'wait_until 10 "ticker'\''s state pill" "lk_find \"\$FW\" \"*\" terminal.task.ticker.state | grep -q ." && wait_until 10 "Show ticker" "lk_find \"\$FW\" AXButton \"Show ticker\" | grep -q ."'
 	check "the ticker session runs in the container" 'has_session ticker'
 	if check "the ticker window is open" 'TW="fixture: ticker — while true; do date; sleep 5; done"; keep TW; { lk_windows | grep -qxF "$TW" || lk_press "$FW" terminal.task.ticker.open; } && lk_wait "$TW" 20'; then
 		check "the ticker window prints the date" 'wait_until 15 "a date" "[ \"\$(year_count \"\$TW\")\" -gt 0 ]"'
@@ -1441,7 +1523,7 @@ elif [ -z "$ONLY" ]; then
 	fi
 	# check ends after 3 s, so its checks press Start themselves when it shows, which a retry needs too.
 	check "check runs and opens its window when started" '{ [ -z "$(lk_find "$FW" AXButton terminal.task.check.start)" ] || lk_press "$FW" terminal.task.check.start; } && wait_until 10 "check to run" "has_session check" && wait_win_like "fixture: check — " 10'
-	check "check shows exited after it ends and Command-R" 'wait_until 25 "check to exit" "lk_key \"\$FW\" r \"command down\"; [ \"\$(row_state \"\$FW\" task check)\" = exited ]"'
+	check "check shows exited after it ends and Command-R" 'wait_until 25 "check to exit" "lk_key \"\$FW\" r \"command down\"; [ \"\$(row_state \"\$FW\" task check)\" = exited ]" || { says "check row" "$(lk_label "$FW" AXGroup terminal.task.check)"; says "sessions" "$(devcontainer exec --workspace-folder "$FIX" abduco 2>&1 | paste -sd "|" -)"; says "windows" "$(lk_windows | paste -sd "|" -)"; false; }'
 	check "the check window closed" 'CK=$(win_like "fixture: check — "); { [ -z "$CK" ] || lk_close "$CK"; } && wait_until 10 "the check window to close" "[ -z \"\$(win_like \"fixture: check — \")\" ]"'
 	check "check has Start again" 'lk_find "$FW" AXButton terminal.task.check.start | grep -q .'
 	check "check runs again when started again" '{ [ -z "$(lk_find "$FW" AXButton terminal.task.check.start)" ] || lk_press "$FW" terminal.task.check.start; } && wait_until 10 "check to run" "[ \"\$(row_state \"\$FW\" task check)\" = attached ]" && wait_win_like "fixture: check — " 10'
@@ -1516,7 +1598,7 @@ m4_memory_and_idle() {
 	check "no git child process is left" '[ -z "$(git_children "$pid")" ]'
 }
 
-case "$ONLY" in m4 | m5 | m6 | m6-budget | memory | host) ;; *)
+case "$ONLY" in m4 | m5 | m6 | m6-budget | memory | host | files) ;; *)
 	echo "== M3 Changes and Files"
 	check "Changes says No changes / Working tree matches HEAD." 'lk_press "$FW" rail.changes AXRadioButton && { wait_has "$FW" "No changes" 15 || { says "git status" "$(git -C "$FIX" status --porcelain | paste -sd "|" -)"; false; }; } && lk_has "$FW" "Working tree matches HEAD."'
 	check "Changes shows mount/marker as modified, with its added count (made from the container while Lookout was behind)" 'back_to_terminal; [ -e "$FIX/m3-new.ts" ] || devcontainer exec --workspace-folder "$FIX" sh -c "printf \"one\\ntwo\\nthree\\n\" >m3-new.ts && echo changed >>mount/marker && mkdir -p m3-ignored && printf \"*\\n\" >m3-ignored/.gitignore && echo x >m3-ignored/out.bin" >/dev/null; lk_front "$FW"; says "Changes selected" "$(lk_value "$FW" AXRadioButton rail.changes)"; lk_press "$FW" rail.changes AXRadioButton; marker_add=$(git -C "$FIX" diff --numstat -- mount/marker | cut -f1); keep marker_add; says added "+$marker_add"; change_is mount/marker modified 15 && row_has "$FW" marker "+$marker_add"'
@@ -1561,7 +1643,40 @@ case "$ONLY" in m4 | m5 | m6 | m6-budget | memory | host) ;; *)
 	;;
 esac
 
-case "$ONLY" in m3 | m5 | m6 | m6-budget | host) ;; *)
+case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host) ;; *)
+	echo "== Files drag and keys"
+	if check "files-test is made and shows in Files" 'lk_press "$FW" rail.files AXRadioButton && make_files_test && files_row_shows folder.files-test 15'; then
+		check "↓ with nothing selected selects the first row" 'files_none && first=$(files_rows | head -1) && says "first row" "$first" && lk -e "key code 125" >/dev/null && files_selected_is "$first"'
+		check "↑ with nothing selected selects the last row" 'files_none && last=$(files_rows | tail -1) && says "last row" "$last" && lk -e "key code 126" >/dev/null && files_selected_is "$last"'
+		check "Shift-↓ twice from a.txt selects it and the two rows under it" 'files_test_at open && files_down_to files-test/a.txt && want=$(files_rows | grep -A2 -xF files-test/a.txt | paste -sd " " -) && says "a.txt and the two rows under it" "$want" && lk -e "key code 125 using shift down" -e "key code 125 using shift down" >/dev/null && files_selected_is "$want"'
+		check "→ on files-test opens it" 'files_test_at closed && lk -e "key code 124" >/dev/null && files_row_shows file.files-test/a.txt'
+		check "← on the open files-test closes it" 'files_test_at open && lk -e "key code 123" >/dev/null && files_row_gone file.files-test/a.txt && files_selected_is files-test'
+		check "← on files-test/a.txt selects files-test" 'files_test_at open && files_down_to files-test/a.txt && lk -e "key code 123" >/dev/null && files_selected_is files-test'
+		check "Option-→ on files-test opens it and every folder inside it" 'files_test_at closed && lk -e "key code 124 using option down" >/dev/null && files_row_shows file.files-test/box/inner.txt && files_row_shows file.files-test/many/f01.txt'
+		check "Return opens the name field on files-test, and Escape closes it" 'files_test_at closed && lk -e "key code 36" >/dev/null && wait_until 5 "the name field" "lk_find \"\$FW\" AXTextField files.rename | grep -q ." && lk -e "key code 53" >/dev/null && wait_until 5 "the name field to close" "! lk_find \"\$FW\" AXTextField files.rename | grep -q ." && [ -d "$FIX/files-test" ]'
+		check "Command-↓ on files-test/a.txt opens its file window" 'if lk_windows | grep -qxF "a.txt — fixture"; then lk_close "a.txt — fixture"; wait_until 5 "the a.txt window from before to close" "! lk_windows | grep -qxF \"a.txt — fixture\"" || return 1; fi; files_test_at open && files_down_to files-test/a.txt && lk -e "key code 125 using command down" >/dev/null && lk_wait "a.txt — fixture" 10 && lk_close "a.txt — fixture" && wait_until 5 "the a.txt window to close" "! lk_windows | grep -qxF \"a.txt — fixture\""'
+		check "Command-↑ on files-test/a.txt selects files-test" 'files_test_at open && files_down_to files-test/a.txt && lk -e "key code 126 using command down" >/dev/null && files_selected_is files-test'
+		check "typing re selects files-test/README.md" 'files_test_at open && lk -e "keystroke \"re\"" >/dev/null && files_selected_is files-test/README.md'
+		check "Command-A selects every row" 'files_test_at open && lk -e "keystroke \"a\" using command down" >/dev/null && files_all_selected'
+		if check "files-test/big is made with 500 folders of 10 files" 'make_files_big && files_test_at open && files_row_shows folder.files-test/big 15' 60; then
+			# Shift-↓ puts the cursor on box, the row after big's last file, so the list scrolls that file into view.
+			if check "Option-→ on big and box shows big/d499/f9.txt within 5 s" 'files_test_at open && files_down_to files-test/big && lk -e "key code 125 using shift down" >/dev/null && files_selected_is "files-test/big files-test/box" && t0=$(date +%s) && lk -e "key code 124 using option down" >/dev/null && files_row_shows file.files-test/big/d499/f9.txt 5 && says "it showed in" "$(($(date +%s) - t0)) s"'; then
+				check "Lookout stays under 70 MB with big open" 'mb=$(mem_mb "$(app_pid)"); says footprint "$mb MB"; [ "$mb" -gt 0 ] && [ "$mb" -lt 70 ]'
+				check "← closes big" 'lk_front "$FW" && lk -e "key code 123" >/dev/null && files_row_shows folder.files-test/big && files_row_gone folder.files-test/big/d000'
+			else
+				skip "memory with big open, and ← closing big" "Option-→ showing big/d499/f9.txt"
+			fi
+		else
+			skip "Option-→ on big, memory with big open, and ← closing big" "files-test/big made"
+		fi
+	else
+		skip "the Files keys" "files-test made and shown in Files"
+	fi
+	check "files-test is deleted and leaves Files" 'rm -rf "$FIX/files-test" && files_row_gone folder.files-test 15'
+	;;
+esac
+
+case "$ONLY" in m3 | m5 | m6 | m6-budget | host | files) ;; *)
 	echo "== M4 File and diff windows"
 	check "the M4 test changes are made" '[ -e "$FIX/m4-new.rs" ] || devcontainer exec --workspace-folder "$FIX" sh -c "printf \"fn main() {\n    // hi\n    let n = 3;\n}\n\" >m4-new.rs && echo changed >>mount/marker" >/dev/null; [ -e "$FIX/.devcontainer/devcontainer-lock.json.m4" ] || mv "$FIX/.devcontainer/devcontainer-lock.json" "$FIX/.devcontainer/devcontainer-lock.json.m4"; [ -e "$FIX/m4-new.rs" ] && [ -e "$FIX/.devcontainer/devcontainer-lock.json.m4" ]'
 	MW="marker — fixture"

@@ -1,5 +1,7 @@
+mod file_actions;
 mod file_list;
 mod file_window;
+mod files_table;
 mod history_view;
 mod list_view;
 mod project_window;

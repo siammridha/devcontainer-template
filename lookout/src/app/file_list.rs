@@ -25,10 +25,12 @@ use objc2_foundation::{
     NSSize, NSString, ns_string,
 };
 
+use lookout::file_nav::Key;
 use lookout::git::{self, Status};
 use lookout::icons::Icon;
 use lookout::tree::{FileRow, Kind};
 
+use super::files_table::FilesTable;
 use super::style::{
     ButtonStyle, DIM, GIT_ADDED, GIT_CONFLICT, GIT_DELETED, GIT_IGNORED, GIT_MODIFIED,
     GIT_UNTRACKED, GREEN, GlassButtonSpec, Icon as StyleIcon, RED, Rgba, SEL, VS_FOREGROUND, WHITE,
@@ -171,6 +173,11 @@ define_class!(
         #[unsafe(method_id(accessibilityLabel))]
         fn accessibility_label(&self) -> Option<Retained<NSString>> {
             Some(NSString::from_str(&self.ivars().label))
+        }
+
+        #[unsafe(method_id(accessibilityValue))]
+        fn accessibility_value(&self) -> Option<Retained<NSString>> {
+            self.ivars().selected.then(|| NSString::from_str("selected"))
         }
 
         // The press reloads the table, which would remove this cell during its own call.
@@ -461,6 +468,7 @@ pub struct ListIvars {
     waiting: RefCell<Option<(Vec<FileRow>, Vec<String>)>>,
     cancelled: Cell<bool>,
     renamed: RefCell<Option<Renamed>>,
+    pending_key: Cell<Option<Key>>,
 }
 
 /// A finished rename: the path, and the typed name unless Escape was pressed.
@@ -667,6 +675,20 @@ impl FileList {
         self.ivars().renamed.take()
     }
 
+    pub fn set_key(&self, key: Key) {
+        self.ivars().pending_key.set(Some(key));
+    }
+
+    pub fn take_key(&self) -> Option<Key> {
+        self.ivars().pending_key.take()
+    }
+
+    pub fn reveal(&self, path: &str) {
+        if let Some(index) = self.index_of(path) {
+            self.ivars().table.scrollRowToVisible(index as isize);
+        }
+    }
+
     fn count_visible(&self) {
         for index in self.visible_rows() {
             if let Some(row) = self.row(index as isize).filter(needs_count) {
@@ -833,7 +855,11 @@ pub fn table(
         bottom: 4.0,
         right: 0.0,
     });
-    let table = NSTableView::initWithFrame(NSTableView::alloc(mtm), NSRect::ZERO);
+    let table = if flat {
+        NSTableView::initWithFrame(NSTableView::alloc(mtm), NSRect::ZERO)
+    } else {
+        Retained::into_super(FilesTable::new(mtm))
+    };
     let column = NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), ns_string!("file"));
     column.setResizingMask(NSTableColumnResizingOptions::AutoresizingMask);
     table.addTableColumn(&column);
@@ -863,6 +889,7 @@ pub fn table(
         waiting: RefCell::new(None),
         cancelled: Cell::new(false),
         renamed: RefCell::new(None),
+        pending_key: Cell::new(None),
     });
     let list: Retained<FileList> = unsafe { msg_send![super(list), init] };
     if flat {

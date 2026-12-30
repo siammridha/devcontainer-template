@@ -100,7 +100,7 @@ struct RailItem {
 }
 
 pub struct Ivars {
-    project: Project,
+    pub(super) project: Project,
     window: Retained<NSWindow>,
     bar: Retained<Bar>,
     floating: Cell<bool>,
@@ -123,19 +123,21 @@ pub struct Ivars {
     reading: Cell<bool>,
     reread: Cell<bool>,
     throttle: RefCell<Throttle>,
-    file_list: RefCell<Option<Retained<FileList>>>,
+    pub(super) file_list: RefCell<Option<Retained<FileList>>>,
     history: RefCell<Option<Retained<HistoryView>>>,
     repo: RefCell<Option<Option<Repo>>>,
-    expanded: RefCell<HashSet<String>>,
+    pub(super) expanded: RefCell<HashSet<String>>,
     /// The row last clicked, which New File and New Folder go next to.
-    selected_path: RefCell<Option<String>>,
-    selection: RefCell<Vec<String>>,
+    pub(super) selected_path: RefCell<Option<String>>,
+    pub(super) selection: RefCell<Vec<String>>,
     /// Where a Shift-click range starts: the last row clicked without Shift.
-    anchor: RefCell<Option<String>>,
+    pub(super) anchor: RefCell<Option<String>>,
     /// Empty folders made here, which git does not list.
     new_folders: RefCell<Vec<String>>,
     /// A just-made item whose name field opens once its row is shown.
-    to_rename: RefCell<Option<String>>,
+    pub(super) to_rename: RefCell<Option<String>>,
+    /// The letters typed to select a row, and when the last one came.
+    pub(super) typed: RefCell<(String, Option<Instant>)>,
     /// Sessions whose window closed; the next session list tells detached from ended.
     closed_sessions: RefCell<Vec<String>>,
     git_reading: Cell<bool>,
@@ -381,6 +383,18 @@ define_class!(
             }
         }
 
+        #[unsafe(method(filesKey:))]
+        fn files_key_pressed(&self, list: &FileList) {
+            if let Some(key) = list.take_key() {
+                self.files_key(key);
+            }
+        }
+
+        #[unsafe(method(selectAll:))]
+        fn select_all_rows(&self, _sender: Option<&AnyObject>) {
+            self.select_all();
+        }
+
         #[unsafe(method(renameFile:))]
         fn rename_file(&self, sender: &NSMenuItem) {
             if let Some(path) = menu_path(sender) {
@@ -411,7 +425,11 @@ define_class!(
         // A disabled item lets Cmd-Delete reach the text field or terminal that has focus.
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
-            item.action() != Some(sel!(trashSelected:)) || self.can_trash_selection()
+            match item.action() {
+                Some(action) if action == sel!(trashSelected:) => self.can_trash_selection(),
+                Some(action) if action == sel!(selectAll:) => self.files_focused(),
+                _ => true,
+            }
         }
 
         #[unsafe(method(syncAction:))]
@@ -658,6 +676,7 @@ impl ProjectWindow {
             anchor: RefCell::new(None),
             new_folders: RefCell::new(Vec::new()),
             to_rename: RefCell::new(None),
+            typed: RefCell::new((String::new(), None)),
             closed_sessions: RefCell::new(Vec::new()),
             git_reading: Cell::new(false),
             git_again: Cell::new(false),
@@ -894,7 +913,7 @@ impl ProjectWindow {
         ivars.watched_git_dir.replace(watching.then_some(git_dir));
     }
 
-    fn open_file(&self, path: &str, view: View, status: Option<git::Status>) {
+    pub(super) fn open_file(&self, path: &str, view: View, status: Option<git::Status>) {
         let ivars = self.ivars();
         let git_dir = match &*ivars.repo.borrow() {
             Some(Some(repo)) => Some(repo.git_dir.clone()),
@@ -1414,7 +1433,7 @@ impl ProjectWindow {
         );
     }
 
-    fn show_selected_view(&self) {
+    pub(super) fn show_selected_view(&self) {
         let ivars = self.ivars();
         let index = ivars.selected.get();
         let running = matches!(*ivars.state.borrow(), Some(State::Running { .. }));
@@ -1694,8 +1713,18 @@ impl ProjectWindow {
                 .is_some_and(|list| list.has_focus())
     }
 
+    fn files_focused(&self) -> bool {
+        let ivars = self.ivars();
+        ivars.selected.get() == FILES
+            && ivars
+                .file_list
+                .borrow()
+                .as_ref()
+                .is_some_and(|list| list.has_focus())
+    }
+
     /// Selects just this path, as a plain click does.
-    fn select_one(&self, path: Option<String>) {
+    pub(super) fn select_one(&self, path: Option<String>) {
         let ivars = self.ivars();
         ivars.selected_path.replace(path.clone());
         ivars.anchor.replace(path.clone());
@@ -1814,7 +1843,7 @@ fn action_words(doing: &str) -> (&'static str, &'static str, &'static str) {
     }
 }
 
-fn list_dir(dir: &std::path::Path) -> Vec<String> {
+pub(super) fn list_dir(dir: &std::path::Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
