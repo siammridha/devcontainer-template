@@ -346,7 +346,7 @@ impl ProjectWindow {
         }
     }
 
-    /// Marks these items as the ones the next Paste moves; empty ends the cut.
+    /// Empty ends the cut.
     pub(super) fn mark_cut(&self, paths: Vec<PathBuf>) {
         let cut = &self.ivars().cut;
         if *cut.borrow() != paths {
@@ -440,7 +440,6 @@ impl ProjectWindow {
         self.start_transfer(Transfer::new(items, false, Verb::Move));
     }
 
-    /// Makes "New Folder With Items" next to the items, moves them in, then opens its name field.
     pub(super) fn new_folder_with(&self, paths: &[String]) {
         let ivars = self.ivars();
         self.end_rename();
