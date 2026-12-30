@@ -57,7 +57,7 @@ pub fn change_rows(changes: &[Change]) -> Vec<FileRow> {
 }
 
 // VS Code's default `files.exclude`.
-const HIDDEN: [&str; 6] = [".git", ".svn", ".hg", "CVS", ".DS_Store", "Thumbs.db"];
+pub const HIDDEN: [&str; 6] = [".git", ".svn", ".hg", "CVS", ".DS_Store", "Thumbs.db"];
 
 #[derive(Default)]
 struct Dir {

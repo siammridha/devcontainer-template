@@ -3,6 +3,7 @@ pub mod config;
 pub mod container;
 pub mod diff;
 pub mod env;
+pub mod file_nav;
 pub mod git;
 pub mod history;
 pub mod host;
