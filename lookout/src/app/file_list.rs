@@ -1,9 +1,12 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::rc::Rc;
 use std::time::SystemTime;
 
-use objc2::rc::Retained;
+use block2::RcBlock;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{
     AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
@@ -11,29 +14,33 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAccessibility, NSColor, NSControl, NSControlTextEditingDelegate, NSDragOperation,
-    NSDraggingSession, NSEvent, NSEventType, NSFocusRingType, NSFont, NSFontAttributeName,
-    NSFontDescriptor, NSFontWeightBold, NSForegroundColorAttributeName,
-    NSLayoutConstraintOrientation, NSMenu, NSMenuItem, NSPasteboardWriting, NSRectFill,
-    NSResponder, NSScrollView, NSStrikethroughStyleAttributeName, NSTableColumn,
-    NSTableColumnResizingOptions, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
+    NSDraggingInfo, NSDraggingSession, NSEvent, NSEventModifierFlags, NSEventType,
+    NSFilePromiseReceiver, NSFocusRingType, NSFont, NSFontAttributeName, NSFontDescriptor,
+    NSFontWeightBold, NSForegroundColorAttributeName, NSLayoutConstraintOrientation, NSMenu,
+    NSMenuItem, NSPasteboardTypeFileURL, NSPasteboardWriting, NSRectFill, NSResponder,
+    NSScrollView, NSStrikethroughStyleAttributeName, NSTableColumn, NSTableColumnResizingOptions,
+    NSTableView, NSTableViewDataSource, NSTableViewDelegate,
+    NSTableViewDraggingDestinationFeedbackStyle, NSTableViewDropOperation,
     NSTableViewGridLineStyle, NSTableViewSelectionHighlightStyle, NSTableViewStyle,
     NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTextView, NSView,
     NSViewBoundsDidChangeNotification, NSWindowDelegate,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSBundle, NSData, NSDictionary,
-    NSEdgeInsets, NSIndexSet, NSMutableIndexSet, NSNotification, NSNotificationCenter, NSNumber,
-    NSPoint, NSRect, NSSize, NSString, NSURL, ns_string,
+    NSEdgeInsets, NSError, NSIndexSet, NSMutableIndexSet, NSNotification, NSNotificationCenter,
+    NSNumber, NSOperationQueue, NSPoint, NSRect, NSSize, NSString, NSURL, ns_string,
 };
 use objc2_quick_look_ui::{
     QLPreviewItem, QLPreviewPanel, QLPreviewPanelDataSource, QLPreviewPanelDelegate,
 };
 
 use lookout::file_nav::Key;
+use lookout::file_ops;
 use lookout::git::{self, Status};
 use lookout::icons::Icon;
 use lookout::tree::{FileRow, Kind};
 
+use super::file_actions::file_urls;
 use super::files_table::FilesTable;
 use super::style::{
     ButtonStyle, DIM, GIT_ADDED, GIT_CONFLICT, GIT_DELETED, GIT_IGNORED, GIT_MODIFIED,
@@ -475,6 +482,36 @@ pub struct ListIvars {
     cancelled: Cell<bool>,
     renamed: RefCell<Option<Renamed>>,
     pending_key: Cell<Option<Key>>,
+    pending_drop: RefCell<Option<PendingDrop>>,
+    drops: Cell<u32>,
+}
+
+pub struct PendingDrop {
+    pub items: Vec<PathBuf>,
+    pub into: String,
+    pub copy: bool,
+    pub folder: Option<DropFolder>,
+}
+
+pub struct DropFolder(PathBuf);
+
+impl Drop for DropFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+enum Dragged {
+    Files(Vec<PathBuf>),
+    Promises,
+}
+
+struct Receiving {
+    list: Weak<FileList>,
+    into: String,
+    folder: RefCell<Option<DropFolder>>,
+    left: Cell<usize>,
+    items: RefCell<Vec<PathBuf>>,
 }
 
 /// A finished rename: the path, and the typed name unless Escape was pressed.
@@ -590,6 +627,49 @@ define_class!(
             }
             if let Some(target) = &target {
                 let _: () = unsafe { msg_send![&**target, filesDragEnded: self] };
+            }
+        }
+
+        #[unsafe(method(tableView:validateDrop:proposedRow:proposedDropOperation:))]
+        fn validate_drop(
+            &self,
+            table: &NSTableView,
+            info: &ProtocolObject<dyn NSDraggingInfo>,
+            _row: isize,
+            _operation: NSTableViewDropOperation,
+        ) -> NSDragOperation {
+            let Some((_, into, copy)) = self.plan_drop(table, info) else {
+                return NSDragOperation::None;
+            };
+            let folder = self.index_of(&into).map_or(-1, |i| i as isize);
+            table.setDropRow_dropOperation(folder, NSTableViewDropOperation::On);
+            if copy {
+                NSDragOperation::Copy
+            } else {
+                NSDragOperation::Move
+            }
+        }
+
+        #[unsafe(method(tableView:acceptDrop:row:dropOperation:))]
+        fn accept_drop(
+            &self,
+            table: &NSTableView,
+            info: &ProtocolObject<dyn NSDraggingInfo>,
+            _row: isize,
+            _operation: NSTableViewDropOperation,
+        ) -> bool {
+            match self.plan_drop(table, info) {
+                Some((Dragged::Files(items), into, copy)) => {
+                    self.send_drop(PendingDrop {
+                        items,
+                        into,
+                        copy,
+                        folder: None,
+                    });
+                    true
+                }
+                Some((Dragged::Promises, into, _)) => self.receive(info, into),
+                None => false,
             }
         }
     }
@@ -859,6 +939,127 @@ impl FileList {
         self.ivars().drag_ended_in_trash.take()
     }
 
+    pub fn take_drop(&self) -> Option<PendingDrop> {
+        self.ivars().pending_drop.take()
+    }
+
+    fn send_drop(&self, drop: PendingDrop) {
+        let ivars = self.ivars();
+        ivars.pending_drop.replace(Some(drop));
+        if let Some(target) = ivars.table.target() {
+            let _: () = unsafe { msg_send![&*target, filesDropped: self] };
+        }
+    }
+
+    // Called on every pointer move of a drag, so no git reads or folder scans here.
+    fn plan_drop(
+        &self,
+        table: &NSTableView,
+        info: &ProtocolObject<dyn NSDraggingInfo>,
+    ) -> Option<(Dragged, String, bool)> {
+        let ivars = self.ivars();
+        if ivars.flat {
+            return None;
+        }
+        let point = table.convertPoint_fromView(info.draggingLocation(), None);
+        let over = usize::try_from(table.rowAtPoint(point)).ok();
+        let into = file_ops::drop_dir(&ivars.rows.borrow(), over);
+        let board = info.draggingPasteboard();
+        let items = file_urls(&board);
+        if items.is_empty() {
+            board.availableTypeFromArray(&NSFilePromiseReceiver::readableDraggedTypes())?;
+            return Some((Dragged::Promises, into, true));
+        }
+        let option = NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option);
+        let movable = info
+            .draggingSourceOperationMask()
+            .contains(NSDragOperation::Move);
+        let copy = file_ops::drop_copies(file_ops::same_disk(&items[0], &ivars.project), option)
+            || !movable;
+        file_ops::can_drop(&items, &ivars.project.join(&into), copy).then_some((
+            Dragged::Files(items),
+            into,
+            copy,
+        ))
+    }
+
+    fn receive(&self, info: &ProtocolObject<dyn NSDraggingInfo>, into: String) -> bool {
+        let ivars = self.ivars();
+        let classes = NSArray::from_slice(&[NSFilePromiseReceiver::class()]);
+        let read = unsafe {
+            info.draggingPasteboard()
+                .readObjectsForClasses_options(&classes, None)
+        };
+        let receivers: Vec<Retained<NSFilePromiseReceiver>> = read
+            .map(|objects| {
+                objects
+                    .iter()
+                    .filter_map(|o| o.downcast::<NSFilePromiseReceiver>().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if receivers.is_empty() {
+            return false;
+        }
+        let n = ivars.drops.get();
+        ivars.drops.set(n.wrapping_add(1));
+        let path = std::env::temp_dir().join(format!("lookout-drop-{}-{n}", std::process::id()));
+        if std::fs::create_dir_all(&path).is_err() {
+            return false;
+        }
+        let destination = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+        let shared = Rc::new(Receiving {
+            list: Weak::new(self),
+            into,
+            folder: RefCell::new(Some(DropFolder(path))),
+            left: Cell::new(0),
+            items: RefCell::new(Vec::new()),
+        });
+        let state = Rc::clone(&shared);
+        let reader = RcBlock::new(move |url: NonNull<NSURL>, error: *mut NSError| {
+            if state.left.get() == 0 {
+                return;
+            }
+            if error.is_null()
+                && let Some(path) = unsafe { url.as_ref() }.path()
+            {
+                state
+                    .items
+                    .borrow_mut()
+                    .push(PathBuf::from(path.to_string()));
+            }
+            state.left.set(state.left.get() - 1);
+            if state.left.get() > 0 {
+                return;
+            }
+            let folder = state.folder.take();
+            if let Some(list) = state.list.load() {
+                list.send_drop(PendingDrop {
+                    items: state.items.take(),
+                    into: state.into.clone(),
+                    copy: true,
+                    folder,
+                });
+            }
+        });
+        let options = NSDictionary::new();
+        let queue = NSOperationQueue::mainQueue();
+        for receiver in &receivers {
+            unsafe {
+                receiver.receivePromisedFilesAtDestination_options_operationQueue_reader(
+                    &destination,
+                    &options,
+                    &queue,
+                    &reader,
+                )
+            };
+        }
+        // fileNames is only filled once receiving has begun.
+        let files = receivers.iter().map(|r| r.fileNames().count().max(1)).sum();
+        shared.left.set(files);
+        true
+    }
+
     pub fn reveal(&self, path: &str) {
         if let Some(index) = self.index_of(path) {
             self.ivars().table.scrollRowToVisible(index as isize);
@@ -1068,6 +1269,8 @@ pub fn table(
         cancelled: Cell::new(false),
         renamed: RefCell::new(None),
         pending_key: Cell::new(None),
+        pending_drop: RefCell::new(None),
+        drops: Cell::new(0),
     });
     let list: Retained<FileList> = unsafe { msg_send![super(list), init] };
     if flat {
@@ -1092,6 +1295,12 @@ pub fn table(
         table.setDraggingSourceOperationMask_forLocal(
             NSDragOperation::Copy | NSDragOperation::Move,
             true,
+        );
+        let types = NSFilePromiseReceiver::readableDraggedTypes()
+            .arrayByAddingObject(unsafe { NSPasteboardTypeFileURL });
+        table.registerForDraggedTypes(&types);
+        table.setDraggingDestinationFeedbackStyle(
+            NSTableViewDraggingDestinationFeedbackStyle::Regular,
         );
     }
     unsafe {

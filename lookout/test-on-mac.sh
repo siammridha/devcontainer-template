@@ -897,17 +897,29 @@ files_test_at() {
 	[ "$_shut" = open ] && return 0
 	files_click folder.files-test && files_row_gone file.files-test/a.txt && files_selected_is files-test
 }
-# Closes every folder, then clicks the empty part of the Files list under the rows, which selects nothing and gives the list focus.
-files_none() {
-	lk_press "$FW" files.collapse && files_row_gone file.files-test/a.txt || return 1
+# Prints a point in the empty part of the Files list under the rows.
+files_empty_point() {
 	read_rect "$(lk_rect "$FW" AXScrollArea "scroll area" | awk '{ printf "%d %d %d %d\n", $1, $2, $3, $4 }')"
 	_bottom=$(lk_elements "$FW" | awk -F'\t' '$8 ~ /^files\.(file|folder)\./ && $5 + $7 > b { b = $5 + $7 } END { printf "%d\n", b }')
 	_y=$((RY + RH - 12))
-	says "list; bottom of the last row; click at y" "$RX $RY $RW $RH; $_bottom; $_y"
+	says "list; bottom of the last row; empty point y" "$RX $RY $RW $RH; $_bottom; $_y"
 	[ "$RH" -gt 0 ] && [ "$_y" -gt "$_bottom" ] || return 1
+	echo "$((RX + RW / 2)) $_y"
+}
+# Closes every folder, then clicks the empty part of the Files list under the rows, which selects nothing and gives the list focus.
+files_none() {
+	lk_press "$FW" files.collapse && files_row_gone file.files-test/a.txt || return 1
+	_empty=$(files_empty_point) || return 1
 	lk_front "$FW"
-	click_at $((RX + RW / 2)) "$_y"
+	# shellcheck disable=SC2086
+	click_at $_empty
 	files_selected_is ""
+}
+# Prints the centre of the Files row files.$1.
+files_row_at() {
+	_ra=$(lk_find "$FW" AXButton "files.$1" | head -1)
+	says "files.$1 at" "${_ra:-none}"
+	[ -n "$_ra" ] && echo "$_ra"
 }
 # Presses ↓ once for each row from the one selected row down to $1, then waits for $1 to be selected.
 files_down_to() {
@@ -973,6 +985,7 @@ make_files_big() {
 }
 FINDER_DIR="$HERE/build/files-finder"
 CLASH_COPY="An item named “a.txt” already exists in this location. Do you want to replace it with the one you're copying?"
+CLASH_MOVE="An item named “a.txt” already exists in this location. Do you want to replace it with the one you're moving?"
 COPY_FAILED="Couldn't copy files-test"
 # Prints the folder of each Finder window, front first.
 finder_windows() {
@@ -1024,10 +1037,13 @@ finder_select() {
 	osascript -e "set f to (POSIX file \"$_want\") as alias" -e 'tell application "Finder"' -e 'activate' -e 'select f' -e 'end tell' >/dev/null 2>>"$RESULTS" || return 1
 	wait_until 5 "$1 selected in Finder" '[ "$(finder_selection)" = "$_want" ]'
 }
+finder_front() {
+	osascript -e 'tell application "Finder" to activate' >/dev/null 2>>"$RESULTS"
+	wait_until 5 "Finder in front at files-finder" 'finder_in_front "$FINDER_DIR"'
+}
 # Brings Finder to the front at files-finder and presses ⌘ and $1 there.
 finder_key() {
-	osascript -e 'tell application "Finder" to activate' >/dev/null 2>>"$RESULTS"
-	wait_until 5 "Finder in front at files-finder" 'finder_in_front "$FINDER_DIR"' || return 1
+	finder_front || return 1
 	osascript -e "tell application \"System Events\" to keystroke \"$1\" using command down" >/dev/null 2>>"$RESULTS"
 }
 # Prints the path of each file URL on the general pasteboard.
@@ -1076,6 +1092,26 @@ clash_apply_all() {
 # A retry can start with the sheet still open from the try before.
 clash_sheet_closed() {
 	! clash_sheet_open || clash_press Stop
+}
+# Prints a point at the start of the name of $1 in Finder's front window; Finder can hide the extension.
+finder_item_at() {
+	osascript -e 'tell application "System Events" to tell process "Finder"' -e 'repeat with e in (entire contents of window 1)' -e 'try' -e "if (value of e as text) is in {\"$1\", \"${1%.*}\"} then" -e 'set {x, y} to position of e' -e 'set {w, h} to size of e' -e 'return ((x + 12) as text) & " " & ((y + h div 2) as text)' -e 'end if' -e 'end try' -e 'end repeat' -e 'end tell' 2>>"$RESULTS"
+}
+# Is the point $2 $3 outside the rectangle $1?
+outside() {
+	read_rect "$1"
+	[ "$2" -lt "$RX" ] || [ "$2" -ge $((RX + RW)) ] || [ "$3" -lt "$RY" ] || [ "$3" -ge $((RY + RH)) ]
+}
+# Is the left button down with the pointer within 2 points of $1 $2?
+pointer_held_at() {
+	[ "$(osascript -l JavaScript -e "ObjC.import('CoreGraphics'); const p = \$.CGEventGetLocation(\$.CGEventCreate(null)); \$.CGEventSourceButtonState(0, 0) && Math.abs(p.x - $1) <= 2 && Math.abs(p.y - $2) <= 2" 2>>"$RESULTS")" = true ]
+}
+# Puts a.txt, b.txt and box/inner.txt back in files-test as make_files_test made them, with nothing left from a drop.
+drop_reset() {
+	clash_sheet_closed || return 1
+	rm -rf "$FIX/a.txt" "$FIX/files-test/c.txt" "$FIX/files-test/from-finder.txt" "$FIX/files-test/box"
+	mkdir -p "$FIX/files-test/box" || return 1
+	for _f in a.txt b.txt box/inner.txt; do echo "$_f" >"$FIX/files-test/$_f"; done
 }
 # Prints each item in files-test/box with its content, joined by |.
 box_state() {
@@ -1398,7 +1434,7 @@ clean_fixture() {
 	for f in m3 m4; do
 		[ -e "$FIX/.devcontainer/devcontainer-lock.json.$f" ] && mv "$FIX/.devcontainer/devcontainer-lock.json.$f" "$FIX/.devcontainer/devcontainer-lock.json"
 	done
-	rm -rf "$FIX/m3-new.ts" "$FIX/m3-ignored" "$FIX/m4-new.rs" "$FIX/m4-notes.md" "$FIX/m4-page.html" "$FIX/m10-typed.txt" "$FIX/untitled" "$FIX/untitled folder" "$FIX/m10-menu.txt" "$FIX/m10-renamed.txt" "$FIX/m10-stack.txt" "$FIX/files-test" "$FIXB/CVS"
+	rm -rf "$FIX/m3-new.ts" "$FIX/m3-ignored" "$FIX/m4-new.rs" "$FIX/m4-notes.md" "$FIX/m4-page.html" "$FIX/m10-typed.txt" "$FIX/untitled" "$FIX/untitled folder" "$FIX/m10-menu.txt" "$FIX/m10-renamed.txt" "$FIX/m10-stack.txt" "$FIX/files-test" "$FIX/a.txt" "$FIXB/CVS"
 	# A run stopped inside M5 or M6 left its values here; the subshell keeps them out of this run.
 	if [ -f "$HERE/build/leftover.sh" ]; then
 		(. "$HERE/build/leftover.sh" && m5_cleanup; m6_cleanup) >/dev/null 2>&1
@@ -1903,6 +1939,29 @@ case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host) ;; *)
 			skip "Apply to all with Stop" "the sheet with Apply to all on ⌘V of a.txt and b.txt on box"
 		fi
 		check "⌘C on files-test, then ⌘V on files-test/box, shows $COPY_FAILED" 'clash_sheet_closed && files_test_at open && lk -e "keystroke \"c\" using command down" >/dev/null && pasteboard_is "$FIX/files-test" && files_down_to files-test/box && lk -e "keystroke \"v\" using command down" >/dev/null && wait_has "$FW" "$COPY_FAILED" 5 && [ ! -e "$FIX/files-test/box/files-test" ]'
+		if check "dragging files-test/a.txt onto box moves it into box, selects box/a.txt and opens box" 'drop_reset && files_test_at open && from=$(files_row_at file.files-test/a.txt) && to=$(files_row_at folder.files-test/box) && lk_front "$FW" && drag_to $from $to - 1 && wait_until 5 "a.txt to move into box" "[ -f \"\$FIX/files-test/box/a.txt\" ] && [ ! -e \"\$FIX/files-test/a.txt\" ]" && files_selected_is files-test/box/a.txt && files_row_shows file.files-test/box/inner.txt'; then
+			check "⌘Z after the drop puts a.txt back" 'undo_item_is "Undo Move of “a.txt”" && lk -e "keystroke \"z\" using command down" >/dev/null && wait_until 5 "a.txt back in files-test" "[ -f \"\$FIX/files-test/a.txt\" ] && [ ! -e \"\$FIX/files-test/box/a.txt\" ]"'
+		else
+			skip "⌘Z after a drop" "a.txt dragged onto box and moved into it"
+		fi
+		check "the same drag with ⌥ copies a.txt into box" 'drop_reset && files_test_at open && from=$(files_row_at file.files-test/a.txt) && to=$(files_row_at folder.files-test/box) && lk_front "$FW" && drag_to $from $to option 1 && wait_until 5 "box/a.txt on disk" "[ -f \"\$FIX/files-test/box/a.txt\" ]" && [ -f "$FIX/files-test/a.txt" ]'
+		check "dragging files-test/box/a.txt onto the files-test/b.txt row moves it into files-test" 'drop_reset && echo box-a >"$FIX/files-test/box/a.txt" && rm "$FIX/files-test/a.txt" && files_test_at open && files_click folder.files-test/box && files_row_shows file.files-test/box/a.txt && from=$(files_row_at file.files-test/box/a.txt) && to=$(files_row_at file.files-test/b.txt) && lk_front "$FW" && drag_to $from $to - 1 && wait_until 5 "box/a.txt to move into files-test" "[ \"\$(cat \"\$FIX/files-test/a.txt\" 2>/dev/null)\" = box-a ] && [ ! -e \"\$FIX/files-test/box/a.txt\" ]"'
+		check "dragging files-test/a.txt onto the empty part under the rows moves it to the top folder" 'drop_reset && files_test_at open && from=$(files_row_at file.files-test/a.txt) && to=$(files_empty_point) && lk_front "$FW" && drag_to $from $to - 1 && wait_until 5 "a.txt to move to the top folder" "[ -f \"\$FIX/a.txt\" ] && [ ! -e \"\$FIX/files-test/a.txt\" ]" && rm "$FIX/a.txt"'
+		check "dragging box onto the box/inner.txt row changes nothing on disk" 'drop_reset && files_test_at open && files_click folder.files-test/box && files_row_shows file.files-test/box/inner.txt && before=$(cd "$FIX/files-test" && find . | sort | paste -sd " " -) && from=$(files_row_at folder.files-test/box) && to=$(files_row_at file.files-test/box/inner.txt) && lk_front "$FW" && drag_to $from $to - 1 && files_row_shows file.files-test/box/inner.txt && ! clash_sheet_open && after=$(cd "$FIX/files-test" && find . | sort | paste -sd " " -) && says "files-test before; after" "$before; $after" && [ "$after" = "$before" ]'
+		if check "a clash on dropping a.txt onto box, which has an a.txt, shows the name-clash sheet" 'drop_reset && echo box-a >"$FIX/files-test/box/a.txt" && files_test_at open && from=$(files_row_at file.files-test/a.txt) && to=$(files_row_at folder.files-test/box) && lk_front "$FW" && drag_to $from $to - 1 && clash_sheet_shows "$CLASH_MOVE"'; then
+			check "Stop leaves a.txt and box/a.txt as they were" 'clash_press Stop && [ "$(cat "$FIX/files-test/a.txt")" = a.txt ] && [ "$(cat "$FIX/files-test/box/a.txt")" = box-a ]'
+		else
+			skip "Stop on the drop clash" "the name-clash sheet on dropping a.txt onto box"
+		fi
+		# Rows that come in during a drag wait for it to end, so the drop still lands on box.
+		check "a new files-test/c.txt during a held drag onto box changes the Changes badge, and a.txt still drops into box" 'held=1 dpid=; drop_reset && files_test_at open && from=$(files_row_at file.files-test/a.txt) && to=$(files_row_at folder.files-test/box) && badge=$(changes_badge) && says "Changes badge before" "${badge:-none}" && lk_front "$FW" && { drag_to $from $to - 8 & dpid=$!; } && wait_until 5 "the drag to hold over box" "pointer_held_at $to" && echo c.txt >"$FIX/files-test/c.txt" && wait_until 6 "the Changes badge to change" "[ \"\$(changes_badge)\" != \"\$badge\" ]" && held=0; says "Changes badge during the drag" "$(changes_badge)"; [ -z "$dpid" ] || wait_until 12 "the drag to finish" "! kill -0 $dpid 2>/dev/null" || { kill $dpid 2>/dev/null; release_mouse; }; [ $held = 0 ] && wait_until 5 "a.txt to move into box" "[ -f \"\$FIX/files-test/box/a.txt\" ] && [ ! -e \"\$FIX/files-test/a.txt\" ]"; ok=$?; rm -f "$FIX/files-test/c.txt"; [ $ok = 0 ]'
+		if check "a Finder window at files-finder shows from-finder.txt" 'finder_close && rm -rf "$FINDER_DIR" && mkdir -p "$FINDER_DIR" && echo from-finder.txt >"$FINDER_DIR/from-finder.txt" && finder_open "$FINDER_DIR" && wait_until 5 "from-finder.txt in the Finder window" "finder_item_at from-finder.txt | grep -q ."'; then
+			check "dragging from-finder.txt from Finder onto box moves it out of files-finder" 'drop_reset && { [ -f "$FINDER_DIR/from-finder.txt" ] || echo from-finder.txt >"$FINDER_DIR/from-finder.txt"; } && files_test_at open && to=$(files_row_at folder.files-test/box) && finder_front && from=$(finder_item_at from-finder.txt) && says "from-finder.txt in Finder at" "${from:-none}" && [ -n "$from" ] && outside "$(win_rect "$FW")" $from && outside "$(finder_rect)" $to && drag_to $from $to - 1 && wait_until 5 "from-finder.txt to move into box" "[ -f \"\$FIX/files-test/box/from-finder.txt\" ] && [ ! -e \"\$FINDER_DIR/from-finder.txt\" ]"'
+			check "the same Finder drag with ⌥ copies from-finder.txt into box, and it stays in files-finder" 'drop_reset && { [ -f "$FINDER_DIR/from-finder.txt" ] || echo from-finder.txt >"$FINDER_DIR/from-finder.txt"; } && files_test_at open && to=$(files_row_at folder.files-test/box) && finder_front && from=$(finder_item_at from-finder.txt) && says "from-finder.txt in Finder at" "${from:-none}" && [ -n "$from" ] && outside "$(win_rect "$FW")" $from && outside "$(finder_rect)" $to && drag_to $from $to option 1 && wait_until 5 "box/from-finder.txt on disk" "[ -f \"\$FIX/files-test/box/from-finder.txt\" ]" && [ -f "$FINDER_DIR/from-finder.txt" ]'
+		else
+			skip "the Finder drags onto box" "a Finder window at files-finder showing from-finder.txt"
+		fi
+		check "the Finder window at files-finder closes, the folder is removed, and files-test is as it was" 'finder_close && rm -rf "$FINDER_DIR" && drop_reset'
 		if check "files-test/big is made with 500 folders of 10 files" 'make_files_big && files_test_at open && files_row_shows folder.files-test/big 15' 60; then
 			# Shift-↓ puts the cursor on box, the row after big's last file, so the list scrolls that file into view.
 			if check "Option-→ on big and box shows big/d499/f9.txt within 5 s" 'files_test_at open && files_down_to files-test/big && lk -e "key code 125 using shift down" >/dev/null && files_selected_is "files-test/big files-test/box" && t0=$(date +%s) && lk -e "key code 124 using option down" >/dev/null && files_row_shows file.files-test/big/d499/f9.txt 5 && says "it showed in" "$(($(date +%s) - t0)) s"'; then

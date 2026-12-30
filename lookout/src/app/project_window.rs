@@ -42,7 +42,7 @@ use lookout::tree::{self, Kind as TreeKind, change_rows, tree_rows};
 
 use super::disk::MacDisk;
 use super::file_actions::{self, UndoStep};
-use super::file_list::{self, FileList};
+use super::file_list::{self, DropFolder, FileList};
 use super::file_window::View;
 use super::history_view::{self, HistoryView};
 use super::list_view::Button;
@@ -160,6 +160,7 @@ pub struct Ivars {
     watched_git_dir: RefCell<Option<Option<PathBuf>>>,
     pub(super) undo: Retained<NSUndoManager>,
     pub(super) transfer: RefCell<Option<Transfer>>,
+    pub(super) drop_folder: RefCell<Option<DropFolder>>,
 }
 
 define_class!(
@@ -423,6 +424,13 @@ define_class!(
         fn files_drag_ended(&self, list: &FileList) {
             if !list.take_ended_in_trash() {
                 self.drag_ended();
+            }
+        }
+
+        #[unsafe(method(filesDropped:))]
+        fn files_dropped(&self, list: &FileList) {
+            if let Some(drop) = list.take_drop() {
+                self.dropped(drop);
             }
         }
 
@@ -758,6 +766,7 @@ impl ProjectWindow {
             watched_git_dir: RefCell::new(None),
             undo: NSUndoManager::new(mtm),
             transfer: RefCell::new(None),
+            drop_folder: RefCell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         let ivars = this.ivars();

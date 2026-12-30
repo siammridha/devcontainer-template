@@ -22,7 +22,7 @@ use lookout::file_ops::{self, Clash, Done, Next, Step, Transfer, Verb};
 use lookout::tree::{self, FileRow, Kind};
 
 use super::disk::MacDisk;
-use super::file_list;
+use super::file_list::{self, PendingDrop};
 use super::file_window::View;
 use super::project_window::{ProjectWindow, list_dir};
 use super::toast::Tone;
@@ -329,6 +329,29 @@ impl ProjectWindow {
         self.start_transfer(Transfer::new(items, true, Verb::Duplicate));
     }
 
+    pub(super) fn dropped(&self, drop: PendingDrop) {
+        let ivars = self.ivars();
+        let list = ivars.file_list.borrow().clone();
+        if let Some(list) = list {
+            list.end_rename();
+        }
+        let into = ivars.project.path.join(&drop.into);
+        let paths: Vec<String> = drop
+            .items
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let items = tree::outermost(&paths)
+            .into_iter()
+            .map(|src| (PathBuf::from(src), into.clone()))
+            .collect();
+        if ivars.transfer.borrow().is_none() {
+            ivars.drop_folder.replace(drop.folder);
+        }
+        let verb = if drop.copy { Verb::Copy } else { Verb::Move };
+        self.start_transfer(Transfer::new(items, drop.copy, verb));
+    }
+
     pub(super) fn start_transfer(&self, t: Transfer) {
         let slot = &self.ivars().transfer;
         if slot.borrow().is_some() {
@@ -353,6 +376,7 @@ impl ProjectWindow {
                 placed,
                 errors,
             } => {
+                drop(ivars.drop_folder.take());
                 if let Some(step) = step {
                     let root = &ivars.project.path;
                     let picked: Vec<String> = placed
@@ -431,10 +455,12 @@ pub(super) fn can_paste_files() -> bool {
 }
 
 fn pasted_files() -> Vec<PathBuf> {
+    file_urls(&NSPasteboard::generalPasteboard())
+}
+
+pub(super) fn file_urls(board: &NSPasteboard) -> Vec<PathBuf> {
     let (classes, options) = file_url_reading();
-    let read = unsafe {
-        NSPasteboard::generalPasteboard().readObjectsForClasses_options(&classes, Some(&options))
-    };
+    let read = unsafe { board.readObjectsForClasses_options(&classes, Some(&options)) };
     read.map(|objects| {
         objects
             .iter()
