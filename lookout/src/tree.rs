@@ -360,6 +360,7 @@ mod tests {
             status,
             added: Some(1),
             removed: Some(0),
+            stage: Default::default(),
         }
     }
 

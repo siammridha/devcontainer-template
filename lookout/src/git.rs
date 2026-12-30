@@ -36,12 +36,19 @@ impl Status {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stage {
+    pub staged: bool,
+    pub unstaged: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     pub path: String,
     pub status: Status,
     pub added: Option<u32>,
     pub removed: Option<u32>,
+    pub stage: Stage,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -135,11 +142,63 @@ pub(crate) fn git(project: &Path, args: &[&str]) -> Cmd {
     Cmd::new("env", &all)
 }
 
+pub fn gitignore_line(existing: &str, rel: &str) -> String {
+    let newline = if existing.is_empty() || existing.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    // A slash before the end ties the pattern to this one path.
+    let start = if rel.trim_end_matches('/').contains('/') {
+        "/"
+    } else if rel.starts_with(['#', '!']) {
+        "\\"
+    } else {
+        ""
+    };
+    let name = rel.trim_end_matches(' ');
+    let spaces = "\\ ".repeat(rel.len() - name.len());
+    format!("{newline}{start}{name}{spaces}\n")
+}
+
+fn owned(args: &[&str]) -> Vec<String> {
+    args.iter().map(|a| a.to_string()).collect()
+}
+
+pub fn stage_args(path: &str) -> Vec<String> {
+    owned(&["add", "--", path])
+}
+
+pub fn unstage_args(path: &str) -> Vec<String> {
+    owned(&["restore", "--staged", "--", path])
+}
+
+pub fn discard_args(path: &str) -> Vec<String> {
+    owned(&[
+        "restore",
+        "--source=HEAD",
+        "--staged",
+        "--worktree",
+        "--",
+        path,
+    ])
+}
+
+pub fn untrack_args(path: &str) -> Vec<String> {
+    owned(&["rm", "--cached", "--quiet", "--", path])
+}
+
+pub fn in_head(project: &Path, path: &str) -> bool {
+    git(project, &["cat-file", "-e", &format!("HEAD:{path}")])
+        .run()
+        .ok
+}
+
 pub fn strip_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     path.strip_prefix(prefix).filter(|p| !p.is_empty())
 }
 
-pub fn parse_status(out: &str, prefix: &str) -> Vec<(String, Status)> {
+pub fn parse_status(out: &str, prefix: &str) -> Vec<(String, Status, Stage)> {
     out.split('\0')
         .filter_map(|entry| {
             let (xy, path) = (entry.get(..2)?, entry.get(3..)?);
@@ -156,7 +215,11 @@ pub fn parse_status(out: &str, prefix: &str) -> Vec<(String, Status)> {
             } else {
                 Status::Modified
             };
-            Some((strip_prefix(path, prefix)?.to_string(), status))
+            let stage = Stage {
+                staged: !xy.starts_with([' ', '?']),
+                unstaged: !xy.ends_with(' '),
+            };
+            Some((strip_prefix(path, prefix)?.to_string(), status, stage))
         })
         .collect()
 }
@@ -384,7 +447,7 @@ pub fn read(project: &Path, with_counts: bool) -> Result<Option<Repo>, String> {
 
     let mut changes: Vec<Change> = parse_status(&status.stdout, prefix)
         .into_iter()
-        .map(|(path, status)| {
+        .map(|(path, status, stage)| {
             let (added, removed) = match counts.as_ref().and_then(|c| c.get(&path)) {
                 Some(&c) => c,
                 None => (None, None),
@@ -394,6 +457,7 @@ pub fn read(project: &Path, with_counts: bool) -> Result<Option<Repo>, String> {
                 status,
                 added,
                 removed,
+                stage,
             }
         })
         .collect();
@@ -420,6 +484,83 @@ pub fn read(project: &Path, with_counts: bool) -> Result<Option<Repo>, String> {
 mod tests {
     use super::*;
     use std::fs;
+
+    fn statuses(out: &str, prefix: &str) -> Vec<(String, Status)> {
+        parse_status(out, prefix)
+            .into_iter()
+            .map(|(path, status, _)| (path, status))
+            .collect()
+    }
+
+    #[test]
+    fn stage_from_xy() {
+        let stage = |staged, unstaged| Stage { staged, unstaged };
+        let out = "M  a\0 M b\0MM c\0?? d\0A  e\0";
+        let got: Vec<_> = parse_status(out, "").into_iter().map(|e| e.2).collect();
+        assert_eq!(
+            got,
+            [
+                stage(true, false),
+                stage(false, true),
+                stage(true, true),
+                stage(false, true),
+                stage(true, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn gitignore_adds_newline_first() {
+        assert_eq!(gitignore_line("target", "a.log"), "\na.log\n");
+        assert_eq!(gitignore_line("", "a.log"), "a.log\n");
+        assert_eq!(gitignore_line("x\n", "a.log"), "a.log\n");
+    }
+
+    #[test]
+    fn gitignore_escapes_specials() {
+        let cases = [
+            ("#n.md", "\\#n.md\n"),
+            ("!x", "\\!x\n"),
+            ("a b ", "a b\\ \n"),
+            ("a  ", "a\\ \\ \n"),
+            ("src/a.log", "/src/a.log\n"),
+            ("build/", "build/\n"),
+            ("web/build/", "/web/build/\n"),
+        ];
+        for (rel, want) in cases {
+            assert_eq!(gitignore_line("", rel), want, "{rel:?}");
+        }
+    }
+
+    #[test]
+    fn discard_args_cover_index_and_tree() {
+        assert_eq!(
+            discard_args("a"),
+            [
+                "restore",
+                "--source=HEAD",
+                "--staged",
+                "--worktree",
+                "--",
+                "a"
+            ]
+        );
+        assert_eq!(stage_args("a"), ["add", "--", "a"]);
+        assert_eq!(unstage_args("a"), ["restore", "--staged", "--", "a"]);
+        assert_eq!(untrack_args("a"), ["rm", "--cached", "--quiet", "--", "a"]);
+    }
+
+    #[test]
+    fn in_head_is_true_only_for_committed_files() {
+        let root = tempfile::tempdir().unwrap();
+        run(root.path(), &["init", "-q"]);
+        fs::write(root.path().join("a"), "x\n").unwrap();
+        run(root.path(), &["add", "a"]);
+        assert!(!in_head(root.path(), "a"));
+        run(root.path(), &["commit", "-qm", "first"]);
+        assert!(in_head(root.path(), "a"));
+        assert!(!in_head(root.path(), "b"));
+    }
 
     #[test]
     fn branch_line_gives_name_upstream_and_counts() {
@@ -458,7 +599,7 @@ mod tests {
             assert_eq!(parse_branch(out), want, "{out:?}");
         }
         assert_eq!(
-            parse_status("## main\0 M a.ts\0", ""),
+            statuses("## main\0 M a.ts\0", ""),
             vec![("a.ts".to_string(), Status::Modified)]
         );
     }
@@ -467,7 +608,7 @@ mod tests {
     fn status_letters_follow_vscode() {
         let out = " M a.ts\0?? new.ts\0D  gone.ts\0 D lost.ts\0A  staged.ts\0MM both.ts\0UU x.ts\0AA y.ts\0DU z.ts\0";
         assert_eq!(
-            parse_status(out, ""),
+            statuses(out, ""),
             vec![
                 ("a.ts".to_string(), Status::Modified),
                 ("new.ts".to_string(), Status::Untracked),
@@ -491,7 +632,7 @@ mod tests {
         .to_vec();
         assert_eq!(letters, ["M", "U", "A", "D", "!"]);
         assert_eq!(
-            parse_status("?? new.ts\0", ""),
+            statuses("?? new.ts\0", ""),
             vec![("new.ts".to_string(), Status::Untracked)]
         );
     }
@@ -500,7 +641,7 @@ mod tests {
     fn paths_outside_the_project_prefix_are_dropped() {
         let out = " M fixture/src/a.ts\0 M other/b.ts\0";
         assert_eq!(
-            parse_status(out, "fixture/"),
+            statuses(out, "fixture/"),
             vec![("src/a.ts".to_string(), Status::Modified)]
         );
     }
@@ -591,6 +732,10 @@ mod tests {
 
         let repo = read(&project, true).unwrap().unwrap();
         let change = |path: &str, status, counts: Option<(u32, u32)>| Change {
+            stage: Stage {
+                staged: false,
+                unstaged: true,
+            },
             path: path.to_string(),
             status,
             added: counts.map(|c| c.0),
