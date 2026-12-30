@@ -1833,7 +1833,8 @@ case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host) ;; *)
 			skip "the Finder copy and paste checks" "a.txt's file on the pasteboard after ⌘C"
 		fi
 		check "the Finder window at files-finder closes and the folder is removed" 'finder_close && rm -rf "$FINDER_DIR"'
-		check "the Edit menu shows Move Item Here only while ⌥ is held" 'plain= held=; lk_front "$FW" && lk -e "key up option" >/dev/null && plain=$(lk_menu_items Edit | cut -d"|" -f1) && lk -e "key down option" >/dev/null && held=$(lk_menu_items Edit | cut -d"|" -f1); lk -e "key up option" >/dev/null; says "Edit without ⌥" "$(printf "%s" "$plain" | paste -sd "," -)"; says "Edit with ⌥ held" "$(printf "%s" "$held" | paste -sd "," -)"; ! printf "%s\n" "$plain" | grep -qxF "Move Item Here" && printf "%s\n" "$held" | grep -qxF "Move Item Here"'
+		# Accessibility lists an alternate item even while ⌥ is up, so its key and modifiers are read instead.
+		check "the Edit menu has Move Item Here ⌥⌘V right after Paste ⌘V" 'lk_front "$FW" && edit=$(lk_menu_items Edit) && pair=$(printf "%s\n" "$edit" | grep -A1 "^Paste|" | paste -sd ";" -) && { [ "$pair" = "Paste|v|0;Move Item Here|v|2" ] || { says "Paste and the item after it" "$pair"; says "Edit menu" "$(printf "%s" "$edit" | paste -sd ";" -)"; false; }; }'
 		if check "⌘D on files-test/a.txt makes a copy.txt and Edit shows Undo Duplicate of “a.txt”" 'rm -f "$FIX/files-test/a copy.txt"; { [ -f "$FIX/files-test/a.txt" ] || echo a.txt >"$FIX/files-test/a.txt"; } && files_test_at open && files_down_to files-test/a.txt && lk -e "keystroke \"d\" using command down" >/dev/null && wait_until 5 "a copy.txt on disk" "[ -f \"\$FIX/files-test/a copy.txt\" ]" && undo_item_is "Undo Duplicate of “a.txt”"'; then
 			check "⌘Z removes a copy.txt" 'lk_front "$FW" && lk -e "keystroke \"z\" using command down" >/dev/null && wait_until 5 "a copy.txt to leave the disk" "[ ! -e \"\$FIX/files-test/a copy.txt\" ]"'
 		else

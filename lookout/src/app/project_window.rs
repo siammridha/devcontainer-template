@@ -475,7 +475,7 @@ define_class!(
                     self.files_focused() && !self.ivars().selection.borrow().is_empty()
                 }
                 Some(action) if action == sel!(paste:) || action == sel!(moveItemHere:) => {
-                    self.files_focused() && !file_actions::pasted_files().is_empty()
+                    self.files_focused() && file_actions::can_paste_files()
                 }
                 _ => true,
             }

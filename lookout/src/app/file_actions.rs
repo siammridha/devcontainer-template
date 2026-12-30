@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use block2::RcBlock;
+use dispatch2::{DispatchQueue, MainThreadBound};
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyObject, NSObject, ProtocolObject};
+use objc2::runtime::{AnyClass, AnyObject, NSObject, ProtocolObject};
 use objc2::{
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
@@ -388,18 +389,28 @@ impl ProjectWindow {
             if let Some(t) = this.ivars().transfer.borrow_mut().as_mut() {
                 t.answer(clash, all);
             }
-            this.go_on();
+            // The next sheet can only begin once this one has fully ended.
+            let window = MainThreadBound::new(Weak::new(&*this), this.mtm());
+            DispatchQueue::main().exec_async(move || {
+                let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
+                if let Some(this) = window.into_inner(mtm).load() {
+                    this.go_on();
+                }
+            });
         });
         alert.beginSheetModalForWindow_completionHandler(self.window(), Some(&answered));
     }
 }
 
-pub(super) fn pasted_files() -> Vec<PathBuf> {
-    let classes = NSArray::from_slice(&[NSURL::class()]);
-    let yes = NSNumber::new_bool(true);
-    let keys = [unsafe { NSPasteboardURLReadingFileURLsOnlyKey }];
-    let values: [&AnyObject; 1] = [yes.as_ref()];
-    let options = NSDictionary::from_slices(&keys, &values);
+pub(super) fn can_paste_files() -> bool {
+    let (classes, options) = file_url_reading();
+    unsafe {
+        NSPasteboard::generalPasteboard().canReadObjectForClasses_options(&classes, Some(&options))
+    }
+}
+
+fn pasted_files() -> Vec<PathBuf> {
+    let (classes, options) = file_url_reading();
     let read = unsafe {
         NSPasteboard::generalPasteboard().readObjectsForClasses_options(&classes, Some(&options))
     };
@@ -411,4 +422,15 @@ pub(super) fn pasted_files() -> Vec<PathBuf> {
             .collect()
     })
     .unwrap_or_default()
+}
+
+fn file_url_reading() -> (
+    Retained<NSArray<AnyClass>>,
+    Retained<NSDictionary<NSString, AnyObject>>,
+) {
+    let classes = NSArray::from_slice(&[NSURL::class()]);
+    let yes = NSNumber::new_bool(true);
+    let keys = [unsafe { NSPasteboardURLReadingFileURLsOnlyKey }];
+    let values: [&AnyObject; 1] = [yes.as_ref()];
+    (classes, NSDictionary::from_slices(&keys, &values))
 }
