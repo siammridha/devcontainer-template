@@ -1542,6 +1542,22 @@ drag_via() {
 		for (let t = 0; t < $5 * 10; t++) { ev(6, $3, $4); delay(0.1); }
 		ev(6, $7, $8); delay(0.05); ev(2, $7, $8); delay(0.2);" >/dev/null 2>>"$RESULTS"
 }
+# Drags from $1 $2 and holds at the point written in the file $3, which can change mid-drag; "drop" there drops, and $4 s drops anyway.
+drag_steer() {
+	osascript -l JavaScript -e "ObjC.import('CoreGraphics');
+		const ev = (t, x, y) => { const e = \$.CGEventCreateMouseEvent(null, t, \$.CGPointMake(x, y), 0); \$.CGEventSetIntegerValueField(e, 1, 1); \$.CGEventPost(0, e); };
+		const read = () => { const s = \$.NSString.stringWithContentsOfFileEncodingError('$3', 4, null); return s.isNil() ? '' : s.js.trim(); };
+		let x = $1, y = $2;
+		ev(5, x, y); delay(0.2); ev(1, x, y); delay(0.1);
+		for (let t = 0; t < $4 * 10; t++) {
+			const at = read();
+			if (at === 'drop') break;
+			const [nx, ny] = at.split(' ').map(Number);
+			if (nx > 0 && ny > 0 && (nx !== x || ny !== y)) { for (let i = 1; i <= 10; i++) { ev(6, x + (nx - x) * i / 10, y + (ny - y) * i / 10); delay(0.03); } x = nx; y = ny; }
+			ev(6, x, y); delay(0.1);
+		}
+		ev(2, x, y); delay(0.2);" >/dev/null 2>>"$RESULTS"
+}
 # A failed try can leave the button down, which would turn the next click into a drag.
 release_mouse() {
 	mouse "if (\$.CGEventSourceButtonState(0, 0)) { const p = \$.CGEventGetLocation(\$.CGEventCreate(null)); ev(2, p.x, p.y); delay(0.2); }"
@@ -1991,8 +2007,15 @@ case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host) ;; *)
 			if check "holding a drag of a.txt over the closed box for the delay plus 0.5 s shows box/inner.txt" 'spring_pid=; drop_reset && files_test_at open && from=$(files_row_at file.files-test/a.txt) && box=$(files_row_at folder.files-test/box) && top=$(files_row_at folder.files-test) && says "spring-loading delay" "$spring_at s" && lk_front "$FW" && { drag_via $from $box $((spring_wait + 4)) - $top & spring_pid=$!; } && wait_until 5 "the drag to hold over box" "pointer_held_at $box" && files_row_shows file.files-test/box/inner.txt "$spring_wait" && pointer_held_at $box; ok=$?; [ $ok = 0 ] || { [ -z "$spring_pid" ] || kill "$spring_pid" 2>/dev/null; release_mouse; }; [ $ok = 0 ]'; then
 				check "releasing the drag on files-test closes box again" 'if wait_until 12 "the drag to finish" "! kill -0 $spring_pid 2>/dev/null"; then files_row_gone file.files-test/box/inner.txt && [ -f "$FIX/files-test/a.txt" ]; else kill "$spring_pid" 2>/dev/null; release_mouse; false; fi'
 				check "dropping a.txt into the sprung box leaves box open" 'drop_reset && files_test_at open && from=$(files_row_at file.files-test/a.txt) && to=$(files_row_at folder.files-test/box) && lk_front "$FW" && drag_to $from $to - "$spring_hold" && wait_until 5 "a.txt to move into box" "[ -f \"\$FIX/files-test/box/a.txt\" ] && [ ! -e \"\$FIX/files-test/a.txt\" ]" && files_row_shows file.files-test/box/inner.txt'
+				# Every finished drop opens its folder, so only box closing shows the keep or close choice.
+				if check "one drag springs box, then many, and drops a.txt into many" 'steer_pid=; steer="$HERE/build/steer-point"; rm -f "$FIX/files-test/many/a.txt" && drop_reset && files_test_at open && from=$(files_row_at file.files-test/a.txt) && box=$(files_row_at folder.files-test/box) && echo "$box" >"$steer" && lk_front "$FW" && { drag_steer $from "$steer" 20 & steer_pid=$!; } && wait_until 5 "the drag to hold over box" "pointer_held_at $box" && files_row_shows file.files-test/box/inner.txt "$spring_wait" && many=$(files_row_at folder.files-test/many) && echo "$many" >"$steer" && wait_until 3 "the drag to hold over many" "pointer_held_at $many" && files_row_shows file.files-test/many/f01.txt "$spring_wait" && files_row_shows file.files-test/box/inner.txt 1 && echo drop >"$steer" && wait_until 5 "the drag to finish" "! kill -0 $steer_pid 2>/dev/null" && wait_until 5 "a.txt to move into many" "[ -f \"\$FIX/files-test/many/a.txt\" ] && [ ! -e \"\$FIX/files-test/a.txt\" ]"; ok=$?; [ $ok = 0 ] || { [ -z "$steer_pid" ] || kill "$steer_pid" 2>/dev/null; release_mouse; }; rm -f "$steer"; [ $ok = 0 ]'; then
+					check "after the drop into many, many stays open and box is closed again" 'files_row_shows file.files-test/many/f01.txt && files_row_gone file.files-test/box/inner.txt'
+				else
+					skip "many staying open and box closing after the drop into many" "one drag springing box, then many, and dropping a.txt into many"
+				fi
+				check "files-test is put back after the drop into many" 'rm -f "$FIX/files-test/many/a.txt" && drop_reset && lk_press "$FW" files.collapse && files_row_gone file.files-test/a.txt'
 			else
-				skip "box closing after the drag, and the drop into a sprung box" "box opening under a held drag"
+				skip "box closing after the drag, the drop into a sprung box, and the drop into many after box and many spring" "box opening under a held drag"
 			fi
 			# Dropped on the row under box: box/inner.txt if Space opened box, many if not.
 			if awk -v d="$spring_at" 'BEGIN { exit !(d >= 0.4) }'; then
