@@ -4,12 +4,14 @@ use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAccessibility, NSBackingStoreType, NSFont, NSTextView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask,
+    NSAccessibility, NSBackingStoreType, NSFont, NSForegroundColorAttributeName, NSTextView,
+    NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{NSNotification, NSPoint, NSRange, NSRect, NSSize, NSString, ns_string};
 
-use super::style::{INK, WIN, add, eq, fill_width, hex, quiet_window};
+use lookout::container::error_lines;
+
+use super::style::{INK, RED, WIN, add, eq, fill_width, hex, quiet_window};
 
 pub struct Ivars {
     project: PathBuf,
@@ -97,6 +99,21 @@ impl LogWindow {
         view.setString(&NSString::from_str(text));
         view.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0)));
         view.setTextColor(Some(&hex(INK)));
+        if let Some(storage) = unsafe { view.textStorage() } {
+            let red = hex(RED);
+            storage.beginEditing();
+            for line in error_lines(text) {
+                let range = NSRange::new(line.start, line.len());
+                unsafe {
+                    storage.addAttribute_value_range(
+                        NSForegroundColorAttributeName,
+                        red.as_ref(),
+                        range,
+                    )
+                };
+            }
+            storage.endEditing();
+        }
         view.scrollRangeToVisible(NSRange::new(view.string().length(), 0));
     }
 

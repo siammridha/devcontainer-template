@@ -2388,22 +2388,23 @@ case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host | files | menus) ;
 			if check "the toast has toast.log and no toast.more" 'start_fails "$BIW" && { tl=$(lk_find "$BIW" AXButton toast.log); tm=$(lk_find "$BIW" AXButton toast.more); says "toast.log, toast.more" "${tl:-none}, ${tm:-none}"; [ -n "$tl" ] && [ -z "$tm" ]; }' 90; then
 				if check "pressing toast.log opened Container log — lookout-badimg" '{ lk_windows | grep -qxF "$CLW" || { start_fails "$BIW" && lk_press "$BIW" toast.log; }; } && lk_wait "$CLW" 10' 90; then
 					if check "the Container log text holds lookout-test-missing-image" 't=$(lk_value "$CLW" AXTextArea "Container log"); says "log length, its end" "${#t}, $(printf %s "$t" | tail -c 200)"; case $t in *lookout-test-missing-image*) ;; *) false ;; esac'; then
+						check "the Container log shows error lines in red and the rest in ink" 'r=$(lk_rect "$CLW" AXScrollArea "scroll area"); got=$(look_at glyph "$r" ff453a f2f2f7); says "red, ink" "${got:-none} at ${r:-none}, hues $(look_at hues "$r")"; [ "$got" = "1 1" ]'
 						if check "a second failed Start, then Show log, leaves one log window, in front" 'toast_closed "$BIW" "$START_FAILED" && start_fails "$BIW" && lk_front "$BIW" && wait_until 5 "the lookout-badimg window in front" "[ \"\$(front_window)\" = \"\$BIW\" ]" && lk_press "$BIW" toast.log && { wait_until 5 "the log window in front" "[ \"\$(front_window)\" = \"\$CLW\" ]"; n=$(lk_windows | grep -cxF "$CLW"); says "log windows, front window" "$n, $(front_window)"; [ "$n" = 1 ] && [ "$(front_window)" = "$CLW" ]; }' 90; then
 							check "closing the log window took it off the window list" 'lk_close_wait "$CLW"'
 						else
 							skip "closing the log window" "a second Show log leaving one log window in front"
 						fi
 					else
-						skip "a second failed Start and closing the log window" "the log text holding lookout-test-missing-image"
+						skip "the red error lines, a second failed Start and closing the log window" "the log text holding lookout-test-missing-image"
 					fi
 				else
-					skip "the log text, a second failed Start and closing the log window" "toast.log opening the log window"
+					skip "the log text, the red error lines, a second failed Start and closing the log window" "toast.log opening the log window"
 				fi
 			else
-				skip "Show log, the log text, a second failed Start and closing the log window" "the toast having toast.log and no toast.more"
+				skip "Show log, the log text, the red error lines, a second failed Start and closing the log window" "the toast having toast.log and no toast.more"
 			fi
 		else
-			skip "the toast's buttons, Show log, the log text, a second failed Start and closing the log window" "Start showing the Couldn't start the container toast"
+			skip "the toast's buttons, Show log, the log text, the red error lines, a second failed Start and closing the log window" "Start showing the Couldn't start the container toast"
 		fi
 		check "the lookout-badimg windows closed" 'for w in "$CLW" "$BIW"; do lk_windows | grep -qxF "$w" && lk_close "$w"; done; wait_until 5 "the windows to close" "! lk_windows | grep -qxF -e \"\$CLW\" -e \"\$BIW\""'
 	else

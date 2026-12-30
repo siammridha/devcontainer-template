@@ -458,6 +458,31 @@ pub fn last_lines(text: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
+/// Error lines of a log, as UTF-16 ranges so they index the `NSString` of the same text.
+pub fn error_lines(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut found = Vec::new();
+    let mut start = 0;
+    for piece in text.split_inclusive('\n') {
+        let line = piece.trim_end_matches(['\n', '\r']);
+        if is_error_line(line) {
+            found.push(start..start + line.encode_utf16().count());
+        }
+        start += piece.encode_utf16().count();
+    }
+    found
+}
+
+fn is_error_line(line: &str) -> bool {
+    line.starts_with("E: ")
+        || line
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|word| {
+                ["error", "failed", "fatal"]
+                    .iter()
+                    .any(|w| word.eq_ignore_ascii_case(w))
+            })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,6 +807,70 @@ mod tests {
     #[test]
     fn merged_output_reads_bad_utf8_lossily() {
         assert_eq!(merged("printf '\\377ok'").stdout, "\u{FFFD}ok");
+    }
+
+    fn error_text(text: &str) -> Vec<String> {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        error_lines(text)
+            .into_iter()
+            .map(|r| String::from_utf16(&units[r]).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn error_lines_finds_docker_and_devcontainer_failures() {
+        let log = "\
+[2 ms] Start: Run: docker buildx build
+#5 ERROR: process \"/bin/sh -c apt-get install foo\" did not complete successfully: exit code: 100
+0.512 E: Unable to locate package foo
+ERROR: failed to solve: exit code: 100
+[90 ms] Error: Command failed: docker buildx build
+fatal: not a git repository
+{\"outcome\":\"error\",\"message\":\"Command failed\"}
+";
+        assert_eq!(
+            error_text(log),
+            [
+                "#5 ERROR: process \"/bin/sh -c apt-get install foo\" did not complete successfully: exit code: 100",
+                "ERROR: failed to solve: exit code: 100",
+                "[90 ms] Error: Command failed: docker buildx build",
+                "fatal: not a git repository",
+                "{\"outcome\":\"error\",\"message\":\"Command failed\"}",
+            ]
+        );
+    }
+
+    #[test]
+    fn error_lines_finds_apt_errors_at_the_start_of_a_line() {
+        assert_eq!(
+            error_text("E: Unable to locate package foo\n"),
+            ["E: Unable to locate package foo"]
+        );
+    }
+
+    #[test]
+    fn error_lines_skips_words_that_only_contain_an_error_word() {
+        assert!(
+            error_lines("0 errors, 2 warnings\nstderr redirected\nerror_count=0\nunfailed\n")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn error_lines_counts_utf16_units_for_ns_string() {
+        assert_eq!(
+            error_lines("ü 🐳 ok\nError ✗\n"),
+            [std::ops::Range { start: 8, end: 15 }]
+        );
+        assert_eq!(error_text("ü 🐳 ok\nError ✗\n"), ["Error ✗"]);
+    }
+
+    #[test]
+    fn error_lines_leaves_out_the_carriage_return_and_finds_a_last_line_without_newline() {
+        assert_eq!(
+            error_text("ok\r\nError one\r\nfailed"),
+            ["Error one", "failed"]
+        );
     }
 
     #[test]
