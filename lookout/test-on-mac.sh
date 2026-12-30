@@ -626,12 +626,24 @@ start_fails() {
 	# Pulling the missing image can take a while; a running container ends the wait at once, since then the start did not fail.
 	wait_until 60 "the $START_FAILED toast" '[ -n "$(lk_find "$_sf" AXGroup "$START_FAILED")" ] || [ "$(container_status "$_sf")" = running ]'
 	says "container status" "$(container_status "$1")"
-	[ -n "$(lk_find "$1" AXGroup "$START_FAILED")" ]
+	[ -n "$(lk_find "$1" AXGroup "$START_FAILED")" ] && hold_toast "$1" "$START_FAILED"
 }
-# An earlier toast titled $2 would pass for a new one, so it is closed first.
+# The 6 s hide timer stops only when the pointer moves into the toast, so it comes in from the left.
+hold_toast() {
+	lk_front "$1"
+	read_rect "$(lk_rect "$1" AXGroup "$2" | awk '{ printf "%d %d %d %d\n", $1, $2, $3, $4 }')"
+	says "\"$2\" toast at" "$RX $RY $RW $RH"
+	[ "$RW" -gt 0 ] || return 1
+	move_to $((RX - 40)) $((RY + RH / 2)) && move_to $((RX + RW / 2)) $((RY + RH / 2))
+}
+# An earlier toast would pass for the new one; with the pointer off it, it hides by itself if the press closed another toast.
 toast_closed() {
 	_tc=$1 _tt=$2
-	[ -z "$(lk_find "$1" AXGroup "$2")" ] || lk_press "$1" toast.close || return 1
+	if [ -n "$(lk_find "$1" AXGroup "$2")" ]; then
+		read_rect "$(lk_rect "$1" AXGroup "$2" | awk '{ printf "%d %d %d %d\n", $1, $2, $3, $4 }')"
+		[ "$RW" -gt 0 ] && move_to $((RX - 40)) $((RY + RH / 2))
+		ax press "$1" AXButton toast.close >/dev/null
+	fi
 	wait_until 10 "the \"$2\" toast to close" '[ -z "$(lk_find "$_tc" AXGroup "$_tt")" ]'
 }
 make_big() {
