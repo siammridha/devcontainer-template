@@ -25,7 +25,7 @@ use lookout::container::{
     listening_cmd, parse_containers, parse_listening, parse_state, port_free, start_kiri_cmd,
     start_stopped, state_cmd, stop_cmd, up,
 };
-use lookout::file_ops::{self, Disk, Done, Step, Transfer, Verb};
+use lookout::file_ops::{self, Done, Step, Transfer, Verb};
 use lookout::git::{self, Repo};
 use lookout::history;
 use lookout::host;
@@ -1683,10 +1683,7 @@ impl ProjectWindow {
     fn new_item(&self, folder: bool) {
         let ivars = self.ivars();
         // Rows wait while a name field is open, so the new row would never get its own field.
-        let list = ivars.file_list.borrow().clone();
-        if let Some(list) = list {
-            list.end_rename();
-        }
+        self.end_rename();
         if !matches!(&*ivars.repo.borrow(), Some(Some(_))) {
             return;
         }
@@ -1797,11 +1794,13 @@ impl ProjectWindow {
         for path in paths {
             let name = path.rsplit('/').next().unwrap_or(path);
             let from = ivars.project.path.join(path);
-            match MacDisk.trash(&from) {
+            match MacDisk.trash_item(&from) {
                 Ok(to) => {
                     trashed.push(path.as_str());
-                    names.push(name.to_string());
-                    done.push(Done::Moved { from, to });
+                    if let Some(to) = to {
+                        names.push(name.to_string());
+                        done.push(Done::Moved { from, to });
+                    }
                 }
                 Err(e) => self.toast(
                     Tone::Error,

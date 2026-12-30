@@ -38,7 +38,7 @@ use lookout::file_nav::Key;
 use lookout::file_ops;
 use lookout::git::{self, Status};
 use lookout::icons::Icon;
-use lookout::tree::{FileRow, Kind};
+use lookout::tree::{self, FileRow, Kind};
 
 use super::file_actions::file_urls;
 use super::files_table::FilesTable;
@@ -570,14 +570,23 @@ define_class!(
         #[unsafe(method_id(tableView:pasteboardWriterForRow:))]
         fn pasteboard_writer(
             &self,
-            _table: &NSTableView,
+            table: &NSTableView,
             index: isize,
         ) -> Option<Retained<ProtocolObject<dyn NSPasteboardWriting>>> {
             let ivars = self.ivars();
             if ivars.flat {
                 return None;
             }
-            let path = ivars.project.join(self.row(index)?.path);
+            let index = usize::try_from(index).ok()?;
+            let rows = ivars.rows.borrow();
+            let picked = table.selectedRowIndexes();
+            // A Finder drop would copy the folder and its dragged files too, so only the folder goes.
+            if picked.containsIndex(index)
+                && tree::in_picked_folder(&rows, index, |i| picked.containsIndex(i))
+            {
+                return None;
+            }
+            let path = ivars.project.join(&rows.get(index)?.path);
             let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
             Some(ProtocolObject::from_retained(url))
         }
@@ -601,8 +610,8 @@ define_class!(
                 .enumerate()
                 .filter(|(i, _)| indexes.containsIndex(*i))
                 .map(|(_, r)| r.path.clone())
-                .collect();
-            ivars.dragging.replace(Some(paths));
+                .collect::<Vec<_>>();
+            ivars.dragging.replace(Some(tree::outermost(&paths)));
             if let Some(target) = table.target() {
                 let _: () = unsafe { msg_send![&*target, filesDragBegan: self] };
             }

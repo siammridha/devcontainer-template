@@ -308,6 +308,17 @@ pub fn outermost(paths: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Whether a picked row above `index` is a folder holding it, so dragging that folder already takes it.
+pub fn in_picked_folder(rows: &[FileRow], index: usize, picked: impl Fn(usize) -> bool) -> bool {
+    let Some(row) = rows.get(index) else {
+        return false;
+    };
+    rows[..index]
+        .iter()
+        .enumerate()
+        .any(|(i, r)| moved_path(&row.path, &r.path, "").is_some() && picked(i))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Badges {
     pub changes: usize,
@@ -798,6 +809,21 @@ mod tests {
             outermost(&paths),
             strings(&["src", "srcs.txt", "README.md"])
         );
+    }
+
+    #[test]
+    fn a_row_in_a_picked_folder_is_left_out_of_the_drag() {
+        let rows = tree_rows(&repo(), &all_open(), &no_disk, &[], false);
+        let at = |path: &str| rows.iter().position(|r| r.path == path).unwrap();
+        let picked = [at("src/routes"), at("src/routes/users.ts"), at("Zeta/a.ts")];
+        let carried = |path: &str| !in_picked_folder(&rows, at(path), |i| picked.contains(&i));
+        assert!(carried("src/routes"));
+        assert!(!carried("src/routes/users.ts"));
+        assert!(carried("Zeta/a.ts"));
+        let all = |_: usize| true;
+        assert!(in_picked_folder(&rows, at("src/routes/users.ts"), all));
+        assert!(!in_picked_folder(&rows, at("src"), all));
+        assert!(!in_picked_folder(&rows, at("package.json"), all));
     }
 
     fn strings(paths: &[&str]) -> Vec<String> {

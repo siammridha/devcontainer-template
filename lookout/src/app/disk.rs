@@ -15,6 +15,19 @@ fn reason(e: Retained<NSError>) -> String {
     e.localizedDescription().to_string()
 }
 
+impl MacDisk {
+    /// Moves the item to the Trash, giving where it went when macOS says.
+    pub fn trash_item(&self, path: &Path) -> Result<Option<PathBuf>, String> {
+        let mut resulting = None;
+        NSFileManager::defaultManager()
+            .trashItemAtURL_resultingItemURL_error(&url(path), Some(&mut resulting))
+            .map_err(reason)?;
+        Ok(resulting
+            .and_then(|u| u.path())
+            .map(|p| PathBuf::from(p.to_string())))
+    }
+}
+
 impl Disk for MacDisk {
     fn move_item(&self, from: &Path, to: &Path) -> Result<(), String> {
         NSFileManager::defaultManager()
@@ -29,13 +42,7 @@ impl Disk for MacDisk {
     }
 
     fn trash(&self, path: &Path) -> Result<PathBuf, String> {
-        let mut resulting = None;
-        NSFileManager::defaultManager()
-            .trashItemAtURL_resultingItemURL_error(&url(path), Some(&mut resulting))
-            .map_err(reason)?;
-        resulting
-            .and_then(|u| u.path())
-            .map(|p| PathBuf::from(p.to_string()))
+        self.trash_item(path)?
             .ok_or_else(|| "The Trash didn't say where it put the item.".into())
     }
 }

@@ -305,7 +305,9 @@ timed() {
 	_main=$$
 	(sleep "$_limit"; touch "$HERE/build/timed-out"; while kill -0 "$_main" 2>/dev/null; do pkill -x osascript; pkill -f test-look.py; sleep 1; done) 2>/dev/null &
 	_dog=$!
-	eval "$1"
+	# A return in the check code would leave timed() too and keep the watchdog killing osascript.
+	_run() { eval "$1"; }
+	_run "$1"
 	_rc=$?
 	# The timer goes before its sleep, or the sleep's end lets it mark the check as timed out.
 	{ _sl=$(pgrep -P "$_dog"); kill "$_dog"; wait "$_dog"; kill $_sl; } 2>/dev/null
@@ -1046,12 +1048,14 @@ finder_key() {
 	finder_front || return 1
 	osascript -e "tell application \"System Events\" to keystroke \"$1\" using command down" >/dev/null 2>>"$RESULTS"
 }
-# Prints the path of each file URL on the general pasteboard.
+# Prints the path of each file URL on the general pasteboard, or on the drag pasteboard with $1 drag.
 pasteboard_files() {
+	_board=generalPasteboard
+	[ "${1:-}" = drag ] && _board='pasteboardWithName($.NSPasteboardNameDrag)'
 	osascript -l JavaScript -e "ObjC.import('AppKit');
 		const options = \$.NSMutableDictionary.alloc.init;
 		options.setObjectForKey(\$.NSNumber.numberWithBool(true), \$.NSPasteboardURLReadingFileURLsOnlyKey);
-		const urls = \$.NSPasteboard.generalPasteboard.readObjectsForClassesOptions(\$.NSArray.arrayWithObject(\$.NSURL), options);
+		const urls = \$.NSPasteboard.$_board.readObjectsForClassesOptions(\$.NSArray.arrayWithObject(\$.NSURL), options);
 		const out = [];
 		if (!urls.isNil()) for (let i = 0; i < urls.count; i++) out.push(urls.objectAtIndex(i).path.js);
 		out.join('\n')" 2>>"$RESULTS" | sed '/^$/d'
@@ -1944,6 +1948,7 @@ case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host) ;; *)
 				else
 					skip "the dragged files-test/README.md being selected" "README.md dragged into files-finder"
 				fi
+				check "dragging the folder files-test/drag-out with its selected x.txt to the Finder window carries only the folder" 'rm -rf "$FIX/files-test/drag-out" "$FINDER_DIR/drag-out" "$FINDER_DIR/x.txt"; mkdir "$FIX/files-test/drag-out" && echo x.txt >"$FIX/files-test/drag-out/x.txt" && files_test_at open && files_row_shows folder.files-test/drag-out && files_click folder.files-test/drag-out && files_row_shows file.files-test/drag-out/x.txt && files_selected_is files-test/drag-out && lk -e "key code 125 using shift down" >/dev/null && files_selected_is "files-test/drag-out files-test/drag-out/x.txt" && from=$(files_row_at folder.files-test/drag-out) && to=$(finder_drop_point) && lk_front "$FW" && drag_to $from $to - 1 && wait_until 5 "files-finder/drag-out/x.txt on disk" "[ -f \"\$FINDER_DIR/drag-out/x.txt\" ]" && says "drag pasteboard" "$(pasteboard_files drag | paste -sd "|" -)" && [ "$(pasteboard_files drag)" = "$FIX/files-test/drag-out" ] && [ ! -e "$FINDER_DIR/x.txt" ]; ok=$?; rm -rf "$FIX/files-test/drag-out" "$FINDER_DIR/drag-out" "$FINDER_DIR/x.txt"; files_row_gone folder.files-test/drag-out 10 || ok=1; [ $ok = 0 ]'
 			else
 				skip "⌘V in Finder, Finder files copied and moved into Lookout, and README.md dragged to Finder" "a Finder window at build/files-finder"
 			fi

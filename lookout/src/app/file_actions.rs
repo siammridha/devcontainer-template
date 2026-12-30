@@ -54,6 +54,21 @@ impl ProjectWindow {
         undo.setActionName(&name);
     }
 
+    /// Ends an open name field, keeping its rename a separate undo step from the action that follows.
+    pub(super) fn end_rename(&self) {
+        let ivars = self.ivars();
+        let list = ivars.file_list.borrow().clone();
+        if let Some(list) = list {
+            list.end_rename();
+        }
+        let undo = &ivars.undo;
+        // NSUndoManager makes one undo step of everything recorded in one event.
+        if undo.groupingLevel() == 1 {
+            undo.endUndoGrouping();
+            undo.beginUndoGrouping();
+        }
+    }
+
     pub(super) fn undo_file_step(&self, entry: &UndoStep) {
         let Some(step) = entry.ivars().take() else {
             return;
@@ -274,7 +289,8 @@ impl ProjectWindow {
     pub(super) fn drag_began(&self, paths: Vec<String>) {
         let ivars = self.ivars();
         let dragged: HashSet<&String> = paths.iter().collect();
-        if dragged == ivars.selection.borrow().iter().collect::<HashSet<_>>() {
+        let carried = tree::outermost(&ivars.selection.borrow());
+        if dragged == carried.iter().collect::<HashSet<_>>() {
             return;
         }
         ivars.anchor.replace(paths.first().cloned());
@@ -286,7 +302,7 @@ impl ProjectWindow {
 
     pub(super) fn dragged_to_trash(&self, dragged: Vec<String>) {
         self.close_sprung(None);
-        self.trash_items(&tree::outermost(&dragged));
+        self.trash_items(&dragged);
     }
 
     pub(super) fn drag_ended(&self) {
@@ -372,10 +388,7 @@ impl ProjectWindow {
 
     pub(super) fn dropped(&self, drop: PendingDrop) {
         let ivars = self.ivars();
-        let list = ivars.file_list.borrow().clone();
-        if let Some(list) = list {
-            list.end_rename();
-        }
+        self.end_rename();
         self.close_sprung(Some(&drop.into));
         for (name, e) in &drop.errors {
             self.toast(Tone::Error, &format!("Couldn't receive {name}"), e);
