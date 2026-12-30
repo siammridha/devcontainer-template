@@ -52,30 +52,44 @@ pub fn reverse(step: &Step, disk: &dyn Disk) -> Result<Step, String> {
             after.insert(path, true);
         }
     }
-    let done = step
-        .done
-        .iter()
-        .rev()
-        .map(|entry| -> Result<Done, String> {
-            Ok(match entry {
-                Done::Moved { from, to } => {
-                    disk.move_item(to, from)?;
-                    Done::Moved {
-                        from: to.clone(),
-                        to: from.clone(),
-                    }
-                }
-                Done::Made { path } => Done::Unmade {
-                    trash: disk.trash(path)?,
+    let mut done = Vec::new();
+    let mut back = Vec::new();
+    for entry in step.done.iter().rev() {
+        let result = match entry {
+            Done::Moved { from, to } => disk.move_item(to, from).map(|()| {
+                let undone = Done::Moved {
+                    from: to.clone(),
+                    to: from.clone(),
+                };
+                (undone, (from.clone(), to.clone()))
+            }),
+            Done::Made { path } => disk.trash(path).map(|trash| {
+                let undone = Done::Unmade {
                     path: path.clone(),
-                },
-                Done::Unmade { path, trash } => {
-                    disk.move_item(trash, path)?;
-                    Done::Made { path: path.clone() }
+                    trash: trash.clone(),
+                };
+                (undone, (trash, path.clone()))
+            }),
+            Done::Unmade { path, trash } => disk.move_item(trash, path).map(|()| {
+                (
+                    Done::Made { path: path.clone() },
+                    (path.clone(), trash.clone()),
+                )
+            }),
+        };
+        match result {
+            Ok((undone, put_back)) => {
+                done.push(undone);
+                back.push(put_back);
+            }
+            Err(e) => {
+                for (from, to) in back.iter().rev() {
+                    let _ = disk.move_item(from, to);
                 }
-            })
-        })
-        .collect::<Result<_, _>>()?;
+                return Err(e);
+            }
+        }
+    }
     Ok(Step {
         name: step.name.clone(),
         done,
@@ -243,7 +257,7 @@ impl Transfer {
                         .push((name.clone(), "A folder can't go inside itself.".into()));
                     None
                 }
-                Plan::Place(to) => Some(to),
+                Plan::Place(to) => Some((to, None)),
                 Plan::Clash(to) => match self.answer.take().or(self.all) {
                     None => {
                         let many = self.items[self.next..]
@@ -259,18 +273,20 @@ impl Transfer {
                     }
                     Some(Clash::Stop) => break,
                     Some(Clash::KeepBoth) => {
-                        Some(dir.join(keep_both_name(&name, src.is_dir(), |n| {
+                        let to = dir.join(keep_both_name(&name, src.is_dir(), |n| {
                             exists(&dir.join(n))
-                        })))
+                        }));
+                        Some((to, None))
+                    }
+                    Some(Clash::Replace) if src.starts_with(&to) => {
+                        self.errors.push((
+                            name.clone(),
+                            "It is inside the item it would replace.".into(),
+                        ));
+                        None
                     }
                     Some(Clash::Replace) => match disk.trash(&to) {
-                        Ok(trash) => {
-                            self.done.push(Done::Moved {
-                                from: to.clone(),
-                                to: trash,
-                            });
-                            Some(to)
-                        }
+                        Ok(trash) => Some((to, Some(trash))),
                         Err(e) => {
                             self.errors.push((name.clone(), e));
                             None
@@ -279,8 +295,8 @@ impl Transfer {
                 },
             };
             self.next += 1;
-            if let Some(to) = to {
-                self.place(disk, &src, to, name);
+            if let Some((to, old)) = to {
+                self.place(disk, &src, to, old, name);
             }
         }
         self.next = self.items.len();
@@ -295,7 +311,14 @@ impl Transfer {
         }
     }
 
-    fn place(&mut self, disk: &dyn Disk, src: &Path, to: PathBuf, name: String) {
+    fn place(
+        &mut self,
+        disk: &dyn Disk,
+        src: &Path,
+        to: PathBuf,
+        old: Option<PathBuf>,
+        name: String,
+    ) {
         let result = match self.copy {
             true => disk
                 .copy_item(src, &to)
@@ -307,11 +330,22 @@ impl Transfer {
         };
         match result {
             Ok(done) => {
+                if let Some(trash) = old {
+                    self.done.push(Done::Moved {
+                        from: to.clone(),
+                        to: trash,
+                    });
+                }
                 self.done.push(done);
                 self.names.push(name);
                 self.placed.push(to);
             }
-            Err(e) => self.errors.push((name, e)),
+            Err(e) => {
+                if let Some(trash) = old {
+                    let _ = disk.move_item(&trash, &to);
+                }
+                self.errors.push((name, e));
+            }
         }
     }
 }
@@ -325,6 +359,8 @@ mod tests {
     struct TestDisk {
         root: PathBuf,
         trashed: Cell<usize>,
+        calls: Cell<usize>,
+        fail_at: Cell<usize>,
     }
 
     impl TestDisk {
@@ -332,6 +368,22 @@ mod tests {
             Self {
                 root: root.to_path_buf(),
                 trashed: Cell::new(0),
+                calls: Cell::new(0),
+                fail_at: Cell::new(0),
+            }
+        }
+
+        fn fail_on_call(&self, n: usize) {
+            self.calls.set(0);
+            self.fail_at.set(n);
+        }
+
+        fn call(&self) -> Result<(), String> {
+            let n = self.calls.get() + 1;
+            self.calls.set(n);
+            match n == self.fail_at.get() {
+                true => Err("disk failed".into()),
+                false => Ok(()),
             }
         }
     }
@@ -351,14 +403,17 @@ mod tests {
 
     impl Disk for TestDisk {
         fn move_item(&self, from: &Path, to: &Path) -> Result<(), String> {
+            self.call()?;
             fs::rename(from, to).map_err(|e| e.to_string())
         }
 
         fn copy_item(&self, from: &Path, to: &Path) -> Result<(), String> {
+            self.call()?;
             copy_all(from, to).map_err(|e| e.to_string())
         }
 
         fn trash(&self, path: &Path) -> Result<PathBuf, String> {
+            self.call()?;
             let n = self.trashed.get() + 1;
             self.trashed.set(n);
             let bin = self.root.join(".trash");
@@ -790,5 +845,96 @@ mod tests {
         assert_eq!(reverse(&step, &disk), Err("“b.txt” changed since.".into()));
         assert!(root.join("box/a.txt").exists());
         assert!(!root.join("a.txt").exists());
+    }
+
+    #[test]
+    fn reverse_puts_everything_back_when_the_disk_fails_partway() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let disk = TestDisk::new(root);
+        fs::create_dir(root.join("box")).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            file(&root.join(name));
+        }
+        let mut t = Transfer::new(
+            vec![(root.join("a.txt"), root.join("box"))],
+            false,
+            Verb::Move,
+        );
+        let (step, _, _) = done(t.run(&disk));
+        let mut step = step.unwrap();
+        let mut t = Transfer::new(
+            vec![(root.join("b.txt"), root.to_path_buf())],
+            true,
+            Verb::Duplicate,
+        );
+        let (copy, _, _) = done(t.run(&disk));
+        step.done.extend(copy.unwrap().done);
+        let mut t = Transfer::new(
+            vec![(root.join("c.txt"), root.join("box"))],
+            false,
+            Verb::Move,
+        );
+        let (moved, _, _) = done(t.run(&disk));
+        step.done.extend(moved.unwrap().done);
+        let after = files(root);
+
+        disk.fail_on_call(3);
+        assert_eq!(reverse(&step, &disk), Err("disk failed".into()));
+        assert_eq!(files(root), after);
+        let undo = reverse(&step, &disk).unwrap();
+        assert_eq!(undo.done.len(), 3);
+        assert!(root.join("a.txt").exists());
+        assert!(!root.join("b copy.txt").exists());
+    }
+
+    #[test]
+    fn transfer_refuses_to_replace_the_folder_the_item_is_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let disk = TestDisk::new(root);
+        fs::create_dir_all(root.join("box/a")).unwrap();
+        file(&root.join("box/a/a"));
+        let before = files(root);
+        let mut t = Transfer::new(
+            vec![(root.join("box/a/a"), root.join("box"))],
+            false,
+            Verb::Move,
+        );
+        assert!(matches!(t.run(&disk), Next::Clash { .. }));
+        t.answer(Clash::Replace, false);
+        let (step, placed, errors) = done(t.run(&disk));
+        assert_eq!(
+            errors,
+            [("a".into(), "It is inside the item it would replace.".into())]
+        );
+        assert_eq!(step, None);
+        assert!(placed.is_empty());
+        assert_eq!(files(root), before);
+        assert!(!root.join(".trash").exists());
+    }
+
+    #[test]
+    fn transfer_replace_puts_the_old_item_back_when_the_move_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let disk = TestDisk::new(root);
+        fs::create_dir(root.join("box")).unwrap();
+        file(&root.join("a.txt"));
+        file(&root.join("box/a.txt"));
+        let before = files(root);
+        let mut t = Transfer::new(
+            vec![(root.join("a.txt"), root.join("box"))],
+            false,
+            Verb::Move,
+        );
+        assert!(matches!(t.run(&disk), Next::Clash { .. }));
+        t.answer(Clash::Replace, false);
+        disk.fail_on_call(2);
+        let (step, placed, errors) = done(t.run(&disk));
+        assert_eq!(errors, [("a.txt".into(), "disk failed".into())]);
+        assert_eq!(step, None);
+        assert!(placed.is_empty());
+        assert_eq!(files(root), before);
     }
 }
