@@ -240,6 +240,10 @@ impl Transfer {
         }
     }
 
+    pub fn copies(&self) -> bool {
+        self.copy
+    }
+
     pub fn answer(&mut self, clash: Clash, all: bool) {
         self.answer = Some(clash);
         if all {

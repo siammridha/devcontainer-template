@@ -25,7 +25,7 @@ use lookout::container::{
     listening_cmd, parse_containers, parse_listening, parse_state, port_free, start_kiri_cmd,
     start_stopped, state_cmd, stop_cmd, up,
 };
-use lookout::file_ops::{self, Disk, Done, Step, Verb};
+use lookout::file_ops::{self, Disk, Done, Step, Transfer, Verb};
 use lookout::git::{self, Repo};
 use lookout::history;
 use lookout::host;
@@ -41,7 +41,7 @@ use lookout::toolbar::Item;
 use lookout::tree::{self, Kind as TreeKind, change_rows, tree_rows};
 
 use super::disk::MacDisk;
-use super::file_actions::UndoStep;
+use super::file_actions::{self, UndoStep};
 use super::file_list::{self, FileList};
 use super::file_window::View;
 use super::history_view::{self, HistoryView};
@@ -159,6 +159,7 @@ pub struct Ivars {
     /// `None` while nothing is watched, so a failed start is tried again on the next read.
     watched_git_dir: RefCell<Option<Option<PathBuf>>>,
     pub(super) undo: Retained<NSUndoManager>,
+    pub(super) transfer: RefCell<Option<Transfer>>,
 }
 
 define_class!(
@@ -417,6 +418,26 @@ define_class!(
             self.select_all();
         }
 
+        #[unsafe(method(copy:))]
+        fn copy_rows(&self, _sender: Option<&AnyObject>) {
+            self.copy_files();
+        }
+
+        #[unsafe(method(paste:))]
+        fn paste_rows(&self, _sender: Option<&AnyObject>) {
+            self.paste_files(true);
+        }
+
+        #[unsafe(method(moveItemHere:))]
+        fn move_item_here(&self, _sender: Option<&AnyObject>) {
+            self.paste_files(false);
+        }
+
+        #[unsafe(method(duplicate:))]
+        fn duplicate_rows(&self, _sender: Option<&AnyObject>) {
+            self.duplicate_files();
+        }
+
         #[unsafe(method(renameFile:))]
         fn rename_file(&self, sender: &NSMenuItem) {
             if let Some(path) = menu_path(sender) {
@@ -444,12 +465,18 @@ define_class!(
             }
         }
 
-        // A disabled item lets Cmd-Delete reach the text field or terminal that has focus.
+        // A disabled item lets its key reach the text field or terminal that has focus.
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
             match item.action() {
                 Some(action) if action == sel!(trashSelected:) => self.can_trash_selection(),
                 Some(action) if action == sel!(selectAll:) => self.files_focused(),
+                Some(action) if action == sel!(copy:) || action == sel!(duplicate:) => {
+                    self.files_focused() && !self.ivars().selection.borrow().is_empty()
+                }
+                Some(action) if action == sel!(paste:) || action == sel!(moveItemHere:) => {
+                    self.files_focused() && !file_actions::pasted_files().is_empty()
+                }
                 _ => true,
             }
         }
@@ -712,6 +739,7 @@ impl ProjectWindow {
             burst_start: Cell::new(None),
             watched_git_dir: RefCell::new(None),
             undo: NSUndoManager::new(mtm),
+            transfer: RefCell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         let ivars = this.ivars();

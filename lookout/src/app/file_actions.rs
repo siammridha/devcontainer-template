@@ -1,16 +1,23 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_foundation::{NSString, NSUserDefaults};
+use block2::RcBlock;
+use objc2::rc::{Retained, Weak};
+use objc2::runtime::{AnyObject, NSObject, ProtocolObject};
+use objc2::{
+    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
+use objc2_app_kit::{
+    NSAlert, NSAlertFirstButtonReturn, NSAlertThirdButtonReturn, NSBeep, NSControlStateValueOn,
+    NSModalResponse, NSPasteboard, NSPasteboardURLReadingFileURLsOnlyKey, NSPasteboardWriting,
+};
+use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSURL, NSUserDefaults};
 use objc2_quick_look_ui::QLPreviewPanel;
 
 use lookout::file_nav::{self, Key, Left, Sel};
-use lookout::file_ops::{self, Done, Step};
+use lookout::file_ops::{self, Clash, Done, Next, Step, Transfer, Verb};
 use lookout::tree::{self, FileRow, Kind};
 
 use super::disk::MacDisk;
@@ -259,4 +266,149 @@ impl ProjectWindow {
             unsafe { panel.reloadData() };
         }
     }
+
+    pub(super) fn copy_files(&self) {
+        let ivars = self.ivars();
+        let root = &ivars.project.path;
+        let urls: Vec<Retained<NSURL>> = tree::outermost(&ivars.selection.borrow())
+            .iter()
+            .map(|p| NSURL::fileURLWithPath(&NSString::from_str(&root.join(p).to_string_lossy())))
+            .collect();
+        let objects: Vec<&ProtocolObject<dyn NSPasteboardWriting>> = urls
+            .iter()
+            .map(|u| ProtocolObject::from_ref(&**u))
+            .collect();
+        let board = NSPasteboard::generalPasteboard();
+        board.clearContents();
+        board.writeObjects(&NSArray::from_slice(&objects));
+    }
+
+    pub(super) fn paste_files(&self, copy: bool) {
+        let ivars = self.ivars();
+        let root = &ivars.project.path;
+        let selected = ivars.selected_path.borrow().clone();
+        let is_folder = selected.as_ref().is_some_and(|p| root.join(p).is_dir());
+        let into = root.join(tree::new_item_dir(selected.as_deref(), is_folder));
+        let items = pasted_files()
+            .into_iter()
+            .map(|src| (src, into.clone()))
+            .collect();
+        let verb = if copy { Verb::Copy } else { Verb::Move };
+        self.start_transfer(Transfer::new(items, copy, verb));
+    }
+
+    pub(super) fn duplicate_files(&self) {
+        let ivars = self.ivars();
+        let root = &ivars.project.path;
+        let items = tree::outermost(&ivars.selection.borrow())
+            .iter()
+            .map(|p| (root.join(p), root.join(file_nav::parent(p).unwrap_or(""))))
+            .collect();
+        self.start_transfer(Transfer::new(items, true, Verb::Duplicate));
+    }
+
+    pub(super) fn start_transfer(&self, t: Transfer) {
+        let slot = &self.ivars().transfer;
+        if slot.borrow().is_some() {
+            return NSBeep();
+        }
+        slot.replace(Some(t));
+        self.go_on();
+    }
+
+    fn go_on(&self) {
+        let ivars = self.ivars();
+        let Some(mut t) = ivars.transfer.take() else {
+            return;
+        };
+        match t.run(&MacDisk) {
+            Next::Clash { name, copy, many } => {
+                ivars.transfer.replace(Some(t));
+                self.ask(&name, copy, many);
+            }
+            Next::Done {
+                step,
+                placed,
+                errors,
+            } => {
+                if let Some(step) = step {
+                    let root = &ivars.project.path;
+                    let picked: Vec<String> = placed
+                        .iter()
+                        .filter_map(|p| p.strip_prefix(root).ok())
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .filter(|p| !p.is_empty())
+                        .collect();
+                    for path in &picked {
+                        self.open_to(file_nav::parent(path).unwrap_or(""));
+                    }
+                    if !picked.is_empty() {
+                        ivars.anchor.replace(picked.first().cloned());
+                        ivars.selected_path.replace(picked.last().cloned());
+                        ivars.selection.replace(picked);
+                    }
+                    self.applied(&step);
+                    self.record(step);
+                }
+                let what = if t.copies() { "copy" } else { "move" };
+                for (name, e) in errors {
+                    self.toast(Tone::Error, &format!("Couldn't {what} {name}"), &e);
+                }
+            }
+        }
+    }
+
+    fn ask(&self, name: &str, copy: bool, many: bool) {
+        let alert = NSAlert::new(self.mtm());
+        let verb = if copy { "copying" } else { "moving" };
+        alert.setMessageText(&NSString::from_str(&format!(
+            "An item named “{name}” already exists in this location. Do you want to replace it with the one you're {verb}?"
+        )));
+        for title in ["Replace", "Stop", "Keep Both"] {
+            alert.addButtonWithTitle(&NSString::from_str(title));
+        }
+        alert.setShowsSuppressionButton(many);
+        let check = alert.suppressionButton();
+        if let Some(check) = &check {
+            check.setTitle(&NSString::from_str("Apply to all"));
+        }
+        let weak = Weak::new(self);
+        let answered = RcBlock::new(move |response: NSModalResponse| {
+            let Some(this) = weak.load() else {
+                return;
+            };
+            let clash = match response {
+                r if r == NSAlertFirstButtonReturn => Clash::Replace,
+                r if r == NSAlertThirdButtonReturn => Clash::KeepBoth,
+                _ => Clash::Stop,
+            };
+            let all = check
+                .as_ref()
+                .is_some_and(|c| c.state() == NSControlStateValueOn);
+            if let Some(t) = this.ivars().transfer.borrow_mut().as_mut() {
+                t.answer(clash, all);
+            }
+            this.go_on();
+        });
+        alert.beginSheetModalForWindow_completionHandler(self.window(), Some(&answered));
+    }
+}
+
+pub(super) fn pasted_files() -> Vec<PathBuf> {
+    let classes = NSArray::from_slice(&[NSURL::class()]);
+    let yes = NSNumber::new_bool(true);
+    let keys = [unsafe { NSPasteboardURLReadingFileURLsOnlyKey }];
+    let values: [&AnyObject; 1] = [yes.as_ref()];
+    let options = NSDictionary::from_slices(&keys, &values);
+    let read = unsafe {
+        NSPasteboard::generalPasteboard().readObjectsForClasses_options(&classes, Some(&options))
+    };
+    read.map(|objects| {
+        objects
+            .iter()
+            .filter_map(|o| o.downcast::<NSURL>().ok()?.path())
+            .map(|p| PathBuf::from(p.to_string()))
+            .collect()
+    })
+    .unwrap_or_default()
 }

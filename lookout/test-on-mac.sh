@@ -971,6 +971,101 @@ make_files_big() {
 		awk 'BEGIN { for (i = 0; i < 500; i++) printf "d%03d\n", i }' | xargs mkdir &&
 		awk 'BEGIN { for (i = 0; i < 500; i++) for (j = 0; j < 10; j++) printf "d%03d/f%d.txt\n", i, j }' | xargs touch)
 }
+FINDER_DIR="$HERE/build/files-finder"
+CLASH_COPY="An item named “a.txt” already exists in this location. Do you want to replace it with the one you're copying?"
+COPY_FAILED="Couldn't copy files-test"
+# Prints the folder of each Finder window, front first.
+finder_windows() {
+	osascript -e 'tell application "Finder"' -e 'set out to ""' -e 'repeat with w in Finder windows' -e 'try' -e 'set out to out & POSIX path of (target of w as alias) & linefeed' -e 'end try' -e 'end repeat' -e 'return out' -e 'end tell' 2>>"$RESULTS" | sed '/^$/d; s:/$::'
+}
+# Is Finder the front app, with its front window at $1?
+finder_in_front() {
+	[ "$(osascript -e 'tell application "System Events" to return frontmost of process "Finder"' 2>>"$RESULTS")" = true ] && [ "$(finder_windows | head -1)" = "$1" ]
+}
+# Opens a Finder window at $1 in list view, right of the fixture window (or as far right as the screen allows), and waits for it in front.
+finder_open() {
+	_fdir=$1
+	read_rect "$(win_rect "$FW")"
+	_sw=$(primary_size | cut -d' ' -f1)
+	_sw=${_sw%.*}
+	_fx=$((RX + RW))
+	[ $((_fx + 500)) -le "${_sw:-0}" ] || _fx=$((${_sw:-500} - 500))
+	says "Finder window left, top" "$_fx $RY"
+	osascript -e "set f to (POSIX file \"$_fdir\") as alias" -e 'tell application "Finder"' -e 'set w to make new Finder window to f' -e 'set current view of w to list view' -e "set bounds of w to {$_fx, $RY, $((_fx + 500)), $((RY + 400))}" -e 'activate' -e 'end tell' >/dev/null 2>>"$RESULTS" || return 1
+	wait_until 5 "a Finder window at $_fdir in front" 'finder_in_front "$_fdir"'
+}
+# Closes every Finder window at files-finder.
+finder_close() {
+	osascript -e 'tell application "Finder"' -e 'repeat with i from (count Finder windows) to 1 by -1' -e 'try' -e "if POSIX path of (target of Finder window i as alias) starts with \"$FINDER_DIR/\" then close Finder window i" -e 'end try' -e 'end repeat' -e 'end tell' >/dev/null 2>>"$RESULTS"
+	wait_until 5 "the Finder window at files-finder to close" '! finder_windows | grep -qxF "$FINDER_DIR"'
+}
+# Prints the path of each item selected in Finder.
+finder_selection() {
+	osascript -e 'tell application "Finder"' -e 'set out to ""' -e 'repeat with i in (get selection)' -e 'set out to out & POSIX path of (i as alias) & linefeed' -e 'end repeat' -e 'return out' -e 'end tell' 2>>"$RESULTS" | sed '/^$/d'
+}
+# Selects files-finder/$1 in Finder, alone, and waits for Finder to report it.
+finder_select() {
+	_want="$FINDER_DIR/$1"
+	osascript -e "set f to (POSIX file \"$_want\") as alias" -e 'tell application "Finder"' -e 'activate' -e 'select f' -e 'end tell' >/dev/null 2>>"$RESULTS" || return 1
+	wait_until 5 "$1 selected in Finder" '[ "$(finder_selection)" = "$_want" ]'
+}
+# Brings Finder to the front at files-finder and presses ⌘ and $1 there.
+finder_key() {
+	osascript -e 'tell application "Finder" to activate' >/dev/null 2>>"$RESULTS"
+	wait_until 5 "Finder in front at files-finder" 'finder_in_front "$FINDER_DIR"' || return 1
+	osascript -e "tell application \"System Events\" to keystroke \"$1\" using command down" >/dev/null 2>>"$RESULTS"
+}
+# Prints the path of each file URL on the general pasteboard.
+pasteboard_files() {
+	osascript -l JavaScript -e "ObjC.import('AppKit');
+		const options = \$.NSMutableDictionary.alloc.init;
+		options.setObjectForKey(\$.NSNumber.numberWithBool(true), \$.NSPasteboardURLReadingFileURLsOnlyKey);
+		const urls = \$.NSPasteboard.generalPasteboard.readObjectsForClassesOptions(\$.NSArray.arrayWithObject(\$.NSURL), options);
+		const out = [];
+		if (!urls.isNil()) for (let i = 0; i < urls.count; i++) out.push(urls.objectAtIndex(i).path.js);
+		out.join('\n')" 2>>"$RESULTS" | sed '/^$/d'
+}
+# Waits up to 5 s for the pasteboard's files, sorted and joined by |, to be $1.
+pasteboard_is() {
+	_pb=$1
+	wait_until 5 "the pasteboard to hold $1" '[ "$(pasteboard_files | sort | paste -sd "|" -)" = "$_pb" ]' && return 0
+	says "pasteboard" "$(pasteboard_files | paste -sd "|" -)"
+	return 1
+}
+clash_sheet_open() {
+	[ "$(lk -e "exists sheet 1 of window \"$FW\"")" = true ]
+}
+# Waits for the name-clash sheet, then checks that it says $1 and has its Keep Both, Stop and Replace buttons.
+clash_sheet_shows() {
+	wait_until 5 "the name-clash sheet" clash_sheet_open || return 1
+	_text=$(lk -e 'set out to ""' -e "repeat with t in (static texts of sheet 1 of window \"$FW\")" -e 'set out to out & value of t & linefeed' -e 'end repeat' -e 'return out' | sed '/^$/d')
+	says "sheet text" "$(printf '%s' "$_text" | paste -sd "|" -)"
+	printf '%s\n' "$_text" | grep -qxF "$1" || return 1
+	for _b in "Keep Both" Stop Replace; do
+		[ "$(lk -e "exists button \"$_b\" of sheet 1 of window \"$FW\"")" = true ] || { says "no button" "$_b"; return 1; }
+	done
+}
+# Presses the sheet's button $1 and waits for the sheet to close.
+clash_press() {
+	lk -e "click button \"$1\" of sheet 1 of window \"$FW\"" >/dev/null
+	wait_until 5 "the name-clash sheet to close" '! clash_sheet_open'
+}
+clash_has_apply_all() {
+	[ "$(lk -e "exists checkbox \"Apply to all\" of sheet 1 of window \"$FW\"")" = true ]
+}
+# Checks the sheet's Apply to all box and waits for it to read as checked.
+clash_apply_all() {
+	lk -e "click checkbox \"Apply to all\" of sheet 1 of window \"$FW\"" >/dev/null
+	wait_until 5 "Apply to all checked" '[ "$(lk -e "get value of checkbox \"Apply to all\" of sheet 1 of window \"$FW\"")" = 1 ]'
+}
+# A retry can start with the sheet still open from the try before.
+clash_sheet_closed() {
+	! clash_sheet_open || clash_press Stop
+}
+# Prints each item in files-test/box with its content, joined by |.
+box_state() {
+	for _f in "$FIX/files-test/box/"*; do printf '%s=%s|' "${_f##*/}" "$(cat "$_f" 2>/dev/null)"; done
+}
 # While the fixture container is not running yet, Container starting… must stay; then Container started replaces it.
 starting_stays() {
 	_end=$(($(date +%s) + 300))
@@ -1723,6 +1818,46 @@ case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host) ;; *)
 			skip "⌘Z in the name field" "xy typed in the name field"
 		fi
 		check "Escape closes the name field and a.txt keeps its name" 'if lk_find "$FW" AXTextField files.rename | grep -q .; then lk_front "$FW" && lk -e "key code 53" >/dev/null && wait_until 5 "the name field to close" "! lk_find \"\$FW\" AXTextField files.rename | grep -q ." || return 1; fi; [ -f "$FIX/files-test/a.txt" ]'
+		if check "⌘C on files-test/a.txt puts its file on the pasteboard" 'printf "" | pbcopy && { [ -f "$FIX/files-test/a.txt" ] || echo a.txt >"$FIX/files-test/a.txt"; } && files_test_at open && files_down_to files-test/a.txt && lk -e "keystroke \"c\" using command down" >/dev/null && pasteboard_is "$FIX/files-test/a.txt"'; then
+			if check "a Finder window opens at build/files-finder, right of the fixture window" 'finder_close && rm -rf "$FINDER_DIR" && mkdir -p "$FINDER_DIR" && echo from-finder.txt >"$FINDER_DIR/from-finder.txt" && finder_open "$FINDER_DIR"'; then
+				check "⌘V in Finder makes files-finder/a.txt" 'finder_key v && wait_until 5 "files-finder/a.txt on disk" "[ -f \"\$FINDER_DIR/a.txt\" ]"'
+				if check "⌘C on from-finder.txt in Finder, then ⌘V in Lookout on box, makes box/from-finder.txt and the Finder file stays" 'rm -f "$FIX/files-test/box/from-finder.txt"; finder_select from-finder.txt && finder_key c && pasteboard_is "$FINDER_DIR/from-finder.txt" && files_test_at open && files_down_to files-test/box && lk -e "keystroke \"v\" using command down" >/dev/null && wait_until 5 "box/from-finder.txt on disk" "[ -f \"\$FIX/files-test/box/from-finder.txt\" ]" && [ -f "$FINDER_DIR/from-finder.txt" ]'; then
+					check "⌥⌘V in Lookout on files-test moves from-finder.txt out of files-finder" 'rm -f "$FIX/files-test/from-finder.txt"; files_test_at open && lk -e "keystroke \"v\" using {command down, option down}" >/dev/null && wait_until 5 "from-finder.txt to move into files-test" "[ -f \"\$FIX/files-test/from-finder.txt\" ] && [ ! -e \"\$FINDER_DIR/from-finder.txt\" ]"'
+				else
+					skip "⌥⌘V moving a Finder file" "from-finder.txt copied in Finder and pasted on box"
+				fi
+			else
+				skip "⌘V in Finder, and Finder files copied and moved into Lookout" "a Finder window at build/files-finder"
+			fi
+		else
+			skip "the Finder copy and paste checks" "a.txt's file on the pasteboard after ⌘C"
+		fi
+		check "the Finder window at files-finder closes and the folder is removed" 'finder_close && rm -rf "$FINDER_DIR"'
+		check "the Edit menu shows Move Item Here only while ⌥ is held" 'plain= held=; lk_front "$FW" && lk -e "key up option" >/dev/null && plain=$(lk_menu_items Edit | cut -d"|" -f1) && lk -e "key down option" >/dev/null && held=$(lk_menu_items Edit | cut -d"|" -f1); lk -e "key up option" >/dev/null; says "Edit without ⌥" "$(printf "%s" "$plain" | paste -sd "," -)"; says "Edit with ⌥ held" "$(printf "%s" "$held" | paste -sd "," -)"; ! printf "%s\n" "$plain" | grep -qxF "Move Item Here" && printf "%s\n" "$held" | grep -qxF "Move Item Here"'
+		if check "⌘D on files-test/a.txt makes a copy.txt and Edit shows Undo Duplicate of “a.txt”" 'rm -f "$FIX/files-test/a copy.txt"; { [ -f "$FIX/files-test/a.txt" ] || echo a.txt >"$FIX/files-test/a.txt"; } && files_test_at open && files_down_to files-test/a.txt && lk -e "keystroke \"d\" using command down" >/dev/null && wait_until 5 "a copy.txt on disk" "[ -f \"\$FIX/files-test/a copy.txt\" ]" && undo_item_is "Undo Duplicate of “a.txt”"'; then
+			check "⌘Z removes a copy.txt" 'lk_front "$FW" && lk -e "keystroke \"z\" using command down" >/dev/null && wait_until 5 "a copy.txt to leave the disk" "[ ! -e \"\$FIX/files-test/a copy.txt\" ]"'
+		else
+			skip "⌘Z removing a copy.txt" "⌘D making a copy.txt with Undo Duplicate of “a.txt” in Edit"
+		fi
+		if check "⌘V of a.txt on box, which has an a.txt, shows the name-clash sheet with Keep Both, Stop and Replace" 'clash_sheet_closed && { [ -f "$FIX/files-test/a.txt" ] || echo a.txt >"$FIX/files-test/a.txt"; } && echo box-a >"$FIX/files-test/box/a.txt" && rm -f "$FIX/files-test/box/a 2.txt" && files_test_at open && files_down_to files-test/a.txt && lk -e "keystroke \"c\" using command down" >/dev/null && pasteboard_is "$FIX/files-test/a.txt" && files_test_at open && files_down_to files-test/box && lk -e "keystroke \"v\" using command down" >/dev/null && clash_sheet_shows "$CLASH_COPY"'; then
+			if check "Keep Both makes box/a 2.txt and leaves box/a.txt as it was" 'clash_press "Keep Both" && wait_until 5 "box/a 2.txt on disk" "[ -f \"\$FIX/files-test/box/a 2.txt\" ]" && [ "$(cat "$FIX/files-test/box/a.txt")" = box-a ]'; then
+				if check "⌘V again with Replace leaves one box/a.txt, with a.txt in it" 'files_test_at open && files_down_to files-test/box && lk -e "keystroke \"v\" using command down" >/dev/null && clash_sheet_shows "$CLASH_COPY" && clash_press Replace && wait_until 5 "box/a.txt with a.txt in it" "[ \"\$(cat \"\$FIX/files-test/box/a.txt\")\" = a.txt ]" && [ ! -e "$FIX/files-test/box/a 3.txt" ]'; then
+					check "⌘Z brings back box/a.txt with box-a in it" 'lk_front "$FW" && lk -e "keystroke \"z\" using command down" >/dev/null && wait_until 5 "box/a.txt with box-a in it" "[ \"\$(cat \"\$FIX/files-test/box/a.txt\" 2>/dev/null)\" = box-a ]"'
+				else
+					skip "⌘Z after Replace" "Replace putting a.txt's content in box/a.txt"
+				fi
+			else
+				skip "Replace, and ⌘Z after it" "Keep Both making box/a 2.txt"
+			fi
+		else
+			skip "Keep Both, Replace, and ⌘Z after Replace" "the name-clash sheet on ⌘V of a.txt on box"
+		fi
+		if check "⌘V of a.txt and b.txt on box, which has both, shows the sheet with Apply to all" 'clash_sheet_closed && { [ -f "$FIX/files-test/b.txt" ] || echo b.txt >"$FIX/files-test/b.txt"; } && echo box-a >"$FIX/files-test/box/a.txt" && echo box-b >"$FIX/files-test/box/b.txt" && files_test_at open && files_down_to files-test/a.txt && lk -e "key code 125 using shift down" >/dev/null && files_selected_is "files-test/a.txt files-test/b.txt" && lk -e "keystroke \"c\" using command down" >/dev/null && pasteboard_is "$FIX/files-test/a.txt|$FIX/files-test/b.txt" && files_test_at open && files_down_to files-test/box && lk -e "keystroke \"v\" using command down" >/dev/null && clash_sheet_shows "$CLASH_COPY" && clash_has_apply_all'; then
+			check "checking Apply to all and pressing Stop leaves box as it was" 'before=$(box_state) && clash_apply_all && clash_press Stop && says "box before; after" "$before; $(box_state)" && [ "$(box_state)" = "$before" ]'
+		else
+			skip "Apply to all with Stop" "the sheet with Apply to all on ⌘V of a.txt and b.txt on box"
+		fi
+		check "⌘C on files-test, then ⌘V on files-test/box, shows $COPY_FAILED" 'clash_sheet_closed && files_test_at open && lk -e "keystroke \"c\" using command down" >/dev/null && pasteboard_is "$FIX/files-test" && files_down_to files-test/box && lk -e "keystroke \"v\" using command down" >/dev/null && wait_has "$FW" "$COPY_FAILED" 5 && [ ! -e "$FIX/files-test/box/files-test" ]'
 		if check "files-test/big is made with 500 folders of 10 files" 'make_files_big && files_test_at open && files_row_shows folder.files-test/big 15' 60; then
 			# Shift-↓ puts the cursor on box, the row after big's last file, so the list scrolls that file into view.
 			if check "Option-→ on big and box shows big/d499/f9.txt within 5 s" 'files_test_at open && files_down_to files-test/big && lk -e "key code 125 using shift down" >/dev/null && files_selected_is "files-test/big files-test/box" && t0=$(date +%s) && lk -e "key code 124 using option down" >/dev/null && files_row_shows file.files-test/big/d499/f9.txt 5 && says "it showed in" "$(($(date +%s) - t0)) s"'; then
