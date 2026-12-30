@@ -1,17 +1,110 @@
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::time::Instant;
 
-use objc2::{DefinedClass, MainThreadOnly};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObject};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_foundation::{NSString, NSUserDefaults};
 use objc2_quick_look_ui::QLPreviewPanel;
 
 use lookout::file_nav::{self, Key, Left, Sel};
-use lookout::tree::{FileRow, Kind};
+use lookout::file_ops::{self, Done, Step};
+use lookout::tree::{self, FileRow, Kind};
 
+use super::disk::MacDisk;
 use super::file_list;
 use super::file_window::View;
 use super::project_window::{ProjectWindow, list_dir};
+use super::toast::Tone;
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LookoutUndoStep"]
+    #[ivars = RefCell<Option<Step>>]
+    pub struct UndoStep;
+);
+
+impl UndoStep {
+    fn new(mtm: MainThreadMarker, step: Step) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(RefCell::new(Some(step)));
+        unsafe { msg_send![super(this), init] }
+    }
+}
 
 impl ProjectWindow {
+    pub(super) fn record(&self, step: Step) {
+        let undo = &self.ivars().undo;
+        let name = NSString::from_str(&step.name);
+        let entry = UndoStep::new(self.mtm(), step);
+        let object: &AnyObject = &entry;
+        unsafe {
+            undo.registerUndoWithTarget_selector_object(self, sel!(undoFileStep:), Some(object))
+        };
+        undo.setActionName(&name);
+    }
+
+    pub(super) fn undo_file_step(&self, entry: &UndoStep) {
+        let Some(step) = entry.ivars().take() else {
+            return;
+        };
+        match file_ops::reverse(&step, &MacDisk) {
+            Ok(inverse) => {
+                self.applied(&inverse);
+                self.record(inverse);
+            }
+            Err(e) => {
+                let what = if self.ivars().undo.isRedoing() {
+                    "redo"
+                } else {
+                    "undo"
+                };
+                self.toast(Tone::Error, &format!("Couldn't {what} {}", step.name), &e);
+            }
+        }
+    }
+
+    pub(super) fn paths_moved(&self, old: &str, new: &str) {
+        let ivars = self.ivars();
+        let moved =
+            |path: &str| tree::moved_path(path, old, new).unwrap_or_else(|| path.to_string());
+        for folder in ivars.new_folders.borrow_mut().iter_mut() {
+            *folder = moved(folder);
+        }
+        let expanded: HashSet<String> = ivars.expanded.borrow().iter().map(|p| moved(p)).collect();
+        ivars.expanded.replace(expanded);
+        let selected = ivars.selected_path.borrow().as_deref().map(moved);
+        ivars.selected_path.replace(selected);
+        let selection = ivars.selection.borrow().iter().map(|p| moved(p)).collect();
+        ivars.selection.replace(selection);
+        let anchor = ivars.anchor.borrow().as_deref().map(moved);
+        ivars.anchor.replace(anchor);
+    }
+
+    pub(super) fn open_to(&self, dir: &str) {
+        let mut expanded = self.ivars().expanded.borrow_mut();
+        let mut open = dir;
+        while !open.is_empty() {
+            expanded.insert(open.to_string());
+            open = open.rsplit_once('/').map_or("", |(parent, _)| parent);
+        }
+    }
+
+    fn applied(&self, step: &Step) {
+        let root = &self.ivars().project.path;
+        for done in &step.done {
+            if let Done::Moved { from, to } = done
+                && let (Ok(old), Ok(new)) = (from.strip_prefix(root), to.strip_prefix(root))
+            {
+                self.paths_moved(&old.to_string_lossy(), &new.to_string_lossy());
+            }
+        }
+        self.show_selected_view();
+        self.quick_look_follow();
+        self.read_git();
+    }
+
     pub(super) fn files_key(&self, key: Key) {
         let ivars = self.ivars();
         let Some(list) = ivars.file_list.borrow().clone() else {

@@ -15,7 +15,7 @@ use objc2_app_kit::{
     NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_foundation::{
-    NSFileManager, NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL,
+    NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL, NSUndoManager,
 };
 
 use lookout::arrange::{self, Frame};
@@ -25,6 +25,7 @@ use lookout::container::{
     listening_cmd, parse_containers, parse_listening, parse_state, port_free, start_kiri_cmd,
     start_stopped, state_cmd, stop_cmd, up,
 };
+use lookout::file_ops::{self, Disk, Done, Step, Verb};
 use lookout::git::{self, Repo};
 use lookout::history;
 use lookout::host;
@@ -39,6 +40,8 @@ use lookout::tasks::{self, Task};
 use lookout::toolbar::Item;
 use lookout::tree::{self, Kind as TreeKind, change_rows, tree_rows};
 
+use super::disk::MacDisk;
+use super::file_actions::UndoStep;
 use super::file_list::{self, FileList};
 use super::file_window::View;
 use super::history_view::{self, HistoryView};
@@ -133,7 +136,7 @@ pub struct Ivars {
     /// Where a Shift-click range starts: the last row clicked without Shift.
     pub(super) anchor: RefCell<Option<String>>,
     /// Empty folders made here, which git does not list.
-    new_folders: RefCell<Vec<String>>,
+    pub(super) new_folders: RefCell<Vec<String>>,
     prune_selection: Cell<bool>,
     /// A just-made item whose name field opens once its row is shown.
     pub(super) to_rename: RefCell<Option<String>>,
@@ -155,6 +158,7 @@ pub struct Ivars {
     burst_start: Cell<Option<Instant>>,
     /// `None` while nothing is watched, so a failed start is tried again on the next read.
     watched_git_dir: RefCell<Option<Option<PathBuf>>>,
+    pub(super) undo: Retained<NSUndoManager>,
 }
 
 define_class!(
@@ -197,12 +201,21 @@ define_class!(
             let ivars = self.ivars();
             ivars.window.setDelegate(None);
             ivars.closed.set(true);
+            unsafe { ivars.undo.removeAllActionsWithTarget(self) };
             ivars.watcher.take();
             // A scheduled timer keeps its target alive until it fires.
             if let Some(timer) = ivars.quiet.take() {
                 timer.invalidate();
             }
             super::project_window_closed(&ivars.project.path);
+        }
+
+        #[unsafe(method_id(windowWillReturnUndoManager:))]
+        fn window_will_return_undo_manager(
+            &self,
+            _window: &NSWindow,
+        ) -> Option<Retained<NSUndoManager>> {
+            Some(self.ivars().undo.clone())
         }
     }
 
@@ -392,6 +405,11 @@ define_class!(
             if let Some(key) = list.take_key() {
                 self.files_key(key);
             }
+        }
+
+        #[unsafe(method(undoFileStep:))]
+        fn undo_file_step_action(&self, step: &UndoStep) {
+            self.undo_file_step(step);
         }
 
         #[unsafe(method(selectAll:))]
@@ -693,6 +711,7 @@ impl ProjectWindow {
             quiet: RefCell::new(None),
             burst_start: Cell::new(None),
             watched_git_dir: RefCell::new(None),
+            undo: NSUndoManager::new(mtm),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         let ivars = this.ivars();
@@ -855,7 +874,7 @@ impl ProjectWindow {
         );
     }
 
-    fn read_git(&self) {
+    pub(super) fn read_git(&self) {
         let ivars = self.ivars();
         if ivars.git_reading.get() {
             ivars.git_again.set(true);
@@ -1615,16 +1634,21 @@ impl ProjectWindow {
                 &e.to_string(),
             );
         }
+        let verb = if folder {
+            Verb::NewFolder
+        } else {
+            Verb::NewFile
+        };
+        self.record(Step {
+            name: file_ops::action_name(verb, &[]),
+            done: vec![Done::Made {
+                path: root.join(&path),
+            }],
+        });
         if folder {
             ivars.new_folders.borrow_mut().push(path.clone());
         }
-        let mut expanded = ivars.expanded.borrow_mut();
-        let mut open = dir.as_str();
-        while !open.is_empty() {
-            expanded.insert(open.to_string());
-            open = open.rsplit_once('/').map_or("", |(parent, _)| parent);
-        }
-        drop(expanded);
+        self.open_to(&dir);
         self.select_one(Some(path.clone()));
         ivars.to_rename.replace(Some(path));
         self.show_selected_view();
@@ -1669,19 +1693,14 @@ impl ProjectWindow {
                 &e.to_string(),
             );
         }
-        let moved =
-            |path: &str| tree::moved_path(path, &old, &new).unwrap_or_else(|| path.to_string());
-        for folder in ivars.new_folders.borrow_mut().iter_mut() {
-            *folder = moved(folder);
-        }
-        let expanded: HashSet<String> = ivars.expanded.borrow().iter().map(|p| moved(p)).collect();
-        ivars.expanded.replace(expanded);
-        let selected = ivars.selected_path.borrow().as_deref().map(moved);
-        ivars.selected_path.replace(selected);
-        let selection = ivars.selection.borrow().iter().map(|p| moved(p)).collect();
-        ivars.selection.replace(selection);
-        let anchor = ivars.anchor.borrow().as_deref().map(moved);
-        ivars.anchor.replace(anchor);
+        self.record(Step {
+            name: file_ops::action_name(Verb::Rename, &[]),
+            done: vec![Done::Moved {
+                from: root.join(&old),
+                to: root.join(&new),
+            }],
+        });
+        self.paths_moved(&old, &new);
         self.show_selected_view();
         self.quick_look_follow();
         self.read_git();
@@ -1690,20 +1709,29 @@ impl ProjectWindow {
     fn trash_items(&self, paths: &[String]) {
         let ivars = self.ivars();
         let mut trashed = Vec::new();
+        let mut names = Vec::new();
+        let mut done = Vec::new();
         for path in paths {
             let name = path.rsplit('/').next().unwrap_or(path);
-            let url = NSURL::fileURLWithPath(&NSString::from_str(
-                &ivars.project.path.join(path).to_string_lossy(),
-            ));
-            match NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url, None)
-            {
-                Ok(()) => trashed.push(path.as_str()),
+            let from = ivars.project.path.join(path);
+            match MacDisk.trash(&from) {
+                Ok(to) => {
+                    trashed.push(path.as_str());
+                    names.push(name.to_string());
+                    done.push(Done::Moved { from, to });
+                }
                 Err(e) => self.toast(
                     Tone::Error,
                     &format!("Couldn't move {name} to the Trash"),
-                    &e.localizedDescription().to_string(),
+                    &e,
                 ),
             }
+        }
+        if !done.is_empty() {
+            self.record(Step {
+                name: file_ops::action_name(Verb::Move, &names),
+                done,
+            });
         }
         match trashed.as_slice() {
             [] => return,

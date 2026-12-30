@@ -921,6 +921,20 @@ files_down_to() {
 	lk -e "repeat $_n times" -e 'key code 125' -e 'end repeat' >/dev/null
 	files_selected_is "$_to"
 }
+# Opens the name field on the selected Files row, types $1 and Enter, and waits for the field to close.
+files_rename_to() {
+	lk_front "$FW" && lk -e "key code 36" >/dev/null && wait_until 5 "the name field" "lk_find \"\$FW\" AXTextField files.rename | grep -q ." || return 1
+	lk -e "keystroke \"$1\"" -e "key code 36" >/dev/null
+	wait_until 5 "the name field to close" "! lk_find \"\$FW\" AXTextField files.rename | grep -q ."
+}
+# Is the first item of the Edit menu, read with the fixture window in front, named $1, such as Undo Rename?
+undo_item_is() {
+	lk_front "$FW" || return 1
+	_undo=$(lk_menu_items Edit | head -1 | cut -d'|' -f1)
+	says "Edit menu's first item" "$_undo"
+	[ "$_undo" = "$1" ]
+}
+UNDO_FAILED="Couldn't undo Rename"
 # Waits up to 5 s for every Files row on screen, more than one, to be selected.
 files_all_selected() {
 	wait_until 5 "every row selected" '[ "$(lk_selected "$FW" | grep -c .)" = "$(files_rows | grep -c .)" ]'
@@ -1683,6 +1697,32 @@ case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host) ;; *)
 		else
 			skip "↓ in Quick Look, and Space closing it" "Space opening Quick Look on a.txt"
 		fi
+		if check "renaming files-test/a.txt to a2.txt makes Edit show Undo Rename" '{ [ ! -e "$FIX/files-test/a2.txt" ] || mv "$FIX/files-test/a2.txt" "$FIX/files-test/a.txt"; } && files_test_at open && files_down_to files-test/a.txt && files_rename_to a2.txt && wait_until 5 "a2.txt on disk" "[ -f \"\$FIX/files-test/a2.txt\" ] && [ ! -e \"\$FIX/files-test/a.txt\" ]" && undo_item_is "Undo Rename"'; then
+			check "⌘Z brings back a.txt, ⌘⇧Z makes a2.txt again, and ⌘Z brings back a.txt" 'lk_front "$FW" && lk -e "keystroke \"z\" using command down" >/dev/null && wait_until 5 "a.txt back on disk" "[ -f \"\$FIX/files-test/a.txt\" ] && [ ! -e \"\$FIX/files-test/a2.txt\" ]" && lk -e "keystroke \"z\" using {command down, shift down}" >/dev/null && wait_until 5 "a2.txt on disk again" "[ -f \"\$FIX/files-test/a2.txt\" ] && [ ! -e \"\$FIX/files-test/a.txt\" ]" && lk -e "keystroke \"z\" using command down" >/dev/null && wait_until 5 "a.txt back on disk again" "[ -f \"\$FIX/files-test/a.txt\" ] && [ ! -e \"\$FIX/files-test/a2.txt\" ]"'
+		else
+			skip "⌘Z and ⌘⇧Z on the rename" "renaming a.txt to a2.txt with Undo Rename in Edit"
+		fi
+		if check "⌘⌫ on files-test/b.txt makes Edit show Undo Move of “b.txt”" '{ [ -f "$FIX/files-test/b.txt" ] || echo b.txt >"$FIX/files-test/b.txt"; } && files_test_at open && files_down_to files-test/b.txt && lk -e "key code 51 using command down" >/dev/null && wait_until 5 "b.txt to leave the disk" "[ ! -e \"\$FIX/files-test/b.txt\" ]" && undo_item_is "Undo Move of “b.txt”"'; then
+			check "⌘Z puts b.txt back" 'lk_front "$FW" && lk -e "keystroke \"z\" using command down" >/dev/null && wait_until 5 "b.txt back on disk" "[ -f \"\$FIX/files-test/b.txt\" ]" && files_row_shows file.files-test/b.txt'
+		else
+			skip "⌘Z putting b.txt back" "b.txt moved to the Trash with Undo Move of “b.txt” in Edit"
+		fi
+		if check "New File then Escape makes Edit show Undo New File" 'rm -rf "$FIX/files-test/untitled"; files_test_at open && lk_press "$FW" files.newFile && wait_until 5 "the name field" "lk_find \"\$FW\" AXTextField files.rename | grep -q ." && lk_front "$FW" && lk -e "key code 53" >/dev/null && wait_until 5 "the name field to close" "! lk_find \"\$FW\" AXTextField files.rename | grep -q ." && [ -f "$FIX/files-test/untitled" ] && undo_item_is "Undo New File"'; then
+			check "⌘Z removes untitled" 'lk_front "$FW" && lk -e "keystroke \"z\" using command down" >/dev/null && wait_until 5 "untitled to leave the disk" "[ ! -e \"\$FIX/files-test/untitled\" ]" && files_row_gone file.files-test/untitled'
+		else
+			skip "⌘Z removing untitled" "New File then Escape with Undo New File in Edit"
+		fi
+		if check "renaming files-test/a.txt to a3.txt, then deleting a3.txt outside Lookout" 'rm -f "$FIX/files-test/a3.txt"; { [ -f "$FIX/files-test/a.txt" ] || echo a.txt >"$FIX/files-test/a.txt"; } && files_test_at open && files_down_to files-test/a.txt && files_rename_to a3.txt && wait_until 5 "a3.txt on disk" "[ -f \"\$FIX/files-test/a3.txt\" ]" && rm "$FIX/files-test/a3.txt"'; then
+			check "⌘Z shows Couldn't undo Rename, and Edit no longer shows Undo Rename" 'lk_front "$FW" && lk -e "keystroke \"z\" using command down" >/dev/null && wait_has "$FW" "$UNDO_FAILED" 5 && ! undo_item_is "Undo Rename"'
+		else
+			skip "the failed undo toast and menu" "a.txt renamed to a3.txt and a3.txt deleted"
+		fi
+		if check "typing xy in the name field on files-test/a.txt" '{ [ -f "$FIX/files-test/a.txt" ] || echo a.txt >"$FIX/files-test/a.txt"; } && files_test_at open && files_down_to files-test/a.txt && lk -e "key code 36" >/dev/null && wait_until 5 "the name field" "lk_find \"\$FW\" AXTextField files.rename | grep -q ." && lk_front "$FW" && lk -e "keystroke \"xy\"" >/dev/null && wait_until 5 "xy in the name field" "[ \"\$(lk_value \"\$FW\" AXTextField files.rename)\" = xy ]"'; then
+			check "⌘Z in the name field leaves it open with x" 'lk_front "$FW" && lk -e "keystroke \"z\" using command down" >/dev/null && wait_until 5 "x in the name field" "[ \"\$(lk_value \"\$FW\" AXTextField files.rename)\" = x ]" || { says "name field" "$(lk_value "$FW" AXTextField files.rename)"; false; }'
+		else
+			skip "⌘Z in the name field" "xy typed in the name field"
+		fi
+		check "Escape closes the name field and a.txt keeps its name" 'if lk_find "$FW" AXTextField files.rename | grep -q .; then lk_front "$FW" && lk -e "key code 53" >/dev/null && wait_until 5 "the name field to close" "! lk_find \"\$FW\" AXTextField files.rename | grep -q ." || return 1; fi; [ -f "$FIX/files-test/a.txt" ]'
 		if check "files-test/big is made with 500 folders of 10 files" 'make_files_big && files_test_at open && files_row_shows folder.files-test/big 15' 60; then
 			# Shift-↓ puts the cursor on box, the row after big's last file, so the list scrolls that file into view.
 			if check "Option-→ on big and box shows big/d499/f9.txt within 5 s" 'files_test_at open && files_down_to files-test/big && lk -e "key code 125 using shift down" >/dev/null && files_selected_is "files-test/big files-test/box" && t0=$(date +%s) && lk -e "key code 124 using option down" >/dev/null && files_row_shows file.files-test/big/d499/f9.txt 5 && says "it showed in" "$(($(date +%s) - t0)) s"'; then

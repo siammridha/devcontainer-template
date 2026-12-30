@@ -1,3 +1,4 @@
+mod disk;
 mod file_actions;
 mod file_list;
 mod file_window;
@@ -613,6 +614,9 @@ fn main_menu(mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
         (
             "Edit",
             &[
+                ("Undo", "z", Some(sel!(undo:))),
+                ("Redo", "⇧z", Some(sel!(redo:))),
+                ("", "", None),
                 ("Cut", "x", Some(sel!(cut:))),
                 ("Copy", "c", Some(sel!(copy:))),
                 ("Paste", "v", Some(sel!(paste:))),
