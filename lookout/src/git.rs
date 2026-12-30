@@ -156,8 +156,15 @@ pub fn gitignore_line(existing: &str, rel: &str) -> String {
     } else {
         ""
     };
-    let name = rel.trim_end_matches(' ');
-    let spaces = "\\ ".repeat(rel.len() - name.len());
+    let trimmed = rel.trim_end_matches(' ');
+    let spaces = "\\ ".repeat(rel.len() - trimmed.len());
+    let mut name = String::new();
+    for c in trimmed.chars() {
+        if matches!(c, '*' | '?' | '[' | '\\') {
+            name.push('\\');
+        }
+        name.push(c);
+    }
     format!("{newline}{start}{name}{spaces}\n")
 }
 
@@ -189,7 +196,7 @@ pub fn untrack_args(path: &str) -> Vec<String> {
 }
 
 pub fn in_head(project: &Path, path: &str) -> bool {
-    git(project, &["cat-file", "-e", &format!("HEAD:{path}")])
+    git(project, &["cat-file", "-e", &format!("HEAD:./{path}")])
         .run()
         .ok
 }
@@ -533,6 +540,13 @@ mod tests {
     }
 
     #[test]
+    fn gitignore_escapes_globs() {
+        assert_eq!(gitignore_line("", "a[1].txt"), "a\\[1].txt\n");
+        assert_eq!(gitignore_line("", "x*?"), "x\\*\\?\n");
+        assert_eq!(gitignore_line("", "b\\c"), "b\\\\c\n");
+    }
+
+    #[test]
     fn discard_args_cover_index_and_tree() {
         assert_eq!(
             discard_args("a"),
@@ -560,6 +574,19 @@ mod tests {
         run(root.path(), &["commit", "-qm", "first"]);
         assert!(in_head(root.path(), "a"));
         assert!(!in_head(root.path(), "b"));
+    }
+
+    #[test]
+    fn in_head_reads_paths_from_a_project_inside_a_bigger_repo() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("sub");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("a"), "x\n").unwrap();
+        run(root.path(), &["init", "-q"]);
+        run(root.path(), &["add", "."]);
+        run(root.path(), &["commit", "-qm", "first"]);
+        assert!(in_head(&project, "a"));
+        assert!(!in_head(&project, "b"));
     }
 
     #[test]
