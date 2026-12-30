@@ -19,6 +19,8 @@ use lookout::file_nav::{self, Mods};
 use super::file_list::FileList;
 use super::style::{Rgba, WHITE, hex};
 
+const ESCAPE: u16 = 53;
+
 define_class!(
     #[unsafe(super(NSTableView, NSControl, NSView, NSResponder))]
     #[thread_kind = MainThreadOnly]
@@ -42,6 +44,9 @@ define_class!(
                 (Some(key), Some(list), Some(target)) => {
                     list.set_key(key);
                     let _: () = unsafe { msg_send![&*target, filesKey: &*list] };
+                }
+                (None, Some(list), Some(target)) if event.keyCode() == ESCAPE => {
+                    let _: () = unsafe { msg_send![&*target, filesEscape: &*list] };
                 }
                 _ => {
                     let _: () = unsafe { msg_send![super(self), keyDown: event] };

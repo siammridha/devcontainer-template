@@ -76,18 +76,20 @@ const TERMINAL_NOTE: &str = "Tasks and terminals keep running in the background.
 const PORTS_NOTE: &str = "When another open project already uses the same port, Lookout maps this one to the next free port on your Mac.";
 
 // Right-click items not listed here show greyed until their own tasks route them.
-const ROUTED: [MenuItem; 12] = [
+const ROUTED: [MenuItem; 14] = [
     MenuItem::Open,
     MenuItem::ShowInFinder,
     MenuItem::Rename,
     MenuItem::Duplicate,
     MenuItem::MoveToTrash,
+    MenuItem::Cut,
     MenuItem::Copy,
     MenuItem::Paste,
     MenuItem::CopyPath,
     MenuItem::CopyRelativePath,
     MenuItem::NewFile,
     MenuItem::NewFolder,
+    MenuItem::NewFolderWithSelection,
     MenuItem::ShowHiddenFiles,
 ];
 
@@ -185,6 +187,8 @@ pub struct Ivars {
     pub(super) undo: Retained<NSUndoManager>,
     pub(super) transfer: RefCell<Option<Transfer>>,
     pub(super) drop_folder: RefCell<Option<DropFolder>>,
+    /// The items the next Paste moves instead of copying.
+    pub(super) cut: RefCell<Vec<PathBuf>>,
     /// The paths the open right-click menu acts on, and the kind of menu it is.
     menu_targets: RefCell<Vec<String>>,
     menu_place: Cell<Place>,
@@ -474,6 +478,17 @@ define_class!(
             self.select_all();
         }
 
+        #[unsafe(method(filesEscape:))]
+        fn files_escape(&self, _list: &FileList) {
+            self.mark_cut(Vec::new());
+        }
+
+        #[unsafe(method(cut:))]
+        fn cut_rows(&self, _sender: Option<&AnyObject>) {
+            let selection = self.ivars().selection.borrow().clone();
+            self.cut_files(&selection);
+        }
+
         #[unsafe(method(copy:))]
         fn copy_rows(&self, _sender: Option<&AnyObject>) {
             let selection = self.ivars().selection.borrow().clone();
@@ -520,7 +535,11 @@ define_class!(
             match item.action() {
                 Some(action) if action == sel!(trashSelected:) => self.can_trash_selection(),
                 Some(action) if action == sel!(selectAll:) => self.files_focused(),
-                Some(action) if action == sel!(copy:) || action == sel!(duplicate:) => {
+                Some(action)
+                    if action == sel!(cut:)
+                        || action == sel!(copy:)
+                        || action == sel!(duplicate:) =>
+                {
                     self.files_focused() && !self.ivars().selection.borrow().is_empty()
                 }
                 Some(action) if action == sel!(paste:) || action == sel!(moveItemHere:) => {
@@ -792,6 +811,7 @@ impl ProjectWindow {
             undo: NSUndoManager::new(mtm),
             transfer: RefCell::new(None),
             drop_folder: RefCell::new(None),
+            cut: RefCell::new(Vec::new()),
             menu_targets: RefCell::new(Vec::new()),
             menu_place: Cell::new(Place::Empty),
         });
@@ -1658,6 +1678,15 @@ impl ProjectWindow {
             }
         };
         ivars.file_list.replace(Some(list.clone()));
+        let root = &ivars.project.path;
+        let cut = ivars
+            .cut
+            .borrow()
+            .iter()
+            .filter_map(|p| p.strip_prefix(root).ok())
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        list.set_cut(cut);
         if let Some(path) = rename {
             ivars.to_rename.replace(None);
             list.start_rename(&path);
@@ -1933,10 +1962,12 @@ impl ProjectWindow {
             }
             MenuItem::Duplicate => self.duplicate_files(&targets),
             MenuItem::MoveToTrash => self.trash_items(&tree::outermost(&targets)),
+            MenuItem::Cut => self.cut_files(&targets),
             MenuItem::Copy => self.copy_files(&targets),
             MenuItem::Paste => self.paste_files(true, &dir),
             MenuItem::NewFile => self.new_item(false, Some(&dir)),
             MenuItem::NewFolder => self.new_item(true, Some(&dir)),
+            MenuItem::NewFolderWithSelection => self.new_folder_with(&targets),
             MenuItem::ShowHiddenFiles => self.files_key(Key::ToggleHidden),
             MenuItem::CopyPath => {
                 let paths: Vec<String> = targets

@@ -104,6 +104,7 @@ pub enum Verb {
     Rename,
     NewFile,
     NewFolder,
+    NewFolderWithItems,
 }
 
 pub fn action_name(verb: Verb, names: &[String]) -> String {
@@ -114,6 +115,7 @@ pub fn action_name(verb: Verb, names: &[String]) -> String {
         Verb::Rename => return "Rename".into(),
         Verb::NewFile => return "New File".into(),
         Verb::NewFolder => return "New Folder".into(),
+        Verb::NewFolderWithItems => return "New Folder with Selection".into(),
     };
     match names {
         [one] => format!("{what} of “{one}”"),
@@ -533,6 +535,14 @@ mod tests {
         assert_eq!(
             action_name(Verb::NewFolder, &["untitled folder".into()]),
             "New Folder"
+        );
+    }
+
+    #[test]
+    fn new_folder_with_items_undo_name() {
+        assert_eq!(
+            action_name(Verb::NewFolderWithItems, &["a.txt".into(), "b".into()]),
+            "New Folder with Selection"
         );
     }
 

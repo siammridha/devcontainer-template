@@ -510,6 +510,8 @@ pub struct ListIvars {
     pending_spring: RefCell<Option<String>>,
     pending_box: RefCell<Option<(Vec<String>, bool)>>,
     pending_menu: RefCell<Option<FileRow>>,
+    /// Rows drawn dimmed, as items the next Paste moves.
+    cut: RefCell<Vec<String>>,
 }
 
 pub struct PendingDrop {
@@ -784,7 +786,11 @@ define_class!(
                 let area = if ivars.flat { "changes" } else { "files" };
                 let renaming = ivars.renaming.borrow().as_deref() == Some(row.path.as_str());
                 let rename = renaming.then_some(self);
-                Retained::into_super(cell(self.mtm(), &row, area, ivars.flat, selected, rename))
+                let view = cell(self.mtm(), &row, area, ivars.flat, selected, rename);
+                if ivars.cut.borrow().contains(&row.path) {
+                    view.setAlphaValue(0.5);
+                }
+                Retained::into_super(view)
             })
         }
     }
@@ -876,6 +882,18 @@ impl FileList {
         ivars.selected.replace(selected);
         ivars.table.reloadData();
         self.mirror_selection();
+    }
+
+    pub fn set_cut(&self, cut: Vec<String>) {
+        let ivars = self.ivars();
+        if *ivars.cut.borrow() == cut {
+            return;
+        }
+        ivars.cut.replace(cut);
+        // Reloading would end the typing in the rename field; finishing it reloads anyway.
+        if ivars.renaming.borrow().is_none() {
+            ivars.table.reloadData();
+        }
     }
 
     // The table drags its own (never drawn) selected rows, not `selected`.
@@ -1387,6 +1405,7 @@ pub fn table(
         pending_spring: RefCell::new(None),
         pending_box: RefCell::new(None),
         pending_menu: RefCell::new(None),
+        cut: RefCell::new(Vec::new()),
     });
     let list: Retained<FileList> = unsafe { msg_send![super(list), init] };
     if flat {
