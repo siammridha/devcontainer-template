@@ -1,6 +1,7 @@
 use std::time::Instant;
 
 use objc2::DefinedClass;
+use objc2_foundation::{NSString, NSUserDefaults};
 
 use lookout::file_nav::{self, Key, Left, Sel};
 use lookout::tree::{FileRow, Kind};
@@ -88,7 +89,14 @@ impl ProjectWindow {
                 }
                 ivars.typed.replace((typed, Some(now)));
             }
-            Key::QuickLook | Key::ToggleHidden => {}
+            Key::ToggleHidden => {
+                NSUserDefaults::standardUserDefaults().setBool_forKey(
+                    !super::show_hidden(),
+                    &NSString::from_str(super::SHOW_HIDDEN_KEY),
+                );
+                super::hidden_changed();
+            }
+            Key::QuickLook => {}
         }
         self.show_selected_view();
         let list = ivars.file_list.borrow().clone();

@@ -40,6 +40,7 @@ use terminal_window::{Key, TerminalWindow};
 use toast::{Toaster, Tone};
 
 const LIST_FOLDER_KEY: &str = "ProjectListFolder";
+const SHOW_HIDDEN_KEY: &str = "show hidden items";
 // Tags the Window menu's separator that the window list follows.
 const WINDOW_LIST: isize = 1;
 
@@ -426,6 +427,17 @@ fn terminals_changed(path: &Path) {
     if let Some(w) = STATE.with(|s| s.project_windows.borrow().get(path).cloned()) {
         w.terminals_changed();
         w.windows_changed();
+    }
+}
+
+fn show_hidden() -> bool {
+    NSUserDefaults::standardUserDefaults().boolForKey(&NSString::from_str(SHOW_HIDDEN_KEY))
+}
+
+pub fn hidden_changed() {
+    let windows: Vec<_> = STATE.with(|s| s.project_windows.borrow().values().cloned().collect());
+    for window in windows {
+        window.show_selected_view();
     }
 }
 

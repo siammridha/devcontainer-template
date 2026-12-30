@@ -1514,6 +1514,7 @@ impl ProjectWindow {
                     &ivars.expanded.borrow(),
                     &read_dir,
                     &ivars.new_folders.borrow(),
+                    super::show_hidden(),
                 );
                 if rows.is_empty() {
                     Err(("No files", ""))

@@ -928,6 +928,15 @@ files_all_selected() {
 	says "selected of rows" "$(lk_selected "$FW" | grep -c .) of $(files_rows | grep -c .)"
 	[ $_rc = 0 ] && [ "$(files_rows | grep -c .)" -gt 1 ]
 }
+files_toggle_hidden() {
+	lk -e "key code 47 using {command down, shift down}" >/dev/null
+}
+# Gives the Files list focus and turns hidden items off when they are on, since the setting outlasts a stopped run.
+files_hidden_off() {
+	files_none || return 1
+	[ -z "$(lk_find "$FW" AXButton files.file..git)" ] || files_toggle_hidden
+	files_row_gone file..git
+}
 make_files_test() {
 	rm -rf "$FIX/files-test"
 	mkdir -p "$FIX/files-test/box" "$FIX/files-test/many" || return 1
@@ -1258,7 +1267,7 @@ clean_fixture() {
 	for f in m3 m4; do
 		[ -e "$FIX/.devcontainer/devcontainer-lock.json.$f" ] && mv "$FIX/.devcontainer/devcontainer-lock.json.$f" "$FIX/.devcontainer/devcontainer-lock.json"
 	done
-	rm -rf "$FIX/m3-new.ts" "$FIX/m3-ignored" "$FIX/m4-new.rs" "$FIX/m4-notes.md" "$FIX/m4-page.html" "$FIX/m10-typed.txt" "$FIX/untitled" "$FIX/untitled folder" "$FIX/m10-menu.txt" "$FIX/m10-renamed.txt" "$FIX/m10-stack.txt" "$FIX/files-test"
+	rm -rf "$FIX/m3-new.ts" "$FIX/m3-ignored" "$FIX/m4-new.rs" "$FIX/m4-notes.md" "$FIX/m4-page.html" "$FIX/m10-typed.txt" "$FIX/untitled" "$FIX/untitled folder" "$FIX/m10-menu.txt" "$FIX/m10-renamed.txt" "$FIX/m10-stack.txt" "$FIX/files-test" "$FIXB/CVS"
 	# A run stopped inside M5 or M6 left its values here; the subshell keeps them out of this run.
 	if [ -f "$HERE/build/leftover.sh" ]; then
 		(. "$HERE/build/leftover.sh" && m5_cleanup; m6_cleanup) >/dev/null 2>&1
@@ -1672,6 +1681,13 @@ case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host) ;; *)
 	else
 		skip "the Files keys" "files-test made and shown in Files"
 	fi
+	check "⌘⇧. shows .git and ⌘⇧. again hides it" 'lk_press "$FW" rail.files AXRadioButton && files_hidden_off && files_toggle_hidden && files_row_shows file..git && files_toggle_hidden && files_row_gone file..git'
+	if check "with hidden items on, a fixture-b window opened after shows CVS" 'rm -rf "$FIXB/CVS" && mkdir "$FIXB/CVS" && lk_press "$FW" rail.files AXRadioButton && files_hidden_off && files_toggle_hidden && files_row_shows file..git && { lk_windows | grep -qxF "$BW" || lk_open_project "$FIXB"; } && lk_wait "$BW" 10 && lk_press "$BW" rail.files AXRadioButton && wait_until 15 "files.folder.CVS in fixture-b" "[ -n \"\$(lk_find \"\$BW\" AXButton files.folder.CVS)\" ]"'; then
+		check "⌘⇧. off hides .git in the fixture window and CVS in fixture-b" 'files_none && files_toggle_hidden && files_row_gone file..git && wait_until 5 "files.folder.CVS to leave fixture-b" "[ -z \"\$(lk_find \"\$BW\" AXButton files.folder.CVS)\" ]"'
+	else
+		skip "⌘⇧. off hiding .git and CVS" "CVS shown in fixture-b"
+	fi
+	check "hidden items are off, and the CVS folder and fixture-b window are gone" 'files_hidden_off && rm -rf "$FIXB/CVS" && { ! lk_windows | grep -qxF "$BW" || lk_close "$BW"; } && wait_until 5 "the fixture-b window to close" "! lk_windows | grep -qxF \"\$BW\""'
 	check "files-test is deleted and leaves Files" 'rm -rf "$FIX/files-test" && files_row_gone folder.files-test 15'
 	;;
 esac
