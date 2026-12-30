@@ -346,10 +346,9 @@ impl ProjectWindow {
         }
     }
 
-    pub(super) fn copy_files(&self) {
-        let ivars = self.ivars();
-        let root = &ivars.project.path;
-        let urls: Vec<Retained<NSURL>> = tree::outermost(&ivars.selection.borrow())
+    pub(super) fn copy_files(&self, paths: &[String]) {
+        let root = &self.ivars().project.path;
+        let urls: Vec<Retained<NSURL>> = tree::outermost(paths)
             .iter()
             .map(|p| NSURL::fileURLWithPath(&NSString::from_str(&root.join(p).to_string_lossy())))
             .collect();
@@ -382,10 +381,9 @@ impl ProjectWindow {
         self.start_transfer(Transfer::new(items, copy, verb));
     }
 
-    pub(super) fn duplicate_files(&self) {
-        let ivars = self.ivars();
-        let root = &ivars.project.path;
-        let items = tree::outermost(&ivars.selection.borrow())
+    pub(super) fn duplicate_files(&self, paths: &[String]) {
+        let root = &self.ivars().project.path;
+        let items = tree::outermost(paths)
             .iter()
             .map(|p| (root.join(p), root.join(file_nav::parent(p).unwrap_or(""))))
             .collect();

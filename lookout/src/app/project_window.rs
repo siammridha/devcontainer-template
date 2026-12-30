@@ -380,24 +380,8 @@ define_class!(
                 self.show_selected_view();
                 return self.quick_look_follow();
             }
-            match row.kind {
-                TreeKind::Folder { .. } => {
-                    let mut expanded = ivars.expanded.borrow_mut();
-                    if !expanded.remove(&row.path) {
-                        expanded.insert(row.path.clone());
-                    }
-                    drop(expanded);
-                    self.select_one(Some(row.path));
-                }
-                TreeKind::File { change } => {
-                    if ivars.selected.get() == CHANGES {
-                        self.open_file(&row.path, View::Diff, change.map(|c| c.status));
-                    } else {
-                        self.open_file(&row.path, View::File, None);
-                    }
-                    self.select_one(Some(row.path));
-                }
-            }
+            self.open_row(&row);
+            self.select_one(Some(row.path));
             self.show_selected_view();
             self.quick_look_follow();
         }
@@ -492,7 +476,8 @@ define_class!(
 
         #[unsafe(method(copy:))]
         fn copy_rows(&self, _sender: Option<&AnyObject>) {
-            self.copy_files();
+            let selection = self.ivars().selection.borrow().clone();
+            self.copy_files(&selection);
         }
 
         #[unsafe(method(paste:))]
@@ -507,7 +492,8 @@ define_class!(
 
         #[unsafe(method(duplicate:))]
         fn duplicate_rows(&self, _sender: Option<&AnyObject>) {
-            self.duplicate_files();
+            let selection = self.ivars().selection.borrow().clone();
+            self.duplicate_files(&selection);
         }
 
         #[unsafe(method_id(filesMenu:))]
@@ -1855,13 +1841,18 @@ impl ProjectWindow {
         self.ivars().menu_targets.borrow().clone()
     }
 
-    /// A right-click on a row outside a selection of several selects that row alone first.
+    /// A right-click on empty space clears the selection, and on a row outside a selection of several selects that row alone.
     fn files_menu(&self, row: Option<FileRow>) -> Retained<NSMenu> {
         let ivars = self.ivars();
         self.end_rename();
         let selection = ivars.selection.borrow().clone();
         let (place, targets) = match row {
-            None => (Place::Empty, Vec::new()),
+            None => {
+                self.select_one(None);
+                self.show_selected_view();
+                self.quick_look_follow();
+                (Place::Empty, Vec::new())
+            }
             Some(row) if selection.len() > 1 && selection.contains(&row.path) => {
                 (Place::Many, selection)
             }
@@ -1923,26 +1914,26 @@ impl ProjectWindow {
             _ => String::new(),
         };
         match item {
-            MenuItem::Open => match targets.as_slice() {
-                [folder] if place == Place::Folder => {
-                    let mut expanded = ivars.expanded.borrow_mut();
-                    if !expanded.remove(folder) {
-                        expanded.insert(folder.clone());
-                    }
-                    drop(expanded);
-                    self.show_selected_view();
+            MenuItem::Open => {
+                let rows: Vec<FileRow> = match ivars.file_list.borrow().as_ref() {
+                    Some(list) => (0..).map_while(|i| list.row(i)).collect(),
+                    None => Vec::new(),
+                };
+                for row in rows.iter().filter(|r| targets.contains(&r.path)) {
+                    self.open_row(row);
                 }
-                _ => self.files_key(Key::Open),
-            },
+                self.show_selected_view();
+                self.quick_look_follow();
+            }
             MenuItem::Rename => {
                 if let [path] = targets.as_slice() {
                     ivars.to_rename.replace(Some(path.clone()));
                     self.show_selected_view();
                 }
             }
-            MenuItem::Duplicate => self.duplicate_files(),
+            MenuItem::Duplicate => self.duplicate_files(&targets),
             MenuItem::MoveToTrash => self.trash_items(&tree::outermost(&targets)),
-            MenuItem::Copy => self.copy_files(),
+            MenuItem::Copy => self.copy_files(&targets),
             MenuItem::Paste => self.paste_files(true, &dir),
             MenuItem::NewFile => self.new_item(false, Some(&dir)),
             MenuItem::NewFolder => self.new_item(true, Some(&dir)),
@@ -1957,6 +1948,25 @@ impl ProjectWindow {
             MenuItem::CopyRelativePath => self.copy_path(&targets.join("\n")),
             MenuItem::ShowInFinder => self.show_in_finder(&targets),
             _ => {}
+        }
+    }
+
+    fn open_row(&self, row: &FileRow) {
+        let ivars = self.ivars();
+        match &row.kind {
+            TreeKind::Folder { .. } => {
+                let mut expanded = ivars.expanded.borrow_mut();
+                if !expanded.remove(&row.path) {
+                    expanded.insert(row.path.clone());
+                }
+            }
+            TreeKind::File { change } => {
+                if ivars.selected.get() == CHANGES {
+                    self.open_file(&row.path, View::Diff, change.as_ref().map(|c| c.status));
+                } else {
+                    self.open_file(&row.path, View::File, None);
+                }
+            }
         }
     }
 

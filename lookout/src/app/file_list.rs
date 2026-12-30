@@ -228,8 +228,12 @@ define_class!(
 
         #[unsafe(method(lookoutMenu))]
         fn lookout_menu(&self) {
-            if let Some(table) = self.files_table() {
-                table.show_menu(table.rowForView(self));
+            // -1 means the cell left the table before this delayed call ran.
+            if let Some(table) = self.files_table()
+                && let row = table.rowForView(self)
+                && row >= 0
+            {
+                table.show_menu(row);
             }
         }
     }
