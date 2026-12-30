@@ -573,22 +573,7 @@ define_class!(
             table: &NSTableView,
             index: isize,
         ) -> Option<Retained<ProtocolObject<dyn NSPasteboardWriting>>> {
-            let ivars = self.ivars();
-            if ivars.flat {
-                return None;
-            }
-            let index = usize::try_from(index).ok()?;
-            let rows = ivars.rows.borrow();
-            let picked = table.selectedRowIndexes();
-            // A Finder drop would copy the folder and its dragged files too, so only the folder goes.
-            if picked.containsIndex(index)
-                && tree::in_picked_folder(&rows, index, |i| picked.containsIndex(i))
-            {
-                return None;
-            }
-            let path = ivars.project.join(&rows.get(index)?.path);
-            let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
-            Some(ProtocolObject::from_retained(url))
+            self.drag_url(table, index).map(ProtocolObject::from_retained)
         }
 
         #[unsafe(method(tableView:draggingSession:willBeginAtPoint:forRowIndexes:))]
@@ -738,11 +723,7 @@ define_class!(
             _panel: &QLPreviewPanel,
             index: isize,
         ) -> Option<Retained<ProtocolObject<dyn QLPreviewItem>>> {
-            let ivars = self.ivars();
-            let index = usize::try_from(index).ok()?;
-            let path = ivars.project.join(ivars.selected.borrow().get(index)?);
-            let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
-            Some(ProtocolObject::from_retained(url))
+            self.preview_url(index).map(ProtocolObject::from_retained)
         }
     }
 
@@ -751,11 +732,11 @@ define_class!(
     unsafe impl QLPreviewPanelDelegate for FileList {
         #[unsafe(method(previewPanel:handleEvent:))]
         fn preview_panel_handle_event(&self, _panel: &QLPreviewPanel, event: &NSEvent) -> bool {
-            if event.r#type() != NSEventType::KeyDown {
-                return false;
+            let key = event.r#type() == NSEventType::KeyDown;
+            if key {
+                let _: () = unsafe { msg_send![&*self.ivars().table, keyDown: event] };
             }
-            let _: () = unsafe { msg_send![&*self.ivars().table, keyDown: event] };
-            true
+            key
         }
     }
 
@@ -819,6 +800,31 @@ pub fn quick_look_shown(mtm: MainThreadMarker) -> Option<Retained<QLPreviewPanel
 }
 
 impl FileList {
+    fn drag_url(&self, table: &NSTableView, index: isize) -> Option<Retained<NSURL>> {
+        let ivars = self.ivars();
+        if ivars.flat {
+            return None;
+        }
+        let index = usize::try_from(index).ok()?;
+        let rows = ivars.rows.borrow();
+        let picked = table.selectedRowIndexes();
+        // A Finder drop would copy the folder and its dragged files too, so only the folder goes.
+        if picked.containsIndex(index)
+            && tree::in_picked_folder(&rows, index, |i| picked.containsIndex(i))
+        {
+            return None;
+        }
+        let path = ivars.project.join(&rows.get(index)?.path);
+        Some(NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy())))
+    }
+
+    fn preview_url(&self, index: isize) -> Option<Retained<NSURL>> {
+        let ivars = self.ivars();
+        let index = usize::try_from(index).ok()?;
+        let path = ivars.project.join(ivars.selected.borrow().get(index)?);
+        Some(NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy())))
+    }
+
     pub fn row(&self, index: isize) -> Option<FileRow> {
         let index = usize::try_from(index).ok()?;
         self.ivars().rows.borrow().get(index).cloned()
