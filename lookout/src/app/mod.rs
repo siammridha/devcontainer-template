@@ -5,6 +5,7 @@ mod file_window;
 mod files_table;
 mod history_view;
 mod list_view;
+mod preview;
 mod project_window;
 mod projects_window;
 mod splitter;
@@ -358,7 +359,7 @@ pub fn open_file(
     git_dir: Option<PathBuf>,
     status: Option<Status>,
 ) {
-    let diff = view != View::File;
+    let diff = matches!(view, View::Diff | View::Commit(_));
     let key = (project.to_path_buf(), path.to_string(), view);
     if let Some(w) = STATE.with(|s| s.file_windows.borrow().get(&key).cloned()) {
         if diff {

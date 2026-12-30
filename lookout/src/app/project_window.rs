@@ -86,9 +86,10 @@ const MAC_APP_TYPES: [&str; 3] = [
 ];
 
 // Right-click items not listed here show greyed until their own tasks route them.
-const ROUTED: [MenuItem; 17] = [
+const ROUTED: [MenuItem; 18] = [
     MenuItem::Open,
     MenuItem::OpenWith,
+    MenuItem::OpenPreview,
     MenuItem::ShowInFinder,
     MenuItem::OpenInTerminal,
     MenuItem::Rename,
@@ -1996,6 +1997,11 @@ impl ProjectWindow {
                 }
                 self.show_selected_view();
                 self.quick_look_follow();
+            }
+            MenuItem::OpenPreview => {
+                if let [path] = targets.as_slice() {
+                    self.open_file(path, View::Preview, None);
+                }
             }
             MenuItem::Rename => {
                 if let [path] = targets.as_slice() {
