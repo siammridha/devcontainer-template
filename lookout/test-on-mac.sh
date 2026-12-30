@@ -2008,7 +2008,12 @@ elif [ -z "$ONLY" ]; then
 		SHELL_OPEN=true
 		check "shell-1 opened right of and below the ticker window" 'tpos=$(lk_position "$TW"); spos=$(lk_position "$SW"); says positions "$tpos → $spos"; [ "${spos% *}" -gt "${tpos% *}" ] && [ "${spos#* }" -gt "${tpos#* }" ]'
 		check "shell-1 shows a prompt" 'wait_until 15 "the shell prompt" "[ -n \"\$(term_text \"\$SW\" | tr -d \"[:space:]\")\" ]"'
-		check "typing in shell-1 works" 'lk_key "$SW" "echo lookout-\$((40+2))" && lk -e "key code 36" >/dev/null && wait_until 10 "the echo" "term_text \"\$SW\" | grep -q lookout-42"'
+		if check "typing in shell-1 works" 'lk_key "$SW" "echo lookout-\$((40+2))" && lk -e "key code 36" >/dev/null && wait_until 10 "the echo" "term_text \"\$SW\" | grep -q lookout-42"'; then
+			# keystroke can't type ESC or BEL, so the OSC 52 sequence is typed as base64.
+			check "an OSC 52 copy in shell-1 reaches the clipboard" 'printf none | pbcopy; seq=$(printf "\033]52;c;%s\007" "$(printf lookout-osc52 | base64)" | base64); lk_key "$SW" "echo $seq | base64 -d" && lk -e "key code 36" >/dev/null && wait_until 5 "lookout-osc52 on the clipboard" "[ \"\$(pbpaste)\" = lookout-osc52 ]"; says clipboard "$(pbpaste)"; [ "$(pbpaste)" = lookout-osc52 ]'
+		else
+			skip "an OSC 52 copy in shell-1" "typing in shell-1"
+		fi
 		check "the shell-1 row says \$SHELL -l and attached" 'lk_press "$FW" rail.terminal AXRadioButton && wait_has "$FW" "\$SHELL -l" 10 && wait_until 5 "$SH attached" "[ \"\$(row_state \"\$FW\" session \"\$SH\")\" = attached ]" || { says "windows, fixture window texts" "$(lk_windows | tr "\n" ";") / $(lk_elements "$FW" | cut -f2,3 | tr "\t\n" " |" | cut -c1-800)"; false; }'
 		check "Show on ticker brought its window to the front" 'lk_press "$FW" terminal.task.ticker.open; wait_until 5 "ticker in front" "[ \"\$(front_window)\" = \"\$TW\" ]"'
 		check "no second ticker window opened" '[ "$(lk_windows | grep -cxF "$TW")" = 1 ]'
