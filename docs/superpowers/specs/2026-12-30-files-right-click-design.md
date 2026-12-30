@@ -91,9 +91,9 @@ The user does their file work in Lookout's Files tab and wants to stop going to 
 | Open File | The same as Open in the Files tab: the file's own window, or its Mac app for a photo, audio, video or PDF file. Greyed out for a deleted file. |
 | Open File (HEAD) | A read-only window with the file as it is in the last commit. Greyed out for a file that is not in the last commit, and for a file that is binary in the last commit. |
 | Stage Changes | `git add` for the file. Shown when the file has changes that are not staged. |
-| Unstage Changes | `git restore --staged` for the file. Shown when the file has staged changes. |
+| Unstage Changes | `git restore --staged` for the file (`git rm --cached` in a repo with no commits yet). Shown when the file has staged changes. |
 | Discard Changes… | Asks first (below), then puts the file back as it is in the last commit. |
-| Add to .gitignore | Adds the file's relative path as a new line at the end of the `.gitignore` in the project folder. It makes the file if there is none. Greyed out for a file git already tracks, since `.gitignore` does not affect those. |
+| Add to .gitignore | Adds the file's relative path, starting with `/` so it matches only that file, as a new line at the end of the `.gitignore` in the project folder. It makes the file if there is none. Greyed out for a file git already tracks, since `.gitignore` does not affect those. |
 | Copy Path, Copy Relative Path | As in the Files tab. |
 | Move to Trash | As in the Files tab. Greyed out for a deleted file. |
 
@@ -111,6 +111,7 @@ A Changes row can be a folder: a nested repo or submodule, shown with a path end
 - It first shows a sheet on the project window: "Discard changes to “name”?", with the text "This can't be undone." and two buttons, **Discard** and **Cancel**. Cancel is the default.
 - For a file in the last commit, Discard runs `git restore --source=HEAD --staged --worktree -- <path>`.
 - For a file that is not in the last commit (untracked or newly added), Discard takes it out of the index if it is staged, then moves it to the Trash. The sheet's text then says "The file will be moved to the Trash."
+- Git is given the path literally (`--literal-pathspecs`), so a name like `a[1]` never touches another file.
 - If git fails, the git error shows in a toast.
 
 ## A click on a photo, audio, video or PDF file

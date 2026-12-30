@@ -25,7 +25,7 @@
 ## Review Focus
 
 - Paths with spaces, quotes or non-ASCII in Open in Terminal → the shell starts in that folder (test `shell_in_quotes_odd_names`, Task 6).
-- `.gitignore` with no trailing newline, or a path starting with `#` or `!` → the new line is on its own line and matches literally (tests in Task 2).
+- `.gitignore` with no trailing newline, or a path with `#`, `!`, `*`, `?`, `[` or `\` → the new line is on its own line, starts with `/`, and matches only that path (tests in Task 2). Git commands use `--literal-pathspecs`, so `a[1]` never touches `a1`.
 - An empty Markdown file, or one with an unclosed code fence → the preview shows without a panic (tests in Task 3).
 - A cut item renamed or deleted in Finder before Paste → a toast names it, the rest still move, the cut ends (Mac test in Task 9).
 - A file with both staged and unstaged changes → the menu shows both Stage and Unstage, and Discard restores both (test in Task 2, Mac test in Task 9).
@@ -65,12 +65,12 @@
 - Produces:
   - `pub struct Stage { pub staged: bool, pub unstaged: bool }` (Default), and `Change` gains `pub stage: Stage`. `parse_status` returns `Vec<(String, Status, Stage)>`: `staged` when X is not ` `/`?`, `unstaged` when Y is not ` ` (`??` → unstaged only).
   - `pub fn gitignore_line(existing: &str, rel: &str) -> String` — the text to append.
-  - `pub fn stage_args(path: &str) -> Vec<String>` → `["add", "--", path]`; `pub fn unstage_args(path) ` → `["restore", "--staged", "--", path]`; `pub fn discard_args(path)` → `["restore", "--source=HEAD", "--staged", "--worktree", "--", path]`; `pub fn untrack_args(path)` → `["rm", "--cached", "--quiet", "--", path]`.
-  - `pub fn in_head(project: &Path, path: &str) -> bool` (`git cat-file -e HEAD:<path>`).
+  - `pub fn stage_args(path: &str) -> Vec<String>` → `["--literal-pathspecs", "add", "--", path]`; `pub fn unstage_args(path, has_head: bool)` → with HEAD `["--literal-pathspecs", "restore", "--staged", "--", path]`, without `["--literal-pathspecs", "rm", "--cached", "-f", "--quiet", "--", path]`; `pub fn discard_args(path)` → `["--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", path]`; `pub fn untrack_args(path)` → `["--literal-pathspecs", "rm", "--cached", "-f", "--quiet", "--", path]`; `pub fn has_head(project: &Path) -> bool`.
+  - `pub fn in_head(project: &Path, path: &str) -> bool` (`git cat-file -e HEAD:./<path>`, so a project that is a subfolder of its repo works).
 
-- [ ] **Step 1: Write the failing tests:** `stage_from_xy` (`"M "`→staged, `" M"`→unstaged, `"MM"`→both, `"??"`→unstaged, `"A "`→staged); `gitignore_adds_newline_first` (`gitignore_line("target", "a.log") == "\na.log\n"`, `gitignore_line("", "a.log") == "a.log\n"`, `gitignore_line("x\n", "a.log") == "a.log\n"`); `gitignore_escapes_specials` (`"#n.md"`→`"\\#n.md\n"`, `"!x"`→`"\\!x\n"`, `"a b "`→`"a b\\ \n"`, `"src/a.log"`→`"/src/a.log\n"`); `discard_args_cover_index_and_tree`.
+- [ ] **Step 1: Write the failing tests:** `stage_from_xy` (`"M "`→staged, `" M"`→unstaged, `"MM"`→both, `"??"`→unstaged, `"A "`→staged); `gitignore_adds_newline_first` (`gitignore_line("target", "a.log") == "\n/a.log\n"`, `gitignore_line("", "a.log") == "/a.log\n"`, `gitignore_line("x\n", "a.log") == "/a.log\n"`); `gitignore_escapes_specials` (`"#n.md"`→`"/#n.md\n"`, `"a b "`→`"/a b\\ \n"`, `"a[1].txt"`→`"/a\\[1].txt\n"`, `"src/a.log"`→`"/src/a.log\n"`); real-repo tests: discard of `a[1]` leaves `a1` changed, untrack works on an `AM` file, unstage works with no commits; `discard_args_cover_index_and_tree`.
 - [ ] **Step 2: Run** `cargo nextest run git::` — expect FAIL.
-- [ ] **Step 3: Implement** the items above. A path containing `/` gets a leading `/` so it matches only that file. Folder rows (path ends in `/`) keep the trailing `/`.
+- [ ] **Step 3: Implement** the items above. Every `.gitignore` line starts with `/` so it matches only that path; `*`, `?`, `[`, `\` and trailing spaces are backslash-escaped. Folder rows (path ends in `/`) keep the trailing `/`.
 - [ ] **Step 4: Run** the Linux check — expect PASS.
 - [ ] **Step 5: Commit** `git commit -m "Git: staged state and Changes-menu commands"`
 
@@ -161,7 +161,7 @@
 - Consumes: `Change.stage`, `stage_args`, `unstage_args`, `discard_args`, `untrack_args`, `gitignore_line`, `in_head` (Task 2); `Place::Change` (Task 1).
 
 - [ ] **Step 1:** Build `ChangeCtx` from the row: `folder` = path ends in `/`; `deleted` = `Status::Deleted`; `tracked` = status is not `Untracked`; `head_text` = `in_head` and `blob_text(.., "HEAD", ..)` is text.
-- [ ] **Step 2:** Actions: Open Changes → `View::Diff`; Open File → as Task 6's Open; Open File (HEAD) → `View::Head`; Stage/Unstage → `git()` with the args in the background, then refresh; Add to .gitignore → append `gitignore_line` to `<project>/.gitignore`.
+- [ ] **Step 2:** Actions: Open Changes → `View::Diff`; Open File → as Task 6's Open; Open File (HEAD) → `View::Head`; Stage/Unstage → `git()` with the args (Unstage passes `has_head`) in the background, then refresh; Add to .gitignore → append `gitignore_line` to `<project>/.gitignore`.
 - [ ] **Step 3:** Discard: the sheet text from Global Constraints. In HEAD → `discard_args`. Not in HEAD → `untrack_args` when staged, then move to the Trash. A git error → error toast.
 - [ ] **Step 4:** README; Linux check; commit `git commit -m "Changes: right-click menu"`
 
