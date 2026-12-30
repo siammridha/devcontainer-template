@@ -59,6 +59,8 @@ pub fn change_rows(changes: &[Change]) -> Vec<FileRow> {
 // VS Code's default `files.exclude`.
 pub const HIDDEN: [&str; 6] = [".git", ".svn", ".hg", "CVS", ".DS_Store", "Thumbs.db"];
 
+pub const WITH_ITEMS: &str = "New Folder With Items";
+
 #[derive(Default)]
 struct Dir {
     dirs: BTreeMap<String, Dir>,
@@ -360,6 +362,7 @@ mod tests {
             status,
             added: Some(1),
             removed: Some(0),
+            stage: Default::default(),
         }
     }
 
@@ -755,6 +758,14 @@ mod tests {
         assert_eq!(
             free_name("untitled folder", |n| taken.contains(&n)),
             "untitled folder"
+        );
+    }
+
+    #[test]
+    fn with_items_name_is_numbered() {
+        assert_eq!(
+            free_name(WITH_ITEMS, |n| n == WITH_ITEMS),
+            "New Folder With Items 2"
         );
     }
 

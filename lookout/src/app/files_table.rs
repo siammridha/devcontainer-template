@@ -8,7 +8,7 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSBox, NSBoxType, NSControl, NSDraggingInfo, NSEvent, NSEventMask, NSEventModifierFlags,
-    NSEventTrackingRunLoopMode, NSEventType, NSResponder, NSSpringLoadingDestination,
+    NSEventTrackingRunLoopMode, NSEventType, NSMenu, NSResponder, NSSpringLoadingDestination,
     NSSpringLoadingOptions, NSTableView, NSTitlePosition, NSView, NSWindow, NSWindowOrderingMode,
 };
 use objc2_foundation::{NSDate, NSPoint, NSRect, NSSize};
@@ -18,6 +18,8 @@ use lookout::file_nav::{self, Mods};
 
 use super::file_list::FileList;
 use super::style::{Rgba, WHITE, hex};
+
+const ESCAPE: u16 = 53;
 
 define_class!(
     #[unsafe(super(NSTableView, NSControl, NSView, NSResponder))]
@@ -43,6 +45,9 @@ define_class!(
                     list.set_key(key);
                     let _: () = unsafe { msg_send![&*target, filesKey: &*list] };
                 }
+                (None, Some(list), Some(target)) if event.keyCode() == ESCAPE => {
+                    let _: () = unsafe { msg_send![&*target, filesEscape: &*list] };
+                }
                 _ => {
                     let _: () = unsafe { msg_send![super(self), keyDown: event] };
                 }
@@ -51,15 +56,36 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
+            let control = event.modifierFlags().contains(NSEventModifierFlags::Control);
             let below_rows = self.rowAtPoint(self.point(event)) == -1;
-            match (below_rows, self.window(), self.list(), self.target()) {
-                (true, Some(window), Some(list), Some(target)) => {
+            match (control, below_rows, self.window(), self.list(), self.target()) {
+                (true, ..) => self.rightMouseDown(event),
+                (false, true, Some(window), Some(list), Some(target)) => {
                     self.track_box(event, &window, &list, &target);
                 }
                 _ => {
                     let _: () = unsafe { msg_send![super(self), mouseDown: event] };
                 }
             }
+        }
+
+        #[unsafe(method_id(menuForEvent:))]
+        fn menu_for_event(&self, event: &NSEvent) -> Option<Retained<NSMenu>> {
+            self.menu_at(self.rowAtPoint(self.point(event)))
+        }
+
+        // The menu tracks until it closes, so the accessibility call must return first.
+        #[unsafe(method(accessibilityPerformShowMenu))]
+        fn accessibility_perform_show_menu(&self) -> bool {
+            let _: () = unsafe {
+                msg_send![self, performSelector: sel!(lookoutMenu), withObject: None::<&AnyObject>, afterDelay: 0.0f64]
+            };
+            true
+        }
+
+        #[unsafe(method(lookoutMenu))]
+        fn lookout_menu(&self) {
+            self.show_menu(-1);
         }
 
         #[unsafe(method(selectAll:))]
@@ -173,6 +199,28 @@ impl FilesTable {
 
     fn closed_folder_at(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> Option<String> {
         self.list()?.closed_folder_at(info)
+    }
+
+    /// `row` is -1 for the empty-space menu.
+    fn menu_at(&self, row: isize) -> Option<Retained<NSMenu>> {
+        let list = self.list()?;
+        let target = self.target()?;
+        list.set_menu_row(list.row(row));
+        unsafe { msg_send![&*target, filesMenu: &*list] }
+    }
+
+    /// Shows the menu below `row`, or at the top of the list for -1.
+    pub fn show_menu(&self, row: isize) {
+        let Some(menu) = self.menu_at(row) else {
+            return;
+        };
+        let at = if row < 0 {
+            self.visibleRect().origin
+        } else {
+            let rect = self.rectOfRow(row);
+            NSPoint::new(rect.origin.x, rect.origin.y + rect.size.height)
+        };
+        menu.popUpMenuPositioningItem_atLocation_inView(None, at, Some(self));
     }
 
     fn point(&self, event: &NSEvent) -> NSPoint {

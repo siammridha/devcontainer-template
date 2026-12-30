@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::git::{self, Change, EMPTY_TREE, git};
+use crate::git::{self, Change, EMPTY_TREE, Stage, git};
 
 /// Commits read at a time, as VS Code's `scm.graph.pageSize`.
 pub const PAGE: usize = 50;
@@ -164,6 +164,7 @@ pub fn details(project: &Path, commit: &Commit) -> Result<Vec<Change>, String> {
                 status,
                 added,
                 removed,
+                stage: Stage::default(),
             }
         })
         .collect();
@@ -554,6 +555,7 @@ mod tests {
                 status: git::Status::Added,
                 added: Some(1),
                 removed: Some(0),
+                stage: Stage::default(),
             }]
         );
         let change_a = commits.iter().find(|c| c.subject == "change a").unwrap();

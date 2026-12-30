@@ -1,22 +1,32 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use block2::RcBlock;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
-    NSAccessibility, NSAccessibilityRadioButtonRole, NSBackingStoreType, NSButton, NSControl,
-    NSControlSize, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel, NSFont, NSFontWeightBold,
-    NSFontWeightSemibold, NSGlassEffectView, NSImageScaling, NSImageView, NSLayoutYAxisAnchor,
-    NSMenuItem, NSNormalWindowLevel, NSPasteboard, NSPasteboardTypeString, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSScreen, NSTableView, NSTextField, NSTitlebarSeparatorStyle, NSView,
-    NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSAccessibility, NSAccessibilityRadioButtonRole, NSAlert, NSAlertFirstButtonReturn,
+    NSBackingStoreType, NSButton, NSControl, NSControlSize, NSControlStateValueOn, NSEvent,
+    NSEventModifierFlags, NSFloatingWindowLevel, NSFont, NSFontWeightBold, NSFontWeightSemibold,
+    NSGlassEffectView, NSImageScaling, NSImageView, NSLayoutYAxisAnchor, NSMenu, NSMenuItem,
+    NSModalResponse, NSModalResponseOK, NSNormalWindowLevel, NSOpenPanel, NSPasteboard,
+    NSPasteboardTypeString, NSProgressIndicator, NSProgressIndicatorStyle, NSScreen,
+    NSSharingServicePicker, NSTableView, NSTextField, NSTitlebarSeparatorStyle, NSView, NSWindow,
+    NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSWorkspaceOpenConfiguration,
 };
 use objc2_foundation::{
-    NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL, NSUndoManager,
+    NSArray, NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL,
+    NSUndoManager,
 };
+use objc2_uniform_type_identifiers::UTType;
 
 use lookout::arrange::{self, Frame};
 use lookout::config;
@@ -25,6 +35,7 @@ use lookout::container::{
     listening_cmd, parse_containers, parse_listening, parse_state, port_free, start_kiri_cmd,
     start_stopped, state_cmd, stop_cmd, up,
 };
+use lookout::file_nav::{self, Key};
 use lookout::file_ops::{self, Done, Step, Transfer, Verb};
 use lookout::git::{self, Repo};
 use lookout::history;
@@ -33,12 +44,13 @@ use lookout::lists::{
     Body, Ports, Row, State as RowState, is_claude, open_command, port_counts, ports_body,
     shown_command, terminal_body,
 };
+use lookout::menus::{self, ChangeCtx, Ctx, Item as MenuItem, Place};
 use lookout::projects::Project;
 use lookout::refresh::Throttle;
 use lookout::sessions::{self, Session, Sessions, next_shell_name};
 use lookout::tasks::{self, Task};
 use lookout::toolbar::Item;
-use lookout::tree::{self, Kind as TreeKind, change_rows, tree_rows};
+use lookout::tree::{self, FileRow, Kind as TreeKind, change_rows, tree_rows};
 
 use super::disk::MacDisk;
 use super::file_actions::{self, UndoStep};
@@ -69,6 +81,40 @@ const ERROR_LINES: usize = 5;
 const TASKS_FILE: &str = ".devcontainer/tasks.toml";
 const TERMINAL_NOTE: &str = "Tasks and terminals keep running in the background. Open one to see it in a terminal window. Closing the window keeps it running.";
 const PORTS_NOTE: &str = "When another open project already uses the same port, Lookout maps this one to the next free port on your Mac.";
+
+const MAC_APP_TYPES: [&str; 3] = [
+    "public.image",
+    "public.audiovisual-content",
+    "com.adobe.pdf",
+];
+
+const ROUTED: [MenuItem; 25] = [
+    MenuItem::Open,
+    MenuItem::OpenWith,
+    MenuItem::OpenPreview,
+    MenuItem::ShowInFinder,
+    MenuItem::OpenInTerminal,
+    MenuItem::Rename,
+    MenuItem::Duplicate,
+    MenuItem::MoveToTrash,
+    MenuItem::Cut,
+    MenuItem::Copy,
+    MenuItem::Paste,
+    MenuItem::CopyPath,
+    MenuItem::CopyRelativePath,
+    MenuItem::Share,
+    MenuItem::NewFile,
+    MenuItem::NewFolder,
+    MenuItem::NewFolderWithSelection,
+    MenuItem::ShowHiddenFiles,
+    MenuItem::OpenChanges,
+    MenuItem::OpenFile,
+    MenuItem::OpenFileHead,
+    MenuItem::Stage,
+    MenuItem::Unstage,
+    MenuItem::Discard,
+    MenuItem::AddToGitignore,
+];
 
 const VIEWS: [(&str, &str, &str); 4] = [
     ("Files", "folder", "rail.files"),
@@ -164,6 +210,11 @@ pub struct Ivars {
     pub(super) undo: Retained<NSUndoManager>,
     pub(super) transfer: RefCell<Option<Transfer>>,
     pub(super) drop_folder: RefCell<Option<DropFolder>>,
+    /// The items the next Paste moves instead of copying.
+    pub(super) cut: RefCell<Vec<PathBuf>>,
+    /// The paths the open right-click menu acts on, and the kind of menu it is.
+    menu_targets: RefCell<Vec<String>>,
+    menu_place: Cell<Place>,
 }
 
 define_class!(
@@ -242,11 +293,7 @@ define_class!(
             let Some(url) = sender.map(|s| port_url(s.tag())) else {
                 return;
             };
-            let board = NSPasteboard::generalPasteboard();
-            board.clearContents();
-            let copied =
-                board.setString_forType(&NSString::from_str(&url), unsafe { NSPasteboardTypeString });
-            if copied {
+            if copy_string(&url) {
                 self.toast(Tone::Ok, "Copied", &url);
             } else {
                 self.toast(Tone::Error, "Couldn't copy", &format!("The URL is {url}"));
@@ -360,36 +407,20 @@ define_class!(
                 self.show_selected_view();
                 return self.quick_look_follow();
             }
-            match row.kind {
-                TreeKind::Folder { .. } => {
-                    let mut expanded = ivars.expanded.borrow_mut();
-                    if !expanded.remove(&row.path) {
-                        expanded.insert(row.path.clone());
-                    }
-                    drop(expanded);
-                    self.select_one(Some(row.path));
-                }
-                TreeKind::File { change } => {
-                    if ivars.selected.get() == CHANGES {
-                        self.open_file(&row.path, View::Diff, change.map(|c| c.status));
-                    } else {
-                        self.open_file(&row.path, View::File, None);
-                    }
-                    self.select_one(Some(row.path));
-                }
-            }
+            self.open_file_row(&row);
+            self.select_one(Some(row.path));
             self.show_selected_view();
             self.quick_look_follow();
         }
 
         #[unsafe(method(newFile:))]
         fn new_file(&self, _sender: Option<&AnyObject>) {
-            self.new_item(false);
+            self.new_item(false, None);
         }
 
         #[unsafe(method(newFolder:))]
         fn new_folder(&self, _sender: Option<&AnyObject>) {
-            self.new_item(true);
+            self.new_item(true, None);
         }
 
         #[unsafe(method(collapseFolders:))]
@@ -470,43 +501,58 @@ define_class!(
             self.select_all();
         }
 
+        #[unsafe(method(filesEscape:))]
+        fn files_escape(&self, _list: &FileList) {
+            self.mark_cut(Vec::new());
+        }
+
+        #[unsafe(method(cut:))]
+        fn cut_rows(&self, _sender: Option<&AnyObject>) {
+            let selection = self.ivars().selection.borrow().clone();
+            self.cut_files(&selection);
+        }
+
         #[unsafe(method(copy:))]
         fn copy_rows(&self, _sender: Option<&AnyObject>) {
-            self.copy_files();
+            let selection = self.ivars().selection.borrow().clone();
+            self.copy_files(&selection);
         }
 
         #[unsafe(method(paste:))]
         fn paste_rows(&self, _sender: Option<&AnyObject>) {
-            self.paste_files(true);
+            self.paste_files(true, &self.selected_dir());
         }
 
         #[unsafe(method(moveItemHere:))]
         fn move_item_here(&self, _sender: Option<&AnyObject>) {
-            self.paste_files(false);
+            self.paste_files(false, &self.selected_dir());
         }
 
         #[unsafe(method(duplicate:))]
         fn duplicate_rows(&self, _sender: Option<&AnyObject>) {
-            self.duplicate_files();
-        }
-
-        #[unsafe(method(renameFile:))]
-        fn rename_file(&self, sender: &NSMenuItem) {
-            if let Some(path) = menu_path(sender) {
-                self.ivars().to_rename.replace(Some(path));
-                self.show_selected_view();
-            }
-        }
-
-        #[unsafe(method(trashFile:))]
-        fn trash_file(&self, sender: &NSMenuItem) {
-            let Some(path) = menu_path(sender) else { return };
             let selection = self.ivars().selection.borrow().clone();
-            if selection.len() > 1 && selection.contains(&path) {
-                self.trash_items(&tree::outermost(&selection));
-            } else {
-                self.trash_items(&[path]);
-            }
+            self.duplicate_files(&selection);
+        }
+
+        #[unsafe(method_id(filesMenu:))]
+        fn files_menu_for(&self, list: &FileList) -> Retained<NSMenu> {
+            self.files_menu(list.take_menu_row())
+        }
+
+        #[unsafe(method_id(changesMenu:))]
+        fn changes_menu_for(&self, list: &FileList) -> Option<Retained<NSMenu>> {
+            list.take_menu_row().map(|row| self.changes_menu(row))
+        }
+
+        #[unsafe(method(menuItem:))]
+        fn menu_item(&self, sender: &NSMenuItem) {
+            self.menu_item_chosen(sender.tag());
+        }
+
+        #[unsafe(method(openWith:))]
+        fn open_with_action(&self, sender: &NSMenuItem) {
+            let app = sender.representedObject().and_then(|o| o.downcast::<NSURL>().ok());
+            self.open_with(app);
         }
 
         #[unsafe(method(trashSelected:))]
@@ -523,7 +569,11 @@ define_class!(
             match item.action() {
                 Some(action) if action == sel!(trashSelected:) => self.can_trash_selection(),
                 Some(action) if action == sel!(selectAll:) => self.files_focused(),
-                Some(action) if action == sel!(copy:) || action == sel!(duplicate:) => {
+                Some(action)
+                    if action == sel!(cut:)
+                        || action == sel!(copy:)
+                        || action == sel!(duplicate:) =>
+                {
                     self.files_focused() && !self.ivars().selection.borrow().is_empty()
                 }
                 Some(action) if action == sel!(paste:) || action == sel!(moveItemHere:) => {
@@ -795,6 +845,9 @@ impl ProjectWindow {
             undo: NSUndoManager::new(mtm),
             transfer: RefCell::new(None),
             drop_folder: RefCell::new(None),
+            cut: RefCell::new(Vec::new()),
+            menu_targets: RefCell::new(Vec::new()),
+            menu_place: Cell::new(Place::Empty),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         let ivars = this.ivars();
@@ -1659,6 +1712,15 @@ impl ProjectWindow {
             }
         };
         ivars.file_list.replace(Some(list.clone()));
+        let root = &ivars.project.path;
+        let cut = ivars
+            .cut
+            .borrow()
+            .iter()
+            .filter_map(|p| p.strip_prefix(root).ok())
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        list.set_cut(cut);
         if let Some(path) = rename {
             ivars.to_rename.replace(None);
             list.start_rename(&path);
@@ -1679,8 +1741,8 @@ impl ProjectWindow {
         }
     }
 
-    /// Makes "untitled" or "untitled folder" in the selected folder, then opens its name field.
-    fn new_item(&self, folder: bool) {
+    /// Makes "untitled" or "untitled folder" in `dir` (`None`: the selected folder), then opens its name field.
+    fn new_item(&self, folder: bool, dir: Option<&str>) {
         let ivars = self.ivars();
         // Rows wait while a name field is open, so the new row would never get its own field.
         self.end_rename();
@@ -1688,9 +1750,7 @@ impl ProjectWindow {
             return;
         }
         let root = &ivars.project.path;
-        let selected = ivars.selected_path.borrow().clone();
-        let is_folder = selected.as_ref().is_some_and(|p| root.join(p).is_dir());
-        let dir = tree::new_item_dir(selected.as_deref(), is_folder).to_string();
+        let dir = dir.map_or_else(|| self.selected_dir(), str::to_string);
         let base = if folder {
             "untitled folder"
         } else {
@@ -1837,6 +1897,449 @@ impl ProjectWindow {
         self.show_selected_view();
         self.quick_look_follow();
         self.read_git();
+    }
+
+    /// The paths the open right-click menu acts on.
+    pub(super) fn menu_targets(&self) -> Vec<String> {
+        self.ivars().menu_targets.borrow().clone()
+    }
+
+    /// A right-click on empty space clears the selection, and on a row outside a selection of several selects that row alone.
+    fn files_menu(&self, row: Option<FileRow>) -> Retained<NSMenu> {
+        let ivars = self.ivars();
+        self.end_rename();
+        let selection = ivars.selection.borrow().clone();
+        let (place, targets) = match row {
+            None => {
+                self.select_one(None);
+                self.show_selected_view();
+                self.quick_look_follow();
+                (Place::Empty, Vec::new())
+            }
+            Some(row) if selection.len() > 1 && selection.contains(&row.path) => {
+                (Place::Many, selection)
+            }
+            Some(row) => {
+                self.select_one(Some(row.path.clone()));
+                self.show_selected_view();
+                self.quick_look_follow();
+                let place = match row.kind {
+                    TreeKind::Folder { .. } => Place::Folder,
+                    TreeKind::File { .. } => Place::File,
+                };
+                (place, vec![row.path])
+            }
+        };
+        let root = &ivars.project.path;
+        let ctx = Ctx {
+            place,
+            text: matches!(place, Place::File | Place::Many)
+                && targets.iter().all(|p| is_text(&root.join(p))),
+            markdown: place == Place::File && targets.iter().all(|p| is_markdown(p)),
+            can_paste: file_actions::can_paste_files(),
+            same_folder: place == Place::Many
+                && targets
+                    .iter()
+                    .all(|p| file_nav::parent(p) == file_nav::parent(&targets[0])),
+            hidden_shown: super::show_hidden(),
+            change: None,
+        };
+        let entries = menus::items(&ctx);
+        ivars.menu_place.set(place);
+        ivars.menu_targets.replace(targets);
+        let mtm = self.mtm();
+        let menu = file_list::build_menu(&entries, self, mtm);
+        if ctx.hidden_shown
+            && let Some(item) = menu.itemWithTag(MenuItem::ShowHiddenFiles as isize)
+        {
+            item.setState(NSControlStateValueOn);
+        }
+        let urls = target_urls(root, &self.menu_targets());
+        if let Some(item) = menu.itemWithTag(MenuItem::OpenWith as isize) {
+            let apps = open_with_apps(&urls);
+            item.setSubmenu(Some(&file_list::open_with_menu(ctx.text, &apps, self, mtm)));
+        }
+        if let Some(item) = menu.itemWithTag(MenuItem::Share as isize) {
+            let items: Vec<&AnyObject> = urls
+                .iter()
+                .map(|u| {
+                    let url: &AnyObject = u;
+                    url
+                })
+                .collect();
+            let picker = unsafe {
+                NSSharingServicePicker::initWithItems(
+                    NSSharingServicePicker::alloc(),
+                    &NSArray::from_slice(&items),
+                )
+            };
+            let at = menu.indexOfItem(&item);
+            menu.removeItemAtIndex(at);
+            menu.insertItem_atIndex(&picker.standardShareMenuItem(mtm), at);
+        }
+        menu
+    }
+
+    fn menu_item_chosen(&self, tag: isize) {
+        let Some(item) = ROUTED.into_iter().find(|&i| i as isize == tag) else {
+            return;
+        };
+        let ivars = self.ivars();
+        let place = ivars.menu_place.get();
+        let targets = self.menu_targets();
+        let root = &ivars.project.path;
+        let dir = match targets.as_slice() {
+            [path] if matches!(place, Place::File | Place::Folder) => {
+                tree::new_item_dir(Some(path), place == Place::Folder).to_string()
+            }
+            _ => String::new(),
+        };
+        match item {
+            MenuItem::Open => {
+                let rows: Vec<FileRow> = match ivars.file_list.borrow().as_ref() {
+                    Some(list) => (0..).map_while(|i| list.row(i)).collect(),
+                    None => Vec::new(),
+                };
+                for row in rows.iter().filter(|r| targets.contains(&r.path)) {
+                    self.open_file_row(row);
+                }
+                self.show_selected_view();
+                self.quick_look_follow();
+            }
+            MenuItem::OpenPreview => {
+                if let [path] = targets.as_slice() {
+                    self.open_file(path, View::Preview, None);
+                }
+            }
+            MenuItem::Rename => {
+                if let [path] = targets.as_slice() {
+                    ivars.to_rename.replace(Some(path.clone()));
+                    self.show_selected_view();
+                }
+            }
+            MenuItem::Duplicate => self.duplicate_files(&targets),
+            MenuItem::MoveToTrash => self.trash_items(&tree::outermost(&targets)),
+            MenuItem::Cut => self.cut_files(&targets),
+            MenuItem::Copy => self.copy_files(&targets),
+            MenuItem::Paste => self.paste_files(true, &dir),
+            MenuItem::NewFile => self.new_item(false, Some(&dir)),
+            MenuItem::NewFolder => self.new_item(true, Some(&dir)),
+            MenuItem::NewFolderWithSelection => self.new_folder_with(&targets),
+            MenuItem::ShowHiddenFiles => self.files_key(Key::ToggleHidden),
+            MenuItem::CopyPath => {
+                let paths: Vec<String> = targets
+                    .iter()
+                    .map(|p| root.join(p).to_string_lossy().into_owned())
+                    .collect();
+                self.copy_path(&paths.join("\n"));
+            }
+            MenuItem::CopyRelativePath => self.copy_path(&targets.join("\n")),
+            MenuItem::ShowInFinder => self.show_in_finder(&targets),
+            MenuItem::OpenInTerminal => self.terminal_in(&dir),
+            MenuItem::OpenChanges => {
+                if let [path] = targets.as_slice() {
+                    let status = self.change_at(path).map(|c| c.status);
+                    self.open_file(path, View::Diff, status);
+                }
+            }
+            MenuItem::OpenFile => {
+                if let [path] = targets.as_slice()
+                    && !self.open_media(path)
+                {
+                    self.open_file(path, View::File, None);
+                }
+            }
+            MenuItem::OpenFileHead => {
+                if let [path] = targets.as_slice() {
+                    self.open_file(path, View::Head, None);
+                }
+            }
+            MenuItem::Stage => {
+                if let [path] = targets.as_slice() {
+                    let path = path.clone();
+                    self.change_git(
+                        "Couldn't stage the changes",
+                        move |_| vec![git::stage_args(&path)],
+                        None,
+                    );
+                }
+            }
+            MenuItem::Unstage => {
+                if let [path] = targets.as_slice() {
+                    let path = path.clone();
+                    self.change_git(
+                        "Couldn't unstage the changes",
+                        move |root| vec![git::unstage_args(&path, git::has_head(root))],
+                        None,
+                    );
+                }
+            }
+            MenuItem::Discard => {
+                if let [path] = targets.as_slice() {
+                    self.ask_discard(path);
+                }
+            }
+            MenuItem::AddToGitignore => {
+                if let [path] = targets.as_slice() {
+                    self.add_to_gitignore(path);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn changes_menu(&self, row: FileRow) -> Retained<NSMenu> {
+        let ivars = self.ivars();
+        self.select_one(Some(row.path.clone()));
+        self.show_selected_view();
+        self.quick_look_follow();
+        let root = &ivars.project.path;
+        let folder = row.path.ends_with('/');
+        let change = match &row.kind {
+            TreeKind::File {
+                change: Some(change),
+            } => ChangeCtx {
+                folder,
+                deleted: change.status == git::Status::Deleted,
+                staged: change.stage.staged,
+                unstaged: change.stage.unstaged,
+                head_text: !folder
+                    && git::in_head(root, &row.path)
+                    && matches!(
+                        git::blob_text(root, "HEAD", &row.path),
+                        Ok(git::Text::Text(_))
+                    ),
+                tracked: change.status != git::Status::Untracked,
+            },
+            _ => ChangeCtx {
+                folder,
+                ..ChangeCtx::default()
+            },
+        };
+        let ctx = Ctx {
+            place: Place::Change,
+            text: false,
+            markdown: false,
+            can_paste: false,
+            same_folder: false,
+            hidden_shown: false,
+            change: Some(change),
+        };
+        ivars.menu_place.set(Place::Change);
+        ivars.menu_targets.replace(vec![row.path]);
+        file_list::build_menu(&menus::items(&ctx), self, self.mtm())
+    }
+
+    fn change_at(&self, path: &str) -> Option<git::Change> {
+        match &*self.ivars().repo.borrow() {
+            Some(Some(repo)) => repo.changes.iter().find(|c| c.path == path).cloned(),
+            _ => None,
+        }
+    }
+
+    fn change_git(
+        &self,
+        failure: &'static str,
+        commands: impl FnOnce(&Path) -> Vec<Vec<String>> + Send + 'static,
+        trash: Option<String>,
+    ) {
+        let root = self.ivars().project.path.clone();
+        in_background(
+            self,
+            self.mtm(),
+            move || {
+                let result = commands(&root).iter().try_for_each(|args| {
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    let out = git::git(&root, &args).run();
+                    if out.ok {
+                        Ok(())
+                    } else {
+                        Err(git::failed(&out))
+                    }
+                });
+                (failure, result, trash)
+            },
+            |this, (failure, result, trash)| match (result, trash) {
+                (Ok(()), Some(path)) => this.trash_items(&[path]),
+                (Ok(()), None) => this.read_git(),
+                (Err(e), _) => {
+                    this.toast(Tone::Error, failure, &e);
+                    this.read_git();
+                }
+            },
+        );
+    }
+
+    fn ask_discard(&self, path: &str) {
+        let in_head = git::in_head(&self.ivars().project.path, path);
+        let staged = self.change_at(path).is_some_and(|c| c.stage.staged);
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let alert = NSAlert::new(self.mtm());
+        alert.setMessageText(&NSString::from_str(&format!(
+            "Discard changes to “{name}”?"
+        )));
+        alert.setInformativeText(&NSString::from_str(if in_head {
+            "This can't be undone."
+        } else {
+            "This can't be undone. The file will be moved to the Trash."
+        }));
+        alert
+            .addButtonWithTitle(&NSString::from_str("Discard"))
+            .setKeyEquivalent(&NSString::from_str(""));
+        alert
+            .addButtonWithTitle(&NSString::from_str("Cancel"))
+            .setKeyEquivalent(&NSString::from_str("\r"));
+        let weak = Weak::new(self);
+        let path = path.to_string();
+        let answered = RcBlock::new(move |response: NSModalResponse| {
+            let Some(this) = weak.load() else {
+                return;
+            };
+            if response != NSAlertFirstButtonReturn {
+                return;
+            }
+            let path = path.clone();
+            if in_head {
+                this.change_git(
+                    "Couldn't discard the changes",
+                    move |_| vec![git::discard_args(&path)],
+                    None,
+                );
+            } else {
+                let untrack = path.clone();
+                this.change_git(
+                    "Couldn't discard the changes",
+                    move |_| {
+                        if staged {
+                            vec![git::untrack_args(&untrack)]
+                        } else {
+                            Vec::new()
+                        }
+                    },
+                    Some(path),
+                );
+            }
+        });
+        alert.beginSheetModalForWindow_completionHandler(self.window(), Some(&answered));
+    }
+
+    fn add_to_gitignore(&self, path: &str) {
+        let file = self.ivars().project.path.join(".gitignore");
+        let existing = match std::fs::read_to_string(&file) {
+            Ok(text) => Ok(text),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(e),
+        };
+        let written = existing.and_then(|existing| {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&file)?
+                .write_all(git::gitignore_line(&existing, path).as_bytes())
+        });
+        match written {
+            Ok(()) => self.read_git(),
+            Err(e) => self.toast(Tone::Error, "Couldn't add to .gitignore", &e.to_string()),
+        }
+    }
+
+    fn open_with(&self, app: Option<Retained<NSURL>>) {
+        let urls = target_urls(&self.ivars().project.path, &self.menu_targets());
+        let app = app.or_else(|| {
+            let panel = NSOpenPanel::openPanel(self.mtm());
+            panel.setDirectoryURL(Some(&NSURL::fileURLWithPath(&NSString::from_str(
+                "/Applications",
+            ))));
+            if let Some(bundle) =
+                UTType::typeWithIdentifier(&NSString::from_str("com.apple.application-bundle"))
+            {
+                panel.setAllowedContentTypes(&NSArray::from_retained_slice(&[bundle]));
+            }
+            (panel.runModal() == NSModalResponseOK)
+                .then(|| panel.URL())
+                .flatten()
+        });
+        if let Some(app) = app {
+            NSWorkspace::sharedWorkspace()
+                .openURLs_withApplicationAtURL_configuration_completionHandler(
+                    &NSArray::from_retained_slice(&urls),
+                    &app,
+                    &NSWorkspaceOpenConfiguration::configuration(),
+                    None,
+                );
+        }
+    }
+
+    fn terminal_in(&self, rel: &str) {
+        let ivars = self.ivars();
+        let path = &ivars.project.path;
+        let name = match &*ivars.sessions.borrow() {
+            Some(Sessions::List(list)) => next_shell_name(list, |n| terminal_open(path, n)),
+            _ => return,
+        };
+        match sessions::attach_cmd(path, &name, &sessions::shell_in(rel)) {
+            Ok(attach) => open_terminal(
+                self.mtm(),
+                &ivars.project,
+                &name,
+                shown_command(&name, &[]),
+                false,
+                attach,
+            ),
+            Err(e) => self.toast(Tone::Error, "Couldn't open the terminal", &e),
+        }
+    }
+
+    pub(super) fn open_media(&self, path: &str) -> bool {
+        let full = self.ivars().project.path.join(path);
+        opens_in_mac_app(&full)
+            && NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(&NSString::from_str(
+                &full.to_string_lossy(),
+            )))
+    }
+
+    fn open_file_row(&self, row: &FileRow) {
+        let ivars = self.ivars();
+        match &row.kind {
+            TreeKind::Folder { .. } => {
+                let mut expanded = ivars.expanded.borrow_mut();
+                if !expanded.remove(&row.path) {
+                    expanded.insert(row.path.clone());
+                }
+            }
+            TreeKind::File { change } => {
+                if self.open_media(&row.path) {
+                    return;
+                }
+                if ivars.selected.get() == CHANGES {
+                    self.open_file(&row.path, View::Diff, change.as_ref().map(|c| c.status));
+                } else {
+                    self.open_file(&row.path, View::File, None);
+                }
+            }
+        }
+    }
+
+    fn copy_path(&self, path: &str) {
+        if !copy_string(path) {
+            self.toast(Tone::Error, "Couldn't copy", &format!("The path is {path}"));
+        }
+    }
+
+    /// With no paths, opens the project folder.
+    fn show_in_finder(&self, paths: &[String]) {
+        let root = &self.ivars().project.path;
+        let workspace = NSWorkspace::sharedWorkspace();
+        if paths.is_empty() {
+            workspace.selectFile_inFileViewerRootedAtPath(
+                None,
+                &NSString::from_str(&root.to_string_lossy()),
+            );
+            return;
+        }
+        workspace.activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&target_urls(
+            root, paths,
+        )));
     }
 
     fn can_trash_selection(&self) -> bool {
@@ -1995,7 +2498,89 @@ pub(super) fn list_dir(dir: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
-fn menu_path(item: &NSMenuItem) -> Option<String> {
-    let object = item.representedObject()?;
-    Some(object.downcast::<NSString>().ok()?.to_string())
+fn copy_string(text: &str) -> bool {
+    let board = NSPasteboard::generalPasteboard();
+    board.clearContents();
+    board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString })
+}
+
+fn target_urls(root: &Path, paths: &[String]) -> Vec<Retained<NSURL>> {
+    paths
+        .iter()
+        .map(|p| NSURL::fileURLWithPath(&NSString::from_str(&root.join(p).to_string_lossy())))
+        .collect()
+}
+
+fn open_with_apps(urls: &[Retained<NSURL>]) -> Vec<(String, Retained<NSURL>)> {
+    let workspace = NSWorkspace::sharedWorkspace();
+    let lists: Vec<Vec<Retained<NSURL>>> = urls
+        .iter()
+        .map(|u| workspace.URLsForApplicationsToOpenURL(u).to_vec())
+        .collect();
+    let Some((first, rest)) = lists.split_first() else {
+        return Vec::new();
+    };
+    let mut apps: Vec<Retained<NSURL>> = first
+        .iter()
+        .filter(|&app| rest.iter().all(|list| list.contains(app)))
+        .cloned()
+        .collect();
+    let defaults: Vec<Option<Retained<NSURL>>> = urls
+        .iter()
+        .map(|u| workspace.URLForApplicationToOpenURL(u))
+        .collect();
+    let default = defaults[0]
+        .clone()
+        .filter(|d| defaults.iter().all(|o| o.as_ref() == Some(d)) && apps.contains(d));
+    let name = |app: &NSURL| {
+        app.path()
+            .and_then(|p| {
+                Path::new(&p.to_string())
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default()
+    };
+    let mut titled = Vec::new();
+    if let Some(default) = default {
+        apps.retain(|a| *a != default);
+        titled.push((format!("{} (default)", name(&default)), default));
+    }
+    titled.extend(apps.into_iter().map(|a| (name(&a), a)));
+    titled
+}
+
+fn file_head(path: &Path) -> Option<Vec<u8>> {
+    let mut head = Vec::new();
+    (path.is_file()
+        && std::fs::File::open(path)
+            .and_then(|file| file.take(8000).read_to_end(&mut head))
+            .is_ok())
+    .then_some(head)
+}
+
+fn is_text(path: &Path) -> bool {
+    file_head(path).is_some_and(|head| !git::is_binary(&head))
+}
+
+// The Mac types `.ts` as video and `.svg` as an image, so text must never reach the type check.
+fn opens_in_mac_app(path: &Path) -> bool {
+    file_head(path).is_some_and(|head| git::is_binary(&head))
+        && path
+            .extension()
+            .and_then(|e| {
+                UTType::typeWithFilenameExtension(&NSString::from_str(&e.to_string_lossy()))
+            })
+            .is_some_and(|kind| {
+                MAC_APP_TYPES.iter().any(|id| {
+                    UTType::typeWithIdentifier(&NSString::from_str(id))
+                        .is_some_and(|media| kind.conformsToType(&media))
+                })
+            })
+}
+
+fn is_markdown(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
 }

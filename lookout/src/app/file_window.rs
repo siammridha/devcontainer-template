@@ -16,22 +16,25 @@ use objc2_app_kit::{
     NSGlassEffectView, NSGraphicsContext, NSLayoutConstraint, NSPasteboard, NSPasteboardTypeString,
     NSResponder, NSScrollView, NSTableColumn, NSTableView, NSTableViewColumnAutoresizingStyle,
     NSTableViewDataSource, NSTableViewDelegate, NSTableViewGridLineStyle,
-    NSTableViewSelectionHighlightStyle, NSTableViewStyle, NSTextAlignment, NSTextField, NSView,
-    NSViewFrameDidChangeNotification, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSTableViewSelectionHighlightStyle, NSTableViewStyle, NSTextAlignment, NSTextDelegate,
+    NSTextField, NSTextView, NSTextViewDelegate, NSView, NSViewFrameDidChangeNotification,
+    NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSAttributedString, NSAttributedStringKey, NSDate, NSDictionary, NSMutableAttributedString,
-    NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString, ns_string,
+    NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString, NSURL, ns_string,
 };
 
 use lookout::diff::{self, Kind as LineKind, Line, Mark};
 use lookout::git::{self, Status, Text};
 use lookout::history;
+use lookout::markdown;
 use lookout::selection::{self, Pos, TAB, display_width, snap, widest};
 use lookout::syntax::{self, Span};
 
 use super::in_background;
 use super::list_view::empty_view;
+use super::preview;
 use super::style::{
     ACC, ADD_BG, CODE_BG, CODE_SEL, DEL_BG, DIM, GREEN, GlassSegment, GroupItem, HATCH, INK, Icon,
     LINE, LINE_NO, Panel, RED, Rgba, WIN, add, at_most, eq, fill_width, glass_icon_group,
@@ -44,6 +47,8 @@ pub enum View {
     File,
     /// A commit's change to the file, compared with its first parent.
     Commit(String),
+    Preview,
+    Head,
 }
 
 pub type Key = (PathBuf, String, View);
@@ -77,6 +82,7 @@ enum Body {
         marks: Vec<Mark>,
         width: usize,
     },
+    Preview(String),
 }
 
 struct Loaded {
@@ -171,6 +177,15 @@ fn commit_body(project: &Path, path: &str, name: &str, hash: &str) -> (Body, Str
     (diff_body(name, old, new), versus)
 }
 
+fn file_body(name: &str, text: String, marks: Vec<Mark>) -> Body {
+    Body::File {
+        spans: syntax::highlight(name, &text),
+        width: widest(text.lines()),
+        lines: text.lines().map(str::to_string).collect(),
+        marks,
+    }
+}
+
 fn load(project: &Path, path: &str, view: &View, git_dir: Option<&Path>) -> Loaded {
     let file = project.join(path);
     let stamps = stamps(&file, git_dir);
@@ -182,6 +197,21 @@ fn load(project: &Path, path: &str, view: &View, git_dir: Option<&Path>) -> Load
             body,
             exists: file.is_file(),
             versus: Some(versus),
+        };
+    }
+    if *view == View::Head {
+        let body = match git::blob_text(project, "HEAD", path) {
+            Err(e) => Body::Empty("Couldn't read the repository", e),
+            Ok(Text::Binary) => binary(),
+            Ok(Text::TooBig) => too_big(),
+            Ok(Text::Missing) => Body::Empty("Not in the last commit", String::new()),
+            Ok(Text::Text(text)) => file_body(name, diff::one_ending(text), Vec::new()),
+        };
+        return Loaded {
+            stamps,
+            body,
+            exists: file.is_file(),
+            versus: None,
         };
     }
     let new = match git::read_text(&file) {
@@ -203,6 +233,7 @@ fn load(project: &Path, path: &str, view: &View, git_dir: Option<&Path>) -> Load
             "File no longer exists",
             "It was deleted from the working tree.".into(),
         ),
+        Text::Text(new) if *view == View::Preview => Body::Preview(new),
         Text::Text(new) => {
             let head = git_dir.map(|_| git::blob_text(project, "HEAD", path));
             let marks = match head {
@@ -212,12 +243,7 @@ fn load(project: &Path, path: &str, view: &View, git_dir: Option<&Path>) -> Load
                 Some(Ok(Text::Missing)) => diff::marks(&diff::lines(None, Some(&new))),
                 _ => Vec::new(),
             };
-            Body::File {
-                spans: syntax::highlight(name, &new),
-                width: widest(new.lines()),
-                lines: new.lines().map(str::to_string).collect(),
-                marks,
-            }
+            file_body(name, new, marks)
         }
     };
     Loaded {
@@ -273,7 +299,7 @@ fn styled(
     }
 }
 
-fn code(line: &str, spans: Option<&Vec<Span>>) -> Retained<NSAttributedString> {
+pub(super) fn code(line: &str, spans: Option<&Vec<Span>>) -> Retained<NSAttributedString> {
     let out = NSMutableAttributedString::new();
     let mut column = 0;
     let mut push = |piece: &str, span: Option<&Span>| {
@@ -691,6 +717,7 @@ pub struct Ivars {
     window: Retained<NSWindow>,
     scroll: Retained<NSScrollView>,
     table: Retained<NSTableView>,
+    preview: Option<Retained<NSTextView>>,
     column: Retained<NSTableColumn>,
     empty: Retained<Panel>,
     status: Retained<NSTextField>,
@@ -739,6 +766,9 @@ define_class!(
             let ivars = self.ivars();
             ivars.closed.set(true);
             ivars.window.setDelegate(None);
+            if let Some(text) = &ivars.preview {
+                text.setDelegate(None);
+            }
             unsafe {
                 ivars.table.setDataSource(None);
                 ivars.table.setDelegate(None);
@@ -789,6 +819,16 @@ define_class!(
     }
 
     unsafe impl NSControlTextEditingDelegate for FileWindow {}
+
+    unsafe impl NSTextDelegate for FileWindow {}
+
+    unsafe impl NSTextViewDelegate for FileWindow {
+        #[unsafe(method(textView:clickedOnLink:atIndex:))]
+        fn clicked_on_link(&self, _view: &NSTextView, link: &AnyObject, _index: usize) -> bool {
+            self.follow_link(link);
+            true
+        }
+    }
 
     unsafe impl NSTableViewDelegate for FileWindow {
         #[unsafe(method_id(tableView:viewForTableColumn:row:))]
@@ -881,7 +921,7 @@ impl FileWindow {
         git_dir: Option<PathBuf>,
     ) -> Retained<Self> {
         let (_, path, view) = &key;
-        let diff = *view != View::File;
+        let diff = matches!(view, View::Diff | View::Commit(_));
         let name = path.rsplit('/').next().unwrap_or(path);
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(660.0, 440.0));
         let style = NSWindowStyleMask::Titled
@@ -900,6 +940,8 @@ impl FileWindow {
         unsafe { window.setReleasedWhenClosed(false) };
         let title = match view {
             View::Commit(hash) => format!("{name} — {project_name} · {}", history::short(hash)),
+            View::Preview => format!("{name} — Preview"),
+            View::Head => format!("{name} — HEAD"),
             _ => format!("{name} — {project_name}"),
         };
         window.setFrame_display(frame, false);
@@ -979,7 +1021,11 @@ impl FileWindow {
         // NSTableView turns off Select All (Cmd+A) unless several rows may be selected.
         table.setAllowsMultipleSelection(true);
         table.setFocusRingType(NSFocusRingType::None);
-        scroll.setDocumentView(Some(&table));
+        let preview = (*view == View::Preview).then(|| preview::text_view(mtm));
+        match &preview {
+            Some(text) => scroll.setDocumentView(Some(text)),
+            None => scroll.setDocumentView(Some(&table)),
+        }
 
         let versus = match view {
             View::Commit(hash) => history::short(hash),
@@ -1004,6 +1050,7 @@ impl FileWindow {
             window,
             scroll,
             table,
+            preview,
             column,
             empty,
             status,
@@ -1040,6 +1087,9 @@ impl FileWindow {
             ivars
                 .table
                 .setDelegate(Some(ProtocolObject::from_ref(&*this)));
+            if let Some(text) = &ivars.preview {
+                text.setDelegate(Some(ProtocolObject::from_ref(&*this)));
+            }
             let clip = ivars.scroll.contentView();
             clip.setPostsFrameChangedNotifications(true);
             NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
@@ -1153,7 +1203,11 @@ impl FileWindow {
             Body::Empty(title, detail) => Some((*title, detail.clone())),
             _ => None,
         };
-        ivars.body.replace(loaded.body);
+        let mut body = loaded.body;
+        if let Body::Preview(text) = &mut body {
+            self.show_preview(&std::mem::take(text));
+        }
+        ivars.body.replace(body);
         ivars.selection.set(None);
         ivars.empty.setHidden(empty.is_none());
         ivars.scroll.setHidden(empty.is_some());
@@ -1178,7 +1232,9 @@ impl FileWindow {
         {
             segment.select(usize::from(split), false);
         }
-        ivars.scroll.setHasHorizontalScroller(!split);
+        ivars
+            .scroll
+            .setHasHorizontalScroller(!split && ivars.preview.is_none());
         self.size_column();
         ivars.table.reloadData();
     }
@@ -1220,7 +1276,7 @@ impl FileWindow {
             Body::Diff { pairs, .. } if ivars.split.get() => pairs.len(),
             Body::Diff { lines, .. } => lines.len(),
             Body::File { lines, .. } => lines.len(),
-            Body::Loading | Body::Empty(..) => 0,
+            Body::Loading | Body::Empty(..) | Body::Preview(_) => 0,
         }
     }
 
@@ -1235,7 +1291,7 @@ impl FileWindow {
             }
             Body::Diff { lines, .. } => Some(Some(lines.get(row)?.text.clone())),
             Body::File { lines, .. } => Some(Some(lines.get(row)?.clone())),
-            Body::Loading | Body::Empty(..) => None,
+            Body::Loading | Body::Empty(..) | Body::Preview(_) => None,
         }
     }
 
@@ -1409,7 +1465,47 @@ impl FileWindow {
                 number: number(Some(index as u32 + 1)),
                 code: code(lines.get(index)?, spans.get(index)),
             },
-            Body::Loading | Body::Empty(..) => return None,
+            Body::Loading | Body::Empty(..) | Body::Preview(_) => return None,
         })
+    }
+
+    fn show_preview(&self, text: &str) {
+        let ivars = self.ivars();
+        let Some(view) = &ivars.preview else {
+            return;
+        };
+        let (project, path, _) = &ivars.key;
+        let file = project.join(path);
+        let dir = file.parent().unwrap_or(project.as_path());
+        let styled = preview::styled(&markdown::blocks(text), dir);
+        if let Some(storage) = unsafe { view.textStorage() } {
+            storage.setAttributedString(&styled);
+        }
+    }
+
+    fn follow_link(&self, link: &AnyObject) {
+        let Some(link) = link.downcast_ref::<NSString>().map(|l| l.to_string()) else {
+            return;
+        };
+        let ivars = self.ivars();
+        let project = &ivars.key.0;
+        if preview::is_web(&link) {
+            if let Some(url) = NSURL::URLWithString(&NSString::from_str(&link)) {
+                NSWorkspace::sharedWorkspace().openURL(&url);
+            }
+        } else if let Some(name) = link.strip_prefix('#') {
+            if let Some(view) = &ivars.preview {
+                preview::scroll_to(view, name);
+            }
+        } else if let Some(path) = preview::project_file(project, &link) {
+            super::open_file(
+                self.mtm(),
+                project,
+                &path,
+                View::File,
+                ivars.git_dir.borrow().clone(),
+                None,
+            );
+        }
     }
 }

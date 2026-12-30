@@ -18,7 +18,7 @@ use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSURL, NSUserD
 use objc2_quick_look_ui::QLPreviewPanel;
 
 use lookout::file_nav::{self, Key, Left, Sel};
-use lookout::file_ops::{self, Clash, Done, Next, Step, Transfer, Verb};
+use lookout::file_ops::{self, Clash, Disk, Done, Next, Step, Transfer, Verb};
 use lookout::tree::{self, FileRow, Kind};
 
 use super::disk::MacDisk;
@@ -210,7 +210,11 @@ impl ProjectWindow {
             Key::Open => {
                 for row in rows.iter().filter(picked) {
                     match row.kind {
-                        Kind::File { .. } => self.open_file(&row.path, View::File, None),
+                        Kind::File { .. } => {
+                            if !self.open_media(&row.path) {
+                                self.open_file(&row.path, View::File, None);
+                            }
+                        }
                         Kind::Folder { .. } => {
                             ivars.expanded.borrow_mut().insert(row.path.clone());
                         }
@@ -346,10 +350,30 @@ impl ProjectWindow {
         }
     }
 
-    pub(super) fn copy_files(&self) {
-        let ivars = self.ivars();
-        let root = &ivars.project.path;
-        let urls: Vec<Retained<NSURL>> = tree::outermost(&ivars.selection.borrow())
+    /// Empty ends the cut.
+    pub(super) fn mark_cut(&self, paths: Vec<PathBuf>) {
+        let cut = &self.ivars().cut;
+        if *cut.borrow() != paths {
+            cut.replace(paths);
+            self.show_selected_view();
+        }
+    }
+
+    pub(super) fn cut_files(&self, paths: &[String]) {
+        self.copy_files(paths);
+        let root = &self.ivars().project.path;
+        self.mark_cut(
+            tree::outermost(paths)
+                .iter()
+                .map(|p| root.join(p))
+                .collect(),
+        );
+    }
+
+    pub(super) fn copy_files(&self, paths: &[String]) {
+        self.mark_cut(Vec::new());
+        let root = &self.ivars().project.path;
+        let urls: Vec<Retained<NSURL>> = tree::outermost(paths)
             .iter()
             .map(|p| NSURL::fileURLWithPath(&NSString::from_str(&root.join(p).to_string_lossy())))
             .collect();
@@ -362,12 +386,23 @@ impl ProjectWindow {
         board.writeObjects(&NSArray::from_slice(&objects));
     }
 
-    pub(super) fn paste_files(&self, copy: bool) {
+    /// The selected folder, the selected file's folder, or the top folder ("").
+    pub(super) fn selected_dir(&self) -> String {
         let ivars = self.ivars();
-        let root = &ivars.project.path;
-        let selected = ivars.selected_path.borrow().clone();
-        let is_folder = selected.as_ref().is_some_and(|p| root.join(p).is_dir());
-        let into = root.join(tree::new_item_dir(selected.as_deref(), is_folder));
+        let selected = ivars.selected_path.borrow();
+        let is_folder = selected
+            .as_ref()
+            .is_some_and(|p| ivars.project.path.join(p).is_dir());
+        tree::new_item_dir(selected.as_deref(), is_folder).to_string()
+    }
+
+    pub(super) fn paste_files(&self, copy: bool, dir: &str) {
+        let ivars = self.ivars();
+        let into = ivars.project.path.join(dir);
+        let cut = ivars.cut.borrow().clone();
+        if !cut.is_empty() {
+            return self.paste_cut(cut, into);
+        }
         let items = pasted_files()
             .into_iter()
             .map(|src| (src, into.clone()))
@@ -376,10 +411,86 @@ impl ProjectWindow {
         self.start_transfer(Transfer::new(items, copy, verb));
     }
 
-    pub(super) fn duplicate_files(&self) {
+    fn paste_cut(&self, cut: Vec<PathBuf>, into: PathBuf) {
+        // A busy transfer would drop these items while the cut still ended.
+        if self.ivars().transfer.borrow().is_some() {
+            return NSBeep();
+        }
+        self.mark_cut(Vec::new());
+        let (items, missing): (Vec<PathBuf>, Vec<PathBuf>) =
+            cut.into_iter().partition(|p| p.symlink_metadata().is_ok());
+        if !missing.is_empty() {
+            let names: Vec<String> = missing
+                .iter()
+                .map(|p| {
+                    p.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            let why = if names.len() == 1 {
+                "It was renamed or deleted after Cut."
+            } else {
+                "They were renamed or deleted after Cut."
+            };
+            self.toast(
+                Tone::Error,
+                &format!("Couldn't move {}", names.join(", ")),
+                why,
+            );
+        }
+        let items = items.into_iter().map(|src| (src, into.clone())).collect();
+        self.start_transfer(Transfer::new(items, false, Verb::Move));
+    }
+
+    pub(super) fn new_folder_with(&self, paths: &[String]) {
         let ivars = self.ivars();
+        self.end_rename();
+        let paths = tree::outermost(paths);
+        let Some(first) = paths.first() else {
+            return;
+        };
         let root = &ivars.project.path;
-        let items = tree::outermost(&ivars.selection.borrow())
+        let parent = file_nav::parent(first).unwrap_or("");
+        let name = tree::free_name(tree::WITH_ITEMS, |n| root.join(parent).join(n).exists());
+        let made = if parent.is_empty() {
+            name.clone()
+        } else {
+            format!("{parent}/{name}")
+        };
+        let folder = root.join(&made);
+        if let Err(e) = std::fs::create_dir(&folder) {
+            return self.toast(
+                Tone::Error,
+                &format!("Couldn't create {name}"),
+                &e.to_string(),
+            );
+        }
+        let mut done = vec![Done::Made {
+            path: folder.clone(),
+        }];
+        for path in &paths {
+            let item = path.rsplit('/').next().unwrap_or(path);
+            let (from, to) = (root.join(path), folder.join(item));
+            match MacDisk.move_item(&from, &to) {
+                Ok(()) => done.push(Done::Moved { from, to }),
+                Err(e) => self.toast(Tone::Error, &format!("Couldn't move {item}"), &e),
+            }
+        }
+        let step = Step {
+            name: file_ops::action_name(Verb::NewFolderWithItems, &[]),
+            done,
+        };
+        self.select_one(Some(made.clone()));
+        ivars.to_rename.replace(Some(made));
+        self.applied(&step);
+        self.record(step);
+    }
+
+    pub(super) fn duplicate_files(&self, paths: &[String]) {
+        let root = &self.ivars().project.path;
+        let items = tree::outermost(paths)
             .iter()
             .map(|p| (root.join(p), root.join(file_nav::parent(p).unwrap_or(""))))
             .collect();

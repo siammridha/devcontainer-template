@@ -36,12 +36,19 @@ impl Status {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stage {
+    pub staged: bool,
+    pub unstaged: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     pub path: String,
     pub status: Status,
     pub added: Option<u32>,
     pub removed: Option<u32>,
+    pub stage: Stage,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -120,7 +127,7 @@ impl Branch {
     }
 }
 
-pub(crate) fn git(project: &Path, args: &[&str]) -> Cmd {
+pub fn git(project: &Path, args: &[&str]) -> Cmd {
     let folder = project.to_string_lossy();
     // English messages, so "not a git repository" can be matched; no prompt, since there is no terminal.
     let mut all = vec![
@@ -135,11 +142,80 @@ pub(crate) fn git(project: &Path, args: &[&str]) -> Cmd {
     Cmd::new("env", &all)
 }
 
+pub fn gitignore_line(existing: &str, rel: &str) -> String {
+    let newline = if existing.is_empty() || existing.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let trimmed = rel.trim_end_matches(' ');
+    let spaces = "\\ ".repeat(rel.len() - trimmed.len());
+    let mut name = String::new();
+    for c in trimmed.chars() {
+        if matches!(c, '*' | '?' | '[' | '\\') {
+            name.push('\\');
+        }
+        name.push(c);
+    }
+    format!("{newline}/{name}{spaces}\n")
+}
+
+fn owned(args: &[&str]) -> Vec<String> {
+    args.iter().map(|a| a.to_string()).collect()
+}
+
+pub fn stage_args(path: &str) -> Vec<String> {
+    owned(&["--literal-pathspecs", "add", "--", path])
+}
+
+pub fn unstage_args(path: &str, has_head: bool) -> Vec<String> {
+    if !has_head {
+        return untrack_args(path);
+    }
+    owned(&["--literal-pathspecs", "restore", "--staged", "--", path])
+}
+
+pub fn discard_args(path: &str) -> Vec<String> {
+    owned(&[
+        "--literal-pathspecs",
+        "restore",
+        "--source=HEAD",
+        "--staged",
+        "--worktree",
+        "--",
+        path,
+    ])
+}
+
+pub fn untrack_args(path: &str) -> Vec<String> {
+    owned(&[
+        "--literal-pathspecs",
+        "rm",
+        "--cached",
+        "-f",
+        "--quiet",
+        "--",
+        path,
+    ])
+}
+
+pub fn has_head(project: &Path) -> bool {
+    git(project, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .run()
+        .ok
+}
+
+pub fn in_head(project: &Path, path: &str) -> bool {
+    git(project, &["cat-file", "-e", &format!("HEAD:./{path}")])
+        .run()
+        .ok
+}
+
 pub fn strip_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     path.strip_prefix(prefix).filter(|p| !p.is_empty())
 }
 
-pub fn parse_status(out: &str, prefix: &str) -> Vec<(String, Status)> {
+pub fn parse_status(out: &str, prefix: &str) -> Vec<(String, Status, Stage)> {
     out.split('\0')
         .filter_map(|entry| {
             let (xy, path) = (entry.get(..2)?, entry.get(3..)?);
@@ -156,7 +232,11 @@ pub fn parse_status(out: &str, prefix: &str) -> Vec<(String, Status)> {
             } else {
                 Status::Modified
             };
-            Some((strip_prefix(path, prefix)?.to_string(), status))
+            let stage = Stage {
+                staged: !xy.starts_with([' ', '?']),
+                unstaged: !xy.ends_with(' '),
+            };
+            Some((strip_prefix(path, prefix)?.to_string(), status, stage))
         })
         .collect()
 }
@@ -297,7 +377,7 @@ pub fn ignored_event(rel: &str) -> bool {
         .is_some_and(|i| parts.len() > i + 2)
 }
 
-pub(crate) fn failed(out: &crate::container::Output) -> String {
+pub fn failed(out: &crate::container::Output) -> String {
     match out.stderr.trim() {
         "" => "The command failed".to_string(),
         e => e.to_string(),
@@ -384,7 +464,7 @@ pub fn read(project: &Path, with_counts: bool) -> Result<Option<Repo>, String> {
 
     let mut changes: Vec<Change> = parse_status(&status.stdout, prefix)
         .into_iter()
-        .map(|(path, status)| {
+        .map(|(path, status, stage)| {
             let (added, removed) = match counts.as_ref().and_then(|c| c.get(&path)) {
                 Some(&c) => c,
                 None => (None, None),
@@ -394,6 +474,7 @@ pub fn read(project: &Path, with_counts: bool) -> Result<Option<Repo>, String> {
                 status,
                 added,
                 removed,
+                stage,
             }
         })
         .collect();
@@ -420,6 +501,188 @@ pub fn read(project: &Path, with_counts: bool) -> Result<Option<Repo>, String> {
 mod tests {
     use super::*;
     use std::fs;
+
+    fn statuses(out: &str, prefix: &str) -> Vec<(String, Status)> {
+        parse_status(out, prefix)
+            .into_iter()
+            .map(|(path, status, _)| (path, status))
+            .collect()
+    }
+
+    #[test]
+    fn stage_from_xy() {
+        let stage = |staged, unstaged| Stage { staged, unstaged };
+        let out = "M  a\0 M b\0MM c\0?? d\0A  e\0UU f\0DD g\0AU h\0D  i\0 D j\0";
+        let got: Vec<_> = parse_status(out, "").into_iter().map(|e| e.2).collect();
+        assert_eq!(
+            got,
+            [
+                stage(true, false),
+                stage(false, true),
+                stage(true, true),
+                stage(false, true),
+                stage(true, false),
+                stage(true, true),
+                stage(true, true),
+                stage(true, true),
+                stage(true, false),
+                stage(false, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn gitignore_adds_newline_first() {
+        assert_eq!(gitignore_line("target", "a.log"), "\n/a.log\n");
+        assert_eq!(gitignore_line("", "a.log"), "/a.log\n");
+        assert_eq!(gitignore_line("x\n", "a.log"), "/a.log\n");
+    }
+
+    #[test]
+    fn gitignore_escapes_specials() {
+        let cases = [
+            ("#n.md", "/#n.md\n"),
+            ("!x", "/!x\n"),
+            ("a b ", "/a b\\ \n"),
+            ("a  ", "/a\\ \\ \n"),
+            ("src/a.log", "/src/a.log\n"),
+            ("build/", "/build/\n"),
+            ("web/build/", "/web/build/\n"),
+        ];
+        for (rel, want) in cases {
+            assert_eq!(gitignore_line("", rel), want, "{rel:?}");
+        }
+    }
+
+    #[test]
+    fn gitignore_escapes_globs() {
+        assert_eq!(gitignore_line("", "a[1].txt"), "/a\\[1].txt\n");
+        assert_eq!(gitignore_line("", "x*?"), "/x\\*\\?\n");
+        assert_eq!(gitignore_line("", "b\\c"), "/b\\\\c\n");
+    }
+
+    #[test]
+    fn discard_args_cover_index_and_tree() {
+        assert_eq!(
+            discard_args("a"),
+            [
+                "--literal-pathspecs",
+                "restore",
+                "--source=HEAD",
+                "--staged",
+                "--worktree",
+                "--",
+                "a"
+            ]
+        );
+        assert_eq!(stage_args("a"), ["--literal-pathspecs", "add", "--", "a"]);
+        assert_eq!(
+            unstage_args("a", true),
+            ["--literal-pathspecs", "restore", "--staged", "--", "a"]
+        );
+        let remove = [
+            "--literal-pathspecs",
+            "rm",
+            "--cached",
+            "-f",
+            "--quiet",
+            "--",
+            "a",
+        ];
+        assert_eq!(unstage_args("a", false), remove);
+        assert_eq!(untrack_args("a"), remove);
+    }
+
+    fn run_args(dir: &Path, args: Vec<String>) {
+        run(dir, &args.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+
+    fn stages(dir: &Path) -> Vec<(String, Stage)> {
+        let changes = read(dir, false).unwrap().unwrap().changes;
+        changes.into_iter().map(|c| (c.path, c.stage)).collect()
+    }
+
+    #[test]
+    fn stage_and_discard_take_the_path_literally() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        run(dir, &["init", "-q"]);
+        fs::write(dir.join("a1"), "old\n").unwrap();
+        fs::write(dir.join("a[1]"), "old\n").unwrap();
+        run(dir, &["add", "."]);
+        run(dir, &["commit", "-qm", "first"]);
+        fs::write(dir.join("a1"), "new\n").unwrap();
+        fs::write(dir.join("a[1]"), "new\n").unwrap();
+
+        run_args(dir, stage_args("a[1]"));
+        let stage = |staged, unstaged| Stage { staged, unstaged };
+        assert_eq!(
+            stages(dir),
+            [
+                ("a1".to_string(), stage(false, true)),
+                ("a[1]".to_string(), stage(true, false)),
+            ]
+        );
+        run_args(dir, discard_args("a[1]"));
+        assert_eq!(fs::read_to_string(dir.join("a[1]")).unwrap(), "old\n");
+        assert_eq!(fs::read_to_string(dir.join("a1")).unwrap(), "new\n");
+    }
+
+    #[test]
+    fn untrack_removes_an_edited_added_file_from_the_index_only() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        run(dir, &["init", "-q"]);
+        run(dir, &["commit", "-qm", "first", "--allow-empty"]);
+        fs::write(dir.join("a"), "one\n").unwrap();
+        run(dir, &["add", "a"]);
+        fs::write(dir.join("a"), "two\n").unwrap();
+        run_args(dir, untrack_args("a"));
+        let repo = read(dir, false).unwrap().unwrap();
+        assert_eq!(repo.changes[0].status, Status::Untracked);
+        assert_eq!(fs::read_to_string(dir.join("a")).unwrap(), "two\n");
+    }
+
+    #[test]
+    fn unstage_works_before_the_first_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        run(dir, &["init", "-q"]);
+        fs::write(dir.join("a"), "x\n").unwrap();
+        run(dir, &["add", "a"]);
+        assert!(!has_head(dir));
+        run_args(dir, unstage_args("a", has_head(dir)));
+        let repo = read(dir, false).unwrap().unwrap();
+        assert_eq!(repo.changes[0].status, Status::Untracked);
+        assert_eq!(fs::read_to_string(dir.join("a")).unwrap(), "x\n");
+        run(dir, &["commit", "-qm", "first", "--allow-empty"]);
+        assert!(has_head(dir));
+    }
+
+    #[test]
+    fn in_head_is_true_only_for_committed_files() {
+        let root = tempfile::tempdir().unwrap();
+        run(root.path(), &["init", "-q"]);
+        fs::write(root.path().join("a"), "x\n").unwrap();
+        run(root.path(), &["add", "a"]);
+        assert!(!in_head(root.path(), "a"));
+        run(root.path(), &["commit", "-qm", "first"]);
+        assert!(in_head(root.path(), "a"));
+        assert!(!in_head(root.path(), "b"));
+    }
+
+    #[test]
+    fn in_head_reads_paths_from_a_project_inside_a_bigger_repo() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("sub");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("a"), "x\n").unwrap();
+        run(root.path(), &["init", "-q"]);
+        run(root.path(), &["add", "."]);
+        run(root.path(), &["commit", "-qm", "first"]);
+        assert!(in_head(&project, "a"));
+        assert!(!in_head(&project, "b"));
+    }
 
     #[test]
     fn branch_line_gives_name_upstream_and_counts() {
@@ -458,7 +721,7 @@ mod tests {
             assert_eq!(parse_branch(out), want, "{out:?}");
         }
         assert_eq!(
-            parse_status("## main\0 M a.ts\0", ""),
+            statuses("## main\0 M a.ts\0", ""),
             vec![("a.ts".to_string(), Status::Modified)]
         );
     }
@@ -467,7 +730,7 @@ mod tests {
     fn status_letters_follow_vscode() {
         let out = " M a.ts\0?? new.ts\0D  gone.ts\0 D lost.ts\0A  staged.ts\0MM both.ts\0UU x.ts\0AA y.ts\0DU z.ts\0";
         assert_eq!(
-            parse_status(out, ""),
+            statuses(out, ""),
             vec![
                 ("a.ts".to_string(), Status::Modified),
                 ("new.ts".to_string(), Status::Untracked),
@@ -491,7 +754,7 @@ mod tests {
         .to_vec();
         assert_eq!(letters, ["M", "U", "A", "D", "!"]);
         assert_eq!(
-            parse_status("?? new.ts\0", ""),
+            statuses("?? new.ts\0", ""),
             vec![("new.ts".to_string(), Status::Untracked)]
         );
     }
@@ -500,7 +763,7 @@ mod tests {
     fn paths_outside_the_project_prefix_are_dropped() {
         let out = " M fixture/src/a.ts\0 M other/b.ts\0";
         assert_eq!(
-            parse_status(out, "fixture/"),
+            statuses(out, "fixture/"),
             vec![("src/a.ts".to_string(), Status::Modified)]
         );
     }
@@ -591,6 +854,10 @@ mod tests {
 
         let repo = read(&project, true).unwrap().unwrap();
         let change = |path: &str, status, counts: Option<(u32, u32)>| Change {
+            stage: Stage {
+                staged: false,
+                unstaged: true,
+            },
             path: path.to_string(),
             status,
             added: counts.map(|c| c.0),

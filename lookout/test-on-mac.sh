@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run on the Mac: lookout/test-on-mac.sh, or lookout/test-on-mac.sh m3 (or files, m4, m5, m6, m6-budget, memory or host) for only those checks. Each run first builds the app in the Tart VM with vm-build.sh, when an app file changed since the last build.
+# Run on the Mac: lookout/test-on-mac.sh, or lookout/test-on-mac.sh m3 (or files, menus, m4, m5, m6, m6-budget, memory or host) for only those checks. Each run first builds the app in the Tart VM with vm-build.sh, when an app file changed since the last build.
 # It runs in a loop: it pauses on each FAIL until Claude writes build/continue, build/retry, build/rewind or build/verdict, and after each run it waits for Claude's verdict in build/verdict (rerun or done).
 # The verdict stop, or Ctrl-C, ends it with Lookout and its windows left open; starting it again goes on from the step it was on, saved in build/progress.
 # lookout/test-on-mac.sh skip runs no tests: each time Claude writes build in build/verdict it quits Lookout, builds the app and opens the new build; done in build/verdict, or Ctrl-C, ends it.
@@ -1009,10 +1009,11 @@ finder_open() {
 	osascript -e "set f to (POSIX file \"$_fdir\") as alias" -e 'tell application "Finder"' -e 'set w to make new Finder window to f' -e 'set current view of w to list view' -e "set bounds of w to {$_fx, $RY, $((_fx + 500)), $((RY + 400))}" -e 'activate' -e 'end tell' >/dev/null 2>>"$RESULTS" || return 1
 	wait_until 5 "a Finder window at $_fdir in front" 'finder_in_front "$_fdir"'
 }
-# Closes every Finder window at files-finder.
+# Closes every Finder window at $1, or at files-finder.
 finder_close() {
-	osascript -e 'tell application "Finder"' -e 'repeat with i from (count Finder windows) to 1 by -1' -e 'try' -e "if POSIX path of (target of Finder window i as alias) starts with \"$FINDER_DIR/\" then close Finder window i" -e 'end try' -e 'end repeat' -e 'end tell' >/dev/null 2>>"$RESULTS"
-	wait_until 5 "the Finder window at files-finder to close" '! finder_windows | grep -qxF "$FINDER_DIR"'
+	_fc=${1:-$FINDER_DIR}
+	osascript -e 'tell application "Finder"' -e 'repeat with i from (count Finder windows) to 1 by -1' -e 'try' -e "if POSIX path of (target of Finder window i as alias) starts with \"$_fc/\" then close Finder window i" -e 'end try' -e 'end repeat' -e 'end tell' >/dev/null 2>>"$RESULTS"
+	wait_until 5 "the Finder window at $_fc to close" '! finder_windows | grep -qxF "$_fc"'
 }
 # Prints x, y, width and height of the Finder window at files-finder.
 finder_rect() {
@@ -1070,10 +1071,13 @@ pasteboard_is() {
 clash_sheet_open() {
 	[ "$(lk -e "exists sheet 1 of window \"$FW\"")" = true ]
 }
+sheet_text() {
+	lk -e 'set out to ""' -e "repeat with t in (static texts of sheet 1 of window \"$FW\")" -e 'set out to out & value of t & linefeed' -e 'end repeat' -e 'return out' | sed '/^$/d'
+}
 # Waits for the name-clash sheet, then checks that it says $1 and has its Keep Both, Stop and Replace buttons.
 clash_sheet_shows() {
 	wait_until 5 "the name-clash sheet" clash_sheet_open || return 1
-	_text=$(lk -e 'set out to ""' -e "repeat with t in (static texts of sheet 1 of window \"$FW\")" -e 'set out to out & value of t & linefeed' -e 'end repeat' -e 'return out' | sed '/^$/d')
+	_text=$(sheet_text)
 	says "sheet text" "$(printf '%s' "$_text" | paste -sd "|" -)"
 	printf '%s\n' "$_text" | grep -qxF "$1" || return 1
 	for _b in "Keep Both" Stop Replace; do
@@ -1134,6 +1138,178 @@ files_bottom_edge() {
 # Prints each item in files-test/box with its content, joined by |.
 box_state() {
 	for _f in "$FIX/files-test/box/"*; do printf '%s=%s|' "${_f##*/}" "$(cat "$_f" 2>/dev/null)"; done
+}
+MT="$FIX/menus-test"
+# lk_popup leaves out the separators, which have no title.
+MENU_FILE="Open,Open With,Show in Finder,Rename,Duplicate,Move to Trash,Cut,Copy,Paste,Copy Path,Copy Relative Path,Share,New File,New Folder"
+MENU_MARKDOWN="Open,Open With,Open Preview,Show in Finder,Rename,Duplicate,Move to Trash,Cut,Copy,Paste,Copy Path,Copy Relative Path,Share,New File,New Folder"
+MENU_FOLDER="Open,Open With,Show in Finder,Open in Terminal,New File,New Folder,Rename,Duplicate,Move to Trash,Cut,Copy,Paste,Copy Path,Copy Relative Path,Share"
+MENU_EMPTY="New File,New Folder,Paste,Show in Finder,Open in Terminal,Show Hidden Files"
+MENU_MANY="Open,Open With,Duplicate,Move to Trash,Cut,Copy,New Folder with Selection"
+CUT_GONE="Couldn't move c.txt"
+DISCARD_TEXT="This can't be undone."
+DISCARD_TRASH="This can't be undone. The file will be moved to the Trash."
+# The Changes menu with $1 as its stage items, such as "Stage Changes,Unstage Changes".
+menu_change() {
+	echo "Open Changes,Open File,Open File (HEAD),$1,Discard Changes…,Add to .gitignore,Copy Path,Copy Relative Path,Move to Trash"
+}
+make_menus_test() {
+	rm -rf "$MT"
+	mkdir -p "$MT/box" || return 1
+	for _f in a.txt b.txt c.txt d.txt e.txt box/inner.txt; do echo "$_f" >"$MT/$_f"; done
+	printf '# Menus heading\n\n![logo](logo.png)\n' >"$MT/notes.md"
+	# Lookout hands a file to a Mac app only when its bytes are binary, so this is a real 1×1 PNG.
+	printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==' | base64 -D >"$MT/logo.png"
+}
+# Closes every folder, then clicks menus-test so it alone is selected, open, and the list has focus.
+menus_test_open() {
+	menu_closed || return 1
+	lk_press "$FW" files.collapse && files_row_gone file.menus-test/notes.md || return 1
+	files_click folder.menus-test && files_row_shows file.menus-test/notes.md && files_selected_is menus-test
+}
+# The app's AXShowMenu handler returns before the menu shows, so this call doesn't wait for the menu to close.
+# With one argument it shows the menu of the element with that id in the fixture window; with $2 $3, of the AXTable at that point.
+ax_show_menu() {
+	osascript -l JavaScript - "$(app_pid)" "$FW" "$@" 2>>"$RESULTS" <<-'JXA'
+	ObjC.import('ApplicationServices');
+	function run([pid, title, want, x, y]) {
+		const get = (el, a) => { const r = Ref(); return $.AXUIElementCopyAttributeValue(el, $(a), r) === 0 ? ObjC.castRefToObject(r[0]) : null; };
+		const str = (el, a) => { const v = get(el, a); return v && v.isKindOfClass($.NSString) ? v.js : ''; };
+		const kids = (el) => { const k = get(el, 'AXChildren'); const out = []; for (let i = 0; k && i < k.count; i++) out.push(k.objectAtIndex(i)); return out; };
+		const find = (el, ok) => { if (ok(el)) return el; for (const k of kids(el)) { const f = find(k, ok); if (f) return f; } return null; };
+		let el = null;
+		if (x) {
+			const at = Ref();
+			if ($.AXUIElementCopyElementAtPosition($.AXUIElementCreateSystemWide(), Number(x), Number(y), at) !== 0) return 'nothing at the point';
+			el = ObjC.castRefToObject(at[0]);
+			const hit = str(el, 'AXRole');
+			while (el && str(el, 'AXRole') !== want) el = get(el, 'AXParent');
+			if (!el) return `not found: the point is on ${hit}`;
+		} else {
+			const ws = get($.AXUIElementCreateApplication(Number(pid)), 'AXWindows');
+			for (let i = 0; ws && i < ws.count && !el; i++) {
+				const w = ws.objectAtIndex(i);
+				if (str(w, 'AXTitle') === title) el = find(w, (e) => str(e, 'AXIdentifier') === want);
+			}
+			if (!el) return 'not found';
+		}
+		const code = $.AXUIElementPerformAction(el, $('AXShowMenu'));
+		return code === 0 ? 'shown' : `failed: ${code}`;
+	}
+	JXA
+}
+menu_closed() {
+	[ -z "$(lk_popup)" ] && return 0
+	lk -e "key code 53" >/dev/null
+	wait_until 5 "the open menu to close" '[ -z "$(lk_popup)" ]'
+}
+# Opens the menu of the Files or Changes row with id $1 through AXShowMenu, or with AXTable, of the empty part of the Files list.
+show_menu() {
+	menu_closed || return 1
+	lk_front "$FW"
+	if [ "$1" = AXTable ]; then
+		_sm=$(files_empty_point) || return 1
+		# shellcheck disable=SC2086
+		_r=$(ax_show_menu AXTable $_sm)
+	else
+		_r=$(ax_show_menu "$1")
+	fi
+	says "AXShowMenu on $1" "$_r"
+	[ "$_r" = shown ] && wait_until 5 "the menu of $1" '[ -n "$(lk_popup)" ]'
+}
+# Prints the titles of the open menu's own items, joined by commas; a submenu's items sit at another x.
+menu_titles() {
+	lk_popup | awk -F'\t' 'NR == 1 { x = $2 } $2 == x { printf "%s%s", s, $1; s = "," }'
+}
+# Opens the menu of $1, closes it again, and checks that its titles were $2.
+menu_shows() {
+	show_menu "$1" || return 1
+	_mt=$(menu_titles)
+	says "menu of $1" "${_mt:-none}"
+	menu_closed && [ "$_mt" = "$2" ]
+}
+# Opens the menu of $1 and clicks its item $2.
+menu_press() {
+	show_menu "$1" && popup_click "$2"
+}
+# Prints the centre of the app $1, or "$1 (default)", in the open Open With submenu, whose items are not at the menu's x $2.
+open_with_item() {
+	lk_popup | awk -F'\t' -v a="$1" -v x="$2" '($1 == a || $1 == a " (default)") && $2 != x && $4 > 0 && $5 > 0 { print int($2 + $4 / 2), int($3 + $5 / 2); exit }'
+}
+# Points at Open With in the open menu, then clicks the app $1 in its submenu.
+open_with_click() {
+	_ow=$(lk_popup | awk -F'\t' '$1 == "Open With" { print $2, int($2 + $4 / 2), int($3 + $5 / 2); exit }')
+	says "Open With at" "${_ow:-none}"
+	[ -n "$_ow" ] || return 1
+	_app=$1
+	# shellcheck disable=SC2086
+	set -- $_ow
+	_ox=$1
+	move_to "$2" "$3"
+	wait_until 5 "$_app in the Open With menu" '_at=$(open_with_item "$_app" "$_ox"); [ -n "$_at" ]' || { says "menu items" "$(lk_popup | cut -f1 | paste -sd , -)"; return 1; }
+	says "$_app at" "$_at"
+	# shellcheck disable=SC2086
+	click_at $_at
+}
+front_app() {
+	osascript -e 'tell application "System Events" to get name of first process whose frontmost is true' 2>>"$RESULTS"
+}
+front_app_is() {
+	_fa=$1
+	wait_until 10 "$1 in front" '[ "$(front_app)" = "$_fa" ]' && return 0
+	says "front app" "$(front_app)"
+	return 1
+}
+doc_count() {
+	osascript -e "tell application \"$1\" to count (documents whose path is \"$2\")" 2>>"$RESULTS"
+}
+doc_open() {
+	[ "$(doc_count "$1" "$2")" -ge 1 ] 2>/dev/null
+}
+pasteboard_text_is() {
+	_pt=$1
+	wait_until 5 "the pasteboard text $1" '[ "$(pbpaste)" = "$_pt" ]' && return 0
+	says "pasteboard text" "$(pbpaste | paste -sd "|" -)"
+	return 1
+}
+lk_close_wait() {
+	_cw=$1
+	lk_close "$1"
+	wait_until 5 "\"$1\" to close" '! lk_windows | grep -qxF "$_cw"'
+}
+# Closes the documents of the app $1 at the path $2 and waits until none is left.
+close_doc() {
+	_ca=$1 _cp=$2
+	osascript -e "tell application \"$1\" to close (every document whose path is \"$2\") saving no" >/dev/null 2>>"$RESULTS"
+	wait_until 5 "$1 to close $2" '[ "$(doc_count "$_ca" "$_cp")" = 0 ]'
+}
+name_field_open() {
+	wait_until 5 "the name field" 'lk_find "$FW" AXTextField files.rename | grep -q .'
+}
+name_field_escape() {
+	lk_front "$FW" && lk -e "key code 53" >/dev/null && wait_until 5 "the name field to close" '! lk_find "$FW" AXTextField files.rename | grep -q .'
+}
+# Waits for git status of the fixture's path $1 to be the porcelain line $2, or nothing when $2 is empty.
+porcelain_is() {
+	_pp=$1 _pl=$2
+	wait_until 10 "git status of $1 to be '$2'" '[ "$(git -C "$FIX" status --porcelain -- "$_pp")" = "$_pl" ]' && return 0
+	says "git status" "$(git -C "$FIX" status --porcelain | paste -sd "|" -)"
+	return 1
+}
+# Waits for the Discard sheet, then checks that it asks about $1, says $2 and has its Discard and Cancel buttons.
+discard_sheet_shows() {
+	wait_until 5 "the Discard sheet" clash_sheet_open || return 1
+	_text=$(sheet_text)
+	says "sheet text" "$(printf '%s' "$_text" | paste -sd "|" -)"
+	printf '%s\n' "$_text" | grep -qxF "Discard changes to “$1”?" && printf '%s\n' "$_text" | grep -qxF "$2" || return 1
+	for _b in Discard Cancel; do
+		[ "$(lk -e "exists button \"$_b\" of sheet 1 of window \"$FW\"")" = true ] || { says "no button" "$_b"; return 1; }
+	done
+}
+# Presses the sheet's button $1 and waits for the sheet to close.
+sheet_press() {
+	lk -e "click button \"$1\" of sheet 1 of window \"$FW\"" >/dev/null
+	wait_until 5 "the sheet to close" '! clash_sheet_open'
 }
 # While the fixture container is not running yet, Container starting… must stay; then Container started replaces it.
 starting_stays() {
@@ -1449,10 +1625,11 @@ screen_mid_x() {
 }
 clean_fixture() {
 	git -C "$FIX" checkout -q -- mount/marker
+	git -C "$FIX" checkout -q HEAD -- samples/page.html .gitignore
 	for f in m3 m4; do
 		[ -e "$FIX/.devcontainer/devcontainer-lock.json.$f" ] && mv "$FIX/.devcontainer/devcontainer-lock.json.$f" "$FIX/.devcontainer/devcontainer-lock.json"
 	done
-	rm -rf "$FIX/m3-new.ts" "$FIX/m3-ignored" "$FIX/m4-new.rs" "$FIX/m4-notes.md" "$FIX/m4-page.html" "$FIX/m10-typed.txt" "$FIX/untitled" "$FIX/untitled folder" "$FIX/m10-menu.txt" "$FIX/m10-renamed.txt" "$FIX/m10-stack.txt" "$FIX/files-test" "$FIX/a.txt" "$FIXB/CVS"
+	rm -rf "$FIX/m3-new.ts" "$FIX/m3-ignored" "$FIX/m4-new.rs" "$FIX/m4-notes.md" "$FIX/m4-page.html" "$FIX/m10-typed.txt" "$FIX/untitled" "$FIX/untitled folder" "$FIX/m10-menu.txt" "$FIX/m10-renamed.txt" "$FIX/m10-stack.txt" "$FIX/files-test" "$FIX/a.txt" "$MT" "$FIX/menus-new.txt" "$FIX/menus-ignore.txt" "$FIXB/CVS"
 	# A run stopped inside M5 or M6 left its values here; the subshell keeps them out of this run.
 	if [ -f "$HERE/build/leftover.sh" ]; then
 		(. "$HERE/build/leftover.sh" && m5_cleanup; m6_cleanup) >/dev/null 2>&1
@@ -1835,7 +2012,7 @@ m4_memory_and_idle() {
 	check "no git child process is left" '[ -z "$(git_children "$pid")" ]'
 }
 
-case "$ONLY" in m4 | m5 | m6 | m6-budget | memory | host | files) ;; *)
+case "$ONLY" in m4 | m5 | m6 | m6-budget | memory | host | files | menus) ;; *)
 	echo "== M3 Changes and Files"
 	check "Changes says No changes / Working tree matches HEAD." 'lk_press "$FW" rail.changes AXRadioButton && { wait_has "$FW" "No changes" 15 || { says "git status" "$(git -C "$FIX" status --porcelain | paste -sd "|" -)"; false; }; } && lk_has "$FW" "Working tree matches HEAD."'
 	check "Changes shows mount/marker as modified, with its added count (made from the container while Lookout was behind)" 'back_to_terminal; [ -e "$FIX/m3-new.ts" ] || devcontainer exec --workspace-folder "$FIX" sh -c "printf \"one\\ntwo\\nthree\\n\" >m3-new.ts && echo changed >>mount/marker && mkdir -p m3-ignored && printf \"*\\n\" >m3-ignored/.gitignore && echo x >m3-ignored/out.bin" >/dev/null; lk_front "$FW"; says "Changes selected" "$(lk_value "$FW" AXRadioButton rail.changes)"; lk_press "$FW" rail.changes AXRadioButton; marker_add=$(git -C "$FIX" diff --numstat -- mount/marker | cut -f1); keep marker_add; says added "+$marker_add"; change_is mount/marker modified 15 && row_has "$FW" marker "+$marker_add"'
@@ -1859,14 +2036,14 @@ case "$ONLY" in m4 | m5 | m6 | m6-budget | memory | host | files) ;; *)
 	else
 		skip "renaming the new file" "New File and its name field"
 	fi
-	if check "right-clicking a file shows Rename and Delete" 'rm -f "$FIX/m10-renamed.txt"; : >"$FIX/m10-menu.txt"; open_file_menu m10-menu.txt; items=$(lk_popup | cut -f1 | paste -sd, -); says "menu items" "${items:-none}"; [ "$items" = "Rename,Delete" ]'; then
+	if check "right-clicking a file shows the file menu" 'rm -f "$FIX/m10-renamed.txt"; : >"$FIX/m10-menu.txt"; open_file_menu m10-menu.txt; items=$(menu_titles); says "menu items" "${items:-none}"; [ "$items" = "$MENU_FILE" ]'; then
 		if check "its Rename opened the name field and Enter renamed it on disk" '{ [ -n "$(lk_popup)" ] || open_file_menu m10-menu.txt; } && popup_click Rename && wait_until 5 "the name field" "lk_find \"\$FW\" AXTextField files.rename | grep -q ." && lk_front "$FW" && lk -e "keystroke \"m10-renamed.txt\"" -e "key code 36" >/dev/null && wait_until 5 "m10-renamed.txt on disk" "[ -f \"\$FIX/m10-renamed.txt\" ] && [ ! -e \"\$FIX/m10-menu.txt\" ]" && wait_has "$FW" m10-renamed.txt 5'; then
-			check "its Delete took it off the disk and the tree, with a Moved toast" 'open_file_menu m10-renamed.txt && popup_click Delete && wait_until 5 "m10-renamed.txt to leave the disk" "[ ! -e \"\$FIX/m10-renamed.txt\" ]" && wait_has "$FW" "Moved m10-renamed.txt to the Trash" 3 && wait_until 5 "the row to go" "[ -z \"\$(lk_find \"\$FW\" AXButton files.file.m10-renamed.txt)\" ]"'
+			check "its Move to Trash took it off the disk and the tree, with a Moved toast" 'open_file_menu m10-renamed.txt && popup_click "Move to Trash" && wait_until 5 "m10-renamed.txt to leave the disk" "[ ! -e \"\$FIX/m10-renamed.txt\" ]" && wait_has "$FW" "Moved m10-renamed.txt to the Trash" 3 && wait_until 5 "the row to go" "[ -z \"\$(lk_find \"\$FW\" AXButton files.file.m10-renamed.txt)\" ]"'
 		else
-			skip "Delete" "the renamed file"
+			skip "Move to Trash" "the renamed file"
 		fi
 	else
-		skip "Rename and Delete" "the file menu"
+		skip "Rename and Move to Trash" "the file menu"
 	fi
 	check "New Folder then Escape kept untitled folder" 'if lk_find "$FW" AXTextField files.rename | grep -q .; then lk_front "$FW"; lk -e "key code 36" >/dev/null; wait_until 5 "the open name field to close" "! lk_find \"\$FW\" AXTextField files.rename | grep -q ." || { says "a name field from before stays open" "$(lk_value "$FW" AXTextField files.rename)"; false; } || return 1; fi; rm -rf "$FIX"/untitled\ folder*; wait_gone "$FW" "untitled folder" 10 || return 1; lk_press "$FW" files.newFolder && wait_until 5 "the name field" "lk_find \"\$FW\" AXTextField files.rename | grep -q ." && lk_front "$FW" && lk -e "key code 53" >/dev/null && { wait_until 5 "the name field to close" "! lk_find \"\$FW\" AXTextField files.rename | grep -q ." || { says "name field still open after Escape" "$(lk_value "$FW" AXTextField files.rename)"; false; }; } && { says "on disk" "$(ls -d "$FIX"/untitled* 2>/dev/null | xargs -I{} basename {} | paste -sd , -)"; says "folder cell" "$(lk_label "$FW" AXButton "files.folder.untitled folder")"; [ -d "$FIX/untitled folder" ]; } && wait_until 5 "the untitled folder cell" "lk_find \"\$FW\" AXButton \"files.folder.untitled folder\" | grep -q ."'
 	check "Collapse Folders closed every open folder" '{ [ -n "$(lk_find "$FW" AXButton files.file..devcontainer/devcontainer.json)" ] || lk_press "$FW" files.folder..devcontainer; } && wait_until 5 "devcontainer.json" "lk_find \"\$FW\" AXButton files.file..devcontainer/devcontainer.json | grep -q ." && lk_press "$FW" files.collapse && wait_until 5 "the folders to close" "[ -z \"\$(lk_find \"\$FW\" AXButton files.file..devcontainer/devcontainer.json)\" ]" && [ -z "$(lk_find "$FW" AXButton files.file.m3-ignored/out.bin)" ]'
@@ -1880,7 +2057,7 @@ case "$ONLY" in m4 | m5 | m6 | m6-budget | memory | host | files) ;; *)
 	;;
 esac
 
-case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host) ;; *)
+case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host | menus) ;; *)
 	echo "== Files drag and keys"
 	if check "files-test is made and shows in Files" 'lk_press "$FW" rail.files AXRadioButton && make_files_test && files_row_shows folder.files-test 15'; then
 		check "↓ with nothing selected selects the first row" 'files_none && first=$(files_rows | head -1) && says "first row" "$first" && lk -e "key code 125" >/dev/null && files_selected_is "$first"'
@@ -2067,7 +2244,102 @@ case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host) ;; *)
 	;;
 esac
 
-case "$ONLY" in m3 | m5 | m6 | m6-budget | host | files) ;; *)
+case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host | files) ;; *)
+	echo "== Right-click menus"
+	if check "menus-test is made and shows open in Files" 'lk_press "$FW" rail.files AXRadioButton && make_menus_test && files_row_shows folder.menus-test 15 && menus_test_open'; then
+		check "a file's menu shows the file items" 'menu_shows files.file.menus-test/a.txt "$MENU_FILE"'
+		check "a Markdown file's menu also shows Open Preview" 'menu_shows files.file.menus-test/notes.md "$MENU_MARKDOWN"'
+		check "a folder's menu shows the folder items" 'menu_shows files.folder.menus-test/box "$MENU_FOLDER"'
+		check "the empty part of the list shows its own menu" 'menu_shows AXTable "$MENU_EMPTY"'
+		check "a.txt and b.txt selected show the many-items menu" 'menus_test_open && files_down_to menus-test/a.txt && lk -e "key code 125 using shift down" >/dev/null && files_selected_is "menus-test/a.txt menus-test/b.txt" && menu_shows files.file.menus-test/a.txt "$MENU_MANY"'
+		check "Copy Path put the full path of a.txt on the pasteboard" 'menus_test_open && files_down_to menus-test/a.txt && printf x | pbcopy && menu_press files.file.menus-test/a.txt "Copy Path" && pasteboard_text_is "$MT/a.txt"'
+		check "Copy Relative Path put menus-test/a.txt on the pasteboard" 'printf x | pbcopy && menu_press files.file.menus-test/a.txt "Copy Relative Path" && pasteboard_text_is menus-test/a.txt'
+		if check "Show in Finder brought Finder to the front at menus-test with a.txt selected" 'finder_close "$MT" && menu_press files.file.menus-test/a.txt "Show in Finder" && wait_until 10 "Finder in front at menus-test" "finder_in_front \"\$MT\"" && wait_until 5 "a.txt selected in Finder" "[ \"\$(finder_selection)\" = \"\$MT/a.txt\" ]" || { says "Finder selection" "$(finder_selection | paste -sd "|" -)"; false; }'; then
+			check "the menus-test Finder window closed" 'finder_close "$MT" && lk_front "$FW"'
+		else
+			skip "closing the menus-test Finder window" "Show in Finder"
+		fi
+		if check "Open With, TextEdit opened a.txt in TextEdit, in front" 'show_menu files.file.menus-test/a.txt && open_with_click TextEdit && front_app_is TextEdit && wait_until 5 "a.txt open in TextEdit" "doc_open TextEdit \"\$MT/a.txt\""'; then
+			check "TextEdit closed a.txt" 'close_doc TextEdit "$MT/a.txt" && lk_front "$FW"'
+		else
+			skip "closing a.txt in TextEdit" "Open With, TextEdit"
+		fi
+		if check "clicking logo.png opened it in Preview, in front" 'files_click file.menus-test/logo.png && front_app_is Preview && wait_until 5 "logo.png open in Preview" "doc_open Preview \"\$MT/logo.png\""'; then
+			check "Preview closed logo.png" 'close_doc Preview "$MT/logo.png" && lk_front "$FW"'
+		else
+			skip "closing logo.png in Preview" "logo.png open in Preview"
+		fi
+		if check "Open Preview on notes.md opened notes.md — Preview" '{ lk_windows | grep -qxF "notes.md — Preview" || menu_press files.file.menus-test/notes.md "Open Preview"; } && lk_wait "notes.md — Preview" 10'; then
+			check "the preview shows the heading and [image: logo]" 'text=$(lk_value "notes.md — Preview" AXTextArea file.preview); says "preview text" "$text"; case $text in *"Menus heading"*"[image: logo]"*) ;; *) false ;; esac'
+			check "the preview window closed" 'lk_close_wait "notes.md — Preview"'
+		else
+			skip "the preview text and closing it" "notes.md — Preview"
+		fi
+		if check "Duplicate made a copy.txt next to a.txt" 'rm -f "$MT/a copy.txt" && menu_press files.file.menus-test/a.txt Duplicate && wait_until 5 "a copy.txt on disk" "[ -f \"\$MT/a copy.txt\" ]" && files_row_shows "file.menus-test/a copy.txt"'; then
+			check "Move to Trash took a copy.txt off the disk" 'menu_press "files.file.menus-test/a copy.txt" "Move to Trash" && wait_until 5 "a copy.txt to leave the disk" "[ ! -e \"\$MT/a copy.txt\" ]"'
+		else
+			skip "Move to Trash on a copy.txt" "Duplicate making a copy.txt"
+		fi
+		check "New File on a.txt made untitled in menus-test and opened its name field" 'rm -f "$MT/untitled" && menu_press files.file.menus-test/a.txt "New File" && wait_until 5 "untitled on disk" "[ -f \"\$MT/untitled\" ]" && name_field_open && name_field_escape'
+		check "New Folder on box made untitled folder in box and opened its name field" 'rm -rf "$MT/box/untitled folder" && menu_press files.folder.menus-test/box "New Folder" && wait_until 5 "untitled folder in box" "[ -d \"\$MT/box/untitled folder\" ]" && name_field_open && name_field_escape'
+		check "Cut on a.txt, then Paste on box, moved a.txt into box" '{ [ ! -e "$MT/box/a.txt" ] || mv "$MT/box/a.txt" "$MT/a.txt"; } && files_row_shows file.menus-test/a.txt && menu_press files.file.menus-test/a.txt Cut && pasteboard_is "$MT/a.txt" && menu_press files.folder.menus-test/box Paste && wait_until 5 "a.txt to move into box" "[ -f \"\$MT/box/a.txt\" ] && [ ! -e \"\$MT/a.txt\" ]"'
+		if check "Cut with b.txt and c.txt selected put both on the pasteboard" 'rm -f "$MT/box/b.txt"; for f in b.txt c.txt; do [ -e "$MT/$f" ] || echo "$f" >"$MT/$f"; done; menus_test_open && files_down_to menus-test/b.txt && lk -e "key code 125 using shift down" >/dev/null && files_selected_is "menus-test/b.txt menus-test/c.txt" && menu_press files.file.menus-test/b.txt Cut && pasteboard_is "$MT/b.txt|$MT/c.txt"'; then
+			check "with c.txt deleted after Cut, Paste on box named it in a toast and still moved b.txt" 'rm -f "$MT/c.txt" && menu_press files.folder.menus-test/box Paste && wait_has "$FW" "$CUT_GONE" 5 && wait_has "$FW" "It was renamed or deleted after Cut." 5 && wait_until 5 "b.txt to move into box" "[ -f \"\$MT/box/b.txt\" ] && [ ! -e \"\$MT/b.txt\" ]"'
+		else
+			skip "Paste after c.txt was deleted" "b.txt and c.txt cut"
+		fi
+		if check "New Folder with Selection put d.txt and e.txt in New Folder With Items and opened its name field" 'rm -rf "$MT/New Folder With Items"; for f in d.txt e.txt; do [ -e "$MT/$f" ] || echo "$f" >"$MT/$f"; done; menus_test_open && files_down_to menus-test/d.txt && lk -e "key code 125 using shift down" >/dev/null && files_selected_is "menus-test/d.txt menus-test/e.txt" && menu_press files.file.menus-test/d.txt "New Folder with Selection" && wait_until 5 "d.txt and e.txt in New Folder With Items" "[ -f \"\$MT/New Folder With Items/d.txt\" ] && [ -f \"\$MT/New Folder With Items/e.txt\" ] && [ ! -e \"\$MT/d.txt\" ] && [ ! -e \"\$MT/e.txt\" ]" && name_field_open'; then
+			if check "Escape kept New Folder With Items, and the Edit menu says Undo New Folder with Selection" 'name_field_escape && [ -d "$MT/New Folder With Items" ] && undo_item_is "Undo New Folder with Selection"'; then
+				check "⌘Z put d.txt and e.txt back and removed New Folder With Items" 'lk_front "$FW" && lk -e "keystroke \"z\" using command down" >/dev/null && wait_until 5 "d.txt and e.txt back and the folder gone" "[ -f \"\$MT/d.txt\" ] && [ -f \"\$MT/e.txt\" ] && [ ! -e \"\$MT/New Folder With Items\" ]"'
+			else
+				skip "⌘Z on New Folder with Selection" "Undo New Folder with Selection in the Edit menu"
+			fi
+		else
+			skip "the name and undo of New Folder with Selection" "New Folder With Items made"
+		fi
+		check "menus-test is deleted and leaves Files" 'menu_closed && rm -rf "$MT" && files_row_gone folder.menus-test 15'
+	else
+		skip "the right-click menus in Files" "menus-test made and shown open in Files"
+	fi
+	if check "Changes shows samples/page.html as modified, with +1" 'lk_press "$FW" rail.changes AXRadioButton && git -C "$FIX" checkout -q HEAD -- samples/page.html && echo "<!-- menus 1 -->" >>"$FIX/samples/page.html" && change_is samples/page.html modified 15 && wait_row "$FW" page.html +1 10'; then
+		check "its menu shows the change items with Stage Changes" 'menu_shows changes.file.samples/page.html "$(menu_change "Stage Changes")"'
+		check "Open File (HEAD) opened page.html — HEAD" '{ lk_windows | grep -qxF "page.html — HEAD" || menu_press changes.file.samples/page.html "Open File (HEAD)"; } && lk_wait "page.html — HEAD" 10 && lk_close_wait "page.html — HEAD"'
+		if check "Stage Changes staged page.html" '{ git -C "$FIX" diff --quiet -- samples/page.html || menu_press changes.file.samples/page.html "Stage Changes"; } && porcelain_is samples/page.html "M  samples/page.html"'; then
+			if check "with one more line unstaged, the menu shows Stage Changes and Unstage Changes" '{ grep -qxF "<!-- menus 2 -->" "$FIX/samples/page.html" || echo "<!-- menus 2 -->" >>"$FIX/samples/page.html"; } && porcelain_is samples/page.html "MM samples/page.html" && wait_row "$FW" page.html +2 10 && menu_shows changes.file.samples/page.html "$(menu_change "Stage Changes,Unstage Changes")"'; then
+				check "Unstage Changes unstaged page.html" 'menu_press changes.file.samples/page.html "Unstage Changes" && porcelain_is samples/page.html " M samples/page.html"'
+			else
+				skip "Unstage Changes" "page.html with staged and unstaged changes"
+			fi
+		else
+			skip "the staged and unstaged menu and Unstage Changes" "page.html staged"
+		fi
+		if check "with staged and unstaged changes, Discard Changes… asks on a sheet" 'git -C "$FIX" add samples/page.html && { grep -qxF "<!-- menus 3 -->" "$FIX/samples/page.html" || echo "<!-- menus 3 -->" >>"$FIX/samples/page.html"; } && porcelain_is samples/page.html "MM samples/page.html" && { clash_sheet_open || menu_press changes.file.samples/page.html "Discard Changes…"; } && discard_sheet_shows page.html "$DISCARD_TEXT"'; then
+			check "its Discard button put page.html back to HEAD, staged and unstaged" 'sheet_press Discard && porcelain_is samples/page.html "" && git -C "$FIX" diff --quiet HEAD -- samples/page.html'
+		else
+			skip "the Discard button on page.html" "the Discard sheet for page.html"
+		fi
+	else
+		skip "the right-click menu on page.html" "page.html modified in Changes"
+	fi
+	if check "Changes shows menus-new.txt as untracked" 'echo new >"$FIX/menus-new.txt" && change_is menus-new.txt untracked 15'; then
+		if check "Discard Changes… on menus-new.txt says it will be moved to the Trash" '{ clash_sheet_open || menu_press changes.file.menus-new.txt "Discard Changes…"; } && discard_sheet_shows menus-new.txt "$DISCARD_TRASH"'; then
+			check "its Discard button took menus-new.txt off the disk and out of git status" 'sheet_press Discard && wait_until 5 "menus-new.txt to leave the disk" "[ ! -e \"\$FIX/menus-new.txt\" ]" && porcelain_is menus-new.txt ""'
+		else
+			skip "the Discard button on menus-new.txt" "the Discard sheet for menus-new.txt"
+		fi
+	else
+		skip "Discard Changes… on an untracked file" "menus-new.txt untracked in Changes"
+	fi
+	if check "Changes shows menus-ignore.txt as untracked" 'git -C "$FIX" checkout -q HEAD -- .gitignore && echo ignore >"$FIX/menus-ignore.txt" && change_is menus-ignore.txt untracked 15'; then
+		check "Add to .gitignore added /menus-ignore.txt, so git no longer lists the file" '{ grep -qxF /menus-ignore.txt "$FIX/.gitignore" || menu_press changes.file.menus-ignore.txt "Add to .gitignore"; } && porcelain_is menus-ignore.txt "" && porcelain_is .gitignore " M .gitignore" && last=$(tail -n 1 "$FIX/.gitignore") && says ".gitignore last line" "$last" && [ "$last" = /menus-ignore.txt ]'
+	else
+		skip "Add to .gitignore" "menus-ignore.txt untracked in Changes"
+	fi
+	check "the menus changes are undone and Changes says No changes" 'menu_closed && git -C "$FIX" checkout -q HEAD -- .gitignore samples/page.html && rm -f "$FIX/menus-new.txt" "$FIX/menus-ignore.txt" && wait_has "$FW" "No changes" 15'
+	;;
+esac
+
+case "$ONLY" in m3 | m5 | m6 | m6-budget | host | files | menus) ;; *)
 	echo "== M4 File and diff windows"
 	check "the M4 test changes are made" '[ -e "$FIX/m4-new.rs" ] || devcontainer exec --workspace-folder "$FIX" sh -c "printf \"fn main() {\n    // hi\n    let n = 3;\n}\n\" >m4-new.rs && echo changed >>mount/marker" >/dev/null; [ -e "$FIX/.devcontainer/devcontainer-lock.json.m4" ] || mv "$FIX/.devcontainer/devcontainer-lock.json" "$FIX/.devcontainer/devcontainer-lock.json.m4"; [ -e "$FIX/m4-new.rs" ] && [ -e "$FIX/.devcontainer/devcontainer-lock.json.m4" ]'
 	MW="marker — fixture"
@@ -2272,7 +2544,7 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ] || [ "$ONLY" = 
 		check "the hostping Terminal window closed" 'wait_until 15 "the hostping Terminal window to close" "term_closed \"\$HP\""'
 		FIX_UP=false
 		if check "Start showed Container starting…" ': >"$FIX/m10-stack.txt"; lk_press "$FW" rail.files AXRadioButton; { lk_has "$FW" "Container starting…" || [ "$(container_status "$FW")" = running ] || lk_press "$FW" Start; } && wait_has "$FW" "Container starting…" 10'; then
-			check "a Delete toast stacked below it" 'open_file_menu m10-stack.txt && popup_click Delete && wait_has "$FW" "Moved m10-stack.txt to the Trash" 5 && all=$(lk_find "$FW" AXGroup toast | sort -n -k2); moved=$(lk_find "$FW" AXGroup "Moved m10-stack.txt to the Trash"); says "toast centers, top to bottom; the Moved toast" "$(echo $all), $moved"; [ "$(echo "$all" | wc -l)" -ge 2 ] && [ "$(echo "$all" | tail -1)" = "$moved" ]'
+			check "a Move to Trash toast stacked below it" 'open_file_menu m10-stack.txt && popup_click "Move to Trash" && wait_has "$FW" "Moved m10-stack.txt to the Trash" 5 && all=$(lk_find "$FW" AXGroup toast | sort -n -k2); moved=$(lk_find "$FW" AXGroup "Moved m10-stack.txt to the Trash"); says "toast centers, top to bottom; the Moved toast" "$(echo $all), $moved"; [ "$(echo "$all" | wc -l)" -ge 2 ] && [ "$(echo "$all" | tail -1)" = "$moved" ]'
 			# A retry finds the container running, so it stops and starts it again to see the toasts.
 			check "Container starting… stayed until the container ran, then Container started replaced it" '{ [ "$(container_status "$FW")" != running ] || { lk_press "$FW" Stop && wait_until 25 "stopped" "[ \"\$(container_status \"\$FW\")\" = stopped ]" && lk_press "$FW" Start && wait_has "$FW" "Container starting…" 10; }; } && starting_stays' 360
 		else
