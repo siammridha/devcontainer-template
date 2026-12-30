@@ -362,12 +362,18 @@ impl ProjectWindow {
         board.writeObjects(&NSArray::from_slice(&objects));
     }
 
-    pub(super) fn paste_files(&self, copy: bool) {
+    /// The selected folder, the selected file's folder, or the top folder ("").
+    pub(super) fn selected_dir(&self) -> String {
         let ivars = self.ivars();
-        let root = &ivars.project.path;
-        let selected = ivars.selected_path.borrow().clone();
-        let is_folder = selected.as_ref().is_some_and(|p| root.join(p).is_dir());
-        let into = root.join(tree::new_item_dir(selected.as_deref(), is_folder));
+        let selected = ivars.selected_path.borrow();
+        let is_folder = selected
+            .as_ref()
+            .is_some_and(|p| ivars.project.path.join(p).is_dir());
+        tree::new_item_dir(selected.as_deref(), is_folder).to_string()
+    }
+
+    pub(super) fn paste_files(&self, copy: bool, dir: &str) {
+        let into = self.ivars().project.path.join(dir);
         let items = pasted_files()
             .into_iter()
             .map(|src| (src, into.clone()))

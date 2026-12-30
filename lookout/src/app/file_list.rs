@@ -38,6 +38,7 @@ use lookout::file_nav::Key;
 use lookout::file_ops;
 use lookout::git::{self, Status};
 use lookout::icons::Icon;
+use lookout::menus::{Entry, Item};
 use lookout::tree::{self, FileRow, Kind};
 
 use super::file_actions::file_urls;
@@ -110,8 +111,8 @@ pub struct CellIvars {
     selected: bool,
     label: String,
     renaming: bool,
-    /// The tree's path for its Rename and Delete menu; none in the Changes list.
-    menu_path: Option<String>,
+    /// Off for Changes rows and for the row being renamed.
+    menu: bool,
 }
 
 define_class!(
@@ -205,9 +206,15 @@ define_class!(
             press_row(self, self.mtm());
         }
 
-        #[unsafe(method_id(menuForEvent:))]
-        fn menu_for_event(&self, _event: &NSEvent) -> Option<Retained<NSMenu>> {
-            self.menu()
+        // The table's menu selects the clicked row, and the reload must not pop the menu from a removed cell.
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            match self.files_table() {
+                Some(table) => table.rightMouseDown(event),
+                None => {
+                    let _: () = unsafe { msg_send![super(self), rightMouseDown: event] };
+                }
+            }
         }
 
         // The menu tracks until it closes, so the accessibility call must return first.
@@ -216,48 +223,58 @@ define_class!(
             let _: () = unsafe {
                 msg_send![self, performSelector: sel!(lookoutMenu), withObject: None::<&AnyObject>, afterDelay: 0.0f64]
             };
-            self.ivars().menu_path.is_some()
+            self.ivars().menu
         }
 
         #[unsafe(method(lookoutMenu))]
         fn lookout_menu(&self) {
-            if let Some(menu) = self.menu() {
-                let below = NSPoint::new(0.0, self.bounds().size.height);
-                menu.popUpMenuPositioningItem_atLocation_inView(None, below, Some(self));
+            if let Some(table) = self.files_table() {
+                table.show_menu(table.rowForView(self));
             }
         }
     }
 );
 
 impl FileCell {
-    /// Rename and Delete, sent to the table's target with the path as the item's object.
-    fn menu(&self) -> Option<Retained<NSMenu>> {
-        let path = self.ivars().menu_path.as_deref()?;
-        let table = self.enclosingScrollView()?.documentView()?;
-        let target = table.downcast::<NSTableView>().ok()?.target()?;
-        let mtm = self.mtm();
-        let menu = NSMenu::new(mtm);
-        let file = NSString::from_str(path);
-        for (title, action, key) in [
-            ("Rename", sel!(renameFile:), ""),
-            ("Delete", sel!(trashFile:), "\u{8}"),
-        ] {
-            let item = unsafe {
-                NSMenuItem::initWithTitle_action_keyEquivalent(
-                    NSMenuItem::alloc(mtm),
-                    &NSString::from_str(title),
-                    Some(action),
-                    &NSString::from_str(key),
-                )
-            };
-            unsafe {
-                item.setTarget(Some(&target));
-                item.setRepresentedObject(Some(&file));
-            }
-            menu.addItem(&item);
+    fn files_table(&self) -> Option<Retained<FilesTable>> {
+        if !self.ivars().menu {
+            return None;
         }
-        Some(menu)
+        self.enclosingScrollView()?
+            .documentView()?
+            .downcast::<FilesTable>()
+            .ok()
     }
+}
+
+/// Each item sends `menuItem:` to `target`, with its `Item` as the tag.
+pub fn build_menu(
+    entries: &[Entry],
+    target: &AnyObject,
+    mtm: MainThreadMarker,
+) -> Retained<NSMenu> {
+    let menu = NSMenu::new(mtm);
+    // Autoenabling asks the target's validateMenuItem:, which would turn greyed items back on.
+    menu.setAutoenablesItems(false);
+    for entry in entries {
+        if entry.item == Item::Separator {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            continue;
+        }
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(entry.item.title()),
+                Some(sel!(menuItem:)),
+                ns_string!(""),
+            )
+        };
+        unsafe { item.setTarget(Some(target)) };
+        item.setTag(entry.item as isize);
+        item.setEnabled(entry.enabled);
+        menu.addItem(&item);
+    }
+    menu
 }
 
 fn struck(value: &str, font: &NSFont, color: &NSColor) -> Retained<NSAttributedString> {
@@ -309,7 +326,7 @@ pub fn cell(
         selected,
         label,
         renaming: rename.is_some(),
-        menu_path: (!flat && rename.is_none()).then(|| path.clone()),
+        menu: !flat && rename.is_none(),
     });
     let view: Retained<FileCell> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
     view.setAccessibilityIdentifier(Some(&NSString::from_str(&id)));
@@ -488,6 +505,7 @@ pub struct ListIvars {
     springing: Cell<bool>,
     pending_spring: RefCell<Option<String>>,
     pending_box: RefCell<Option<(Vec<String>, bool)>>,
+    pending_menu: RefCell<Option<FileRow>>,
 }
 
 pub struct PendingDrop {
@@ -1001,6 +1019,14 @@ impl FileList {
         self.ivars().pending_box.take()
     }
 
+    pub fn set_menu_row(&self, row: Option<FileRow>) {
+        self.ivars().pending_menu.replace(row);
+    }
+
+    pub fn take_menu_row(&self) -> Option<FileRow> {
+        self.ivars().pending_menu.take()
+    }
+
     pub fn closed_folder_at(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> Option<String> {
         let index = self.row_under(info)?;
         let rows = self.ivars().rows.borrow();
@@ -1356,6 +1382,7 @@ pub fn table(
         springing: Cell::new(false),
         pending_spring: RefCell::new(None),
         pending_box: RefCell::new(None),
+        pending_menu: RefCell::new(None),
     });
     let list: Retained<FileList> = unsafe { msg_send![super(list), init] };
     if flat {

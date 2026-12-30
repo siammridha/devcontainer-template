@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use objc2::rc::{Retained, Weak};
@@ -8,14 +9,16 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityRadioButtonRole, NSBackingStoreType, NSButton, NSControl,
-    NSControlSize, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel, NSFont, NSFontWeightBold,
-    NSFontWeightSemibold, NSGlassEffectView, NSImageScaling, NSImageView, NSLayoutYAxisAnchor,
-    NSMenuItem, NSNormalWindowLevel, NSPasteboard, NSPasteboardTypeString, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSScreen, NSTableView, NSTextField, NSTitlebarSeparatorStyle, NSView,
-    NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSControlSize, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel,
+    NSFont, NSFontWeightBold, NSFontWeightSemibold, NSGlassEffectView, NSImageScaling, NSImageView,
+    NSLayoutYAxisAnchor, NSMenu, NSMenuItem, NSNormalWindowLevel, NSPasteboard,
+    NSPasteboardTypeString, NSProgressIndicator, NSProgressIndicatorStyle, NSScreen, NSTableView,
+    NSTextField, NSTitlebarSeparatorStyle, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_foundation::{
-    NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL, NSUndoManager,
+    NSArray, NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL,
+    NSUndoManager,
 };
 
 use lookout::arrange::{self, Frame};
@@ -25,6 +28,7 @@ use lookout::container::{
     listening_cmd, parse_containers, parse_listening, parse_state, port_free, start_kiri_cmd,
     start_stopped, state_cmd, stop_cmd, up,
 };
+use lookout::file_nav::{self, Key};
 use lookout::file_ops::{self, Done, Step, Transfer, Verb};
 use lookout::git::{self, Repo};
 use lookout::history;
@@ -33,12 +37,13 @@ use lookout::lists::{
     Body, Ports, Row, State as RowState, is_claude, open_command, port_counts, ports_body,
     shown_command, terminal_body,
 };
+use lookout::menus::{self, Ctx, Entry, Item as MenuItem, Place};
 use lookout::projects::Project;
 use lookout::refresh::Throttle;
 use lookout::sessions::{self, Session, Sessions, next_shell_name};
 use lookout::tasks::{self, Task};
 use lookout::toolbar::Item;
-use lookout::tree::{self, Kind as TreeKind, change_rows, tree_rows};
+use lookout::tree::{self, FileRow, Kind as TreeKind, change_rows, tree_rows};
 
 use super::disk::MacDisk;
 use super::file_actions::{self, UndoStep};
@@ -69,6 +74,22 @@ const ERROR_LINES: usize = 5;
 const TASKS_FILE: &str = ".devcontainer/tasks.toml";
 const TERMINAL_NOTE: &str = "Tasks and terminals keep running in the background. Open one to see it in a terminal window. Closing the window keeps it running.";
 const PORTS_NOTE: &str = "When another open project already uses the same port, Lookout maps this one to the next free port on your Mac.";
+
+// Right-click items not listed here show greyed until their own tasks route them.
+const ROUTED: [MenuItem; 12] = [
+    MenuItem::Open,
+    MenuItem::ShowInFinder,
+    MenuItem::Rename,
+    MenuItem::Duplicate,
+    MenuItem::MoveToTrash,
+    MenuItem::Copy,
+    MenuItem::Paste,
+    MenuItem::CopyPath,
+    MenuItem::CopyRelativePath,
+    MenuItem::NewFile,
+    MenuItem::NewFolder,
+    MenuItem::ShowHiddenFiles,
+];
 
 const VIEWS: [(&str, &str, &str); 4] = [
     ("Files", "folder", "rail.files"),
@@ -164,6 +185,9 @@ pub struct Ivars {
     pub(super) undo: Retained<NSUndoManager>,
     pub(super) transfer: RefCell<Option<Transfer>>,
     pub(super) drop_folder: RefCell<Option<DropFolder>>,
+    /// The paths the open right-click menu acts on, and the kind of menu it is.
+    menu_targets: RefCell<Vec<String>>,
+    menu_place: Cell<Place>,
 }
 
 define_class!(
@@ -242,11 +266,7 @@ define_class!(
             let Some(url) = sender.map(|s| port_url(s.tag())) else {
                 return;
             };
-            let board = NSPasteboard::generalPasteboard();
-            board.clearContents();
-            let copied =
-                board.setString_forType(&NSString::from_str(&url), unsafe { NSPasteboardTypeString });
-            if copied {
+            if copy_string(&url) {
                 self.toast(Tone::Ok, "Copied", &url);
             } else {
                 self.toast(Tone::Error, "Couldn't copy", &format!("The URL is {url}"));
@@ -384,12 +404,12 @@ define_class!(
 
         #[unsafe(method(newFile:))]
         fn new_file(&self, _sender: Option<&AnyObject>) {
-            self.new_item(false);
+            self.new_item(false, None);
         }
 
         #[unsafe(method(newFolder:))]
         fn new_folder(&self, _sender: Option<&AnyObject>) {
-            self.new_item(true);
+            self.new_item(true, None);
         }
 
         #[unsafe(method(collapseFolders:))]
@@ -477,12 +497,12 @@ define_class!(
 
         #[unsafe(method(paste:))]
         fn paste_rows(&self, _sender: Option<&AnyObject>) {
-            self.paste_files(true);
+            self.paste_files(true, &self.selected_dir());
         }
 
         #[unsafe(method(moveItemHere:))]
         fn move_item_here(&self, _sender: Option<&AnyObject>) {
-            self.paste_files(false);
+            self.paste_files(false, &self.selected_dir());
         }
 
         #[unsafe(method(duplicate:))]
@@ -490,23 +510,14 @@ define_class!(
             self.duplicate_files();
         }
 
-        #[unsafe(method(renameFile:))]
-        fn rename_file(&self, sender: &NSMenuItem) {
-            if let Some(path) = menu_path(sender) {
-                self.ivars().to_rename.replace(Some(path));
-                self.show_selected_view();
-            }
+        #[unsafe(method_id(filesMenu:))]
+        fn files_menu_for(&self, list: &FileList) -> Retained<NSMenu> {
+            self.files_menu(list.take_menu_row())
         }
 
-        #[unsafe(method(trashFile:))]
-        fn trash_file(&self, sender: &NSMenuItem) {
-            let Some(path) = menu_path(sender) else { return };
-            let selection = self.ivars().selection.borrow().clone();
-            if selection.len() > 1 && selection.contains(&path) {
-                self.trash_items(&tree::outermost(&selection));
-            } else {
-                self.trash_items(&[path]);
-            }
+        #[unsafe(method(menuItem:))]
+        fn menu_item(&self, sender: &NSMenuItem) {
+            self.menu_item_chosen(sender.tag());
         }
 
         #[unsafe(method(trashSelected:))]
@@ -795,6 +806,8 @@ impl ProjectWindow {
             undo: NSUndoManager::new(mtm),
             transfer: RefCell::new(None),
             drop_folder: RefCell::new(None),
+            menu_targets: RefCell::new(Vec::new()),
+            menu_place: Cell::new(Place::Empty),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         let ivars = this.ivars();
@@ -1679,8 +1692,8 @@ impl ProjectWindow {
         }
     }
 
-    /// Makes "untitled" or "untitled folder" in the selected folder, then opens its name field.
-    fn new_item(&self, folder: bool) {
+    /// Makes "untitled" or "untitled folder" in `dir` (`None`: the selected folder), then opens its name field.
+    fn new_item(&self, folder: bool, dir: Option<&str>) {
         let ivars = self.ivars();
         // Rows wait while a name field is open, so the new row would never get its own field.
         self.end_rename();
@@ -1688,9 +1701,7 @@ impl ProjectWindow {
             return;
         }
         let root = &ivars.project.path;
-        let selected = ivars.selected_path.borrow().clone();
-        let is_folder = selected.as_ref().is_some_and(|p| root.join(p).is_dir());
-        let dir = tree::new_item_dir(selected.as_deref(), is_folder).to_string();
+        let dir = dir.map_or_else(|| self.selected_dir(), str::to_string);
         let base = if folder {
             "untitled folder"
         } else {
@@ -1837,6 +1848,140 @@ impl ProjectWindow {
         self.show_selected_view();
         self.quick_look_follow();
         self.read_git();
+    }
+
+    /// The paths the open right-click menu acts on.
+    pub(super) fn menu_targets(&self) -> Vec<String> {
+        self.ivars().menu_targets.borrow().clone()
+    }
+
+    /// A right-click on a row outside a selection of several selects that row alone first.
+    fn files_menu(&self, row: Option<FileRow>) -> Retained<NSMenu> {
+        let ivars = self.ivars();
+        self.end_rename();
+        let selection = ivars.selection.borrow().clone();
+        let (place, targets) = match row {
+            None => (Place::Empty, Vec::new()),
+            Some(row) if selection.len() > 1 && selection.contains(&row.path) => {
+                (Place::Many, selection)
+            }
+            Some(row) => {
+                self.select_one(Some(row.path.clone()));
+                self.show_selected_view();
+                self.quick_look_follow();
+                let place = match row.kind {
+                    TreeKind::Folder { .. } => Place::Folder,
+                    TreeKind::File { .. } => Place::File,
+                };
+                (place, vec![row.path])
+            }
+        };
+        let root = &ivars.project.path;
+        let ctx = Ctx {
+            place,
+            text: matches!(place, Place::File | Place::Many)
+                && targets.iter().all(|p| is_text(&root.join(p))),
+            markdown: place == Place::File && targets.iter().all(|p| is_markdown(p)),
+            can_paste: file_actions::can_paste_files(),
+            same_folder: place == Place::Many
+                && targets
+                    .iter()
+                    .all(|p| file_nav::parent(p) == file_nav::parent(&targets[0])),
+            hidden_shown: super::show_hidden(),
+            change: None,
+        };
+        let entries: Vec<Entry> = menus::items(&ctx)
+            .into_iter()
+            .map(|e| Entry {
+                enabled: e.enabled && ROUTED.contains(&e.item),
+                ..e
+            })
+            .collect();
+        ivars.menu_place.set(place);
+        ivars.menu_targets.replace(targets);
+        let menu = file_list::build_menu(&entries, self, self.mtm());
+        if ctx.hidden_shown
+            && let Some(item) = menu.itemWithTag(MenuItem::ShowHiddenFiles as isize)
+        {
+            item.setState(NSControlStateValueOn);
+        }
+        menu
+    }
+
+    fn menu_item_chosen(&self, tag: isize) {
+        let Some(item) = ROUTED.into_iter().find(|&i| i as isize == tag) else {
+            return;
+        };
+        let ivars = self.ivars();
+        let place = ivars.menu_place.get();
+        let targets = self.menu_targets();
+        let root = &ivars.project.path;
+        let dir = match targets.as_slice() {
+            [path] if matches!(place, Place::File | Place::Folder) => {
+                tree::new_item_dir(Some(path), place == Place::Folder).to_string()
+            }
+            _ => String::new(),
+        };
+        match item {
+            MenuItem::Open => match targets.as_slice() {
+                [folder] if place == Place::Folder => {
+                    let mut expanded = ivars.expanded.borrow_mut();
+                    if !expanded.remove(folder) {
+                        expanded.insert(folder.clone());
+                    }
+                    drop(expanded);
+                    self.show_selected_view();
+                }
+                _ => self.files_key(Key::Open),
+            },
+            MenuItem::Rename => {
+                if let [path] = targets.as_slice() {
+                    ivars.to_rename.replace(Some(path.clone()));
+                    self.show_selected_view();
+                }
+            }
+            MenuItem::Duplicate => self.duplicate_files(),
+            MenuItem::MoveToTrash => self.trash_items(&tree::outermost(&targets)),
+            MenuItem::Copy => self.copy_files(),
+            MenuItem::Paste => self.paste_files(true, &dir),
+            MenuItem::NewFile => self.new_item(false, Some(&dir)),
+            MenuItem::NewFolder => self.new_item(true, Some(&dir)),
+            MenuItem::ShowHiddenFiles => self.files_key(Key::ToggleHidden),
+            MenuItem::CopyPath => {
+                let paths: Vec<String> = targets
+                    .iter()
+                    .map(|p| root.join(p).to_string_lossy().into_owned())
+                    .collect();
+                self.copy_path(&paths.join("\n"));
+            }
+            MenuItem::CopyRelativePath => self.copy_path(&targets.join("\n")),
+            MenuItem::ShowInFinder => self.show_in_finder(&targets),
+            _ => {}
+        }
+    }
+
+    fn copy_path(&self, path: &str) {
+        if !copy_string(path) {
+            self.toast(Tone::Error, "Couldn't copy", &format!("The path is {path}"));
+        }
+    }
+
+    /// With no paths, opens the project folder.
+    fn show_in_finder(&self, paths: &[String]) {
+        let root = &self.ivars().project.path;
+        let workspace = NSWorkspace::sharedWorkspace();
+        if paths.is_empty() {
+            workspace.selectFile_inFileViewerRootedAtPath(
+                None,
+                &NSString::from_str(&root.to_string_lossy()),
+            );
+            return;
+        }
+        let urls: Vec<Retained<NSURL>> = paths
+            .iter()
+            .map(|p| NSURL::fileURLWithPath(&NSString::from_str(&root.join(p).to_string_lossy())))
+            .collect();
+        workspace.activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&urls));
     }
 
     fn can_trash_selection(&self) -> bool {
@@ -1995,7 +2140,23 @@ pub(super) fn list_dir(dir: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
-fn menu_path(item: &NSMenuItem) -> Option<String> {
-    let object = item.representedObject()?;
-    Some(object.downcast::<NSString>().ok()?.to_string())
+fn copy_string(text: &str) -> bool {
+    let board = NSPasteboard::generalPasteboard();
+    board.clearContents();
+    board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString })
+}
+
+fn is_text(path: &Path) -> bool {
+    let mut head = Vec::new();
+    path.is_file()
+        && std::fs::File::open(path)
+            .and_then(|file| file.take(8000).read_to_end(&mut head))
+            .is_ok()
+        && !git::is_binary(&head)
+}
+
+fn is_markdown(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
 }
