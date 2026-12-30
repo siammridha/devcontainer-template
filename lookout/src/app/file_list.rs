@@ -111,7 +111,7 @@ pub struct CellIvars {
     selected: bool,
     label: String,
     renaming: bool,
-    /// Off for the row being renamed.
+    /// Off for a commit's files and for the row being renamed.
     menu: bool,
 }
 
@@ -420,7 +420,7 @@ pub fn cell(
         selected,
         label,
         renaming: rename.is_some(),
-        menu: rename.is_none(),
+        menu: area != "history" && rename.is_none(),
     });
     let view: Retained<FileCell> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
     view.setAccessibilityIdentifier(Some(&NSString::from_str(&id)));
