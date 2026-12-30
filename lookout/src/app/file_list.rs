@@ -10,9 +10,10 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSColor, NSControl, NSControlTextEditingDelegate, NSEvent, NSEventType,
-    NSFocusRingType, NSFont, NSFontAttributeName, NSFontDescriptor, NSFontWeightBold,
-    NSForegroundColorAttributeName, NSLayoutConstraintOrientation, NSMenu, NSMenuItem, NSRectFill,
+    NSAccessibility, NSColor, NSControl, NSControlTextEditingDelegate, NSDragOperation,
+    NSDraggingSession, NSEvent, NSEventType, NSFocusRingType, NSFont, NSFontAttributeName,
+    NSFontDescriptor, NSFontWeightBold, NSForegroundColorAttributeName,
+    NSLayoutConstraintOrientation, NSMenu, NSMenuItem, NSPasteboardWriting, NSRectFill,
     NSResponder, NSScrollView, NSStrikethroughStyleAttributeName, NSTableColumn,
     NSTableColumnResizingOptions, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
     NSTableViewGridLineStyle, NSTableViewSelectionHighlightStyle, NSTableViewStyle,
@@ -21,8 +22,8 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSBundle, NSData, NSDictionary,
-    NSEdgeInsets, NSIndexSet, NSNotification, NSNotificationCenter, NSNumber, NSPoint, NSRect,
-    NSSize, NSString, NSURL, ns_string,
+    NSEdgeInsets, NSIndexSet, NSMutableIndexSet, NSNotification, NSNotificationCenter, NSNumber,
+    NSPoint, NSRect, NSSize, NSString, NSURL, ns_string,
 };
 use objc2_quick_look_ui::{
     QLPreviewItem, QLPreviewPanel, QLPreviewPanelDataSource, QLPreviewPanelDelegate,
@@ -469,6 +470,8 @@ pub struct ListIvars {
     /// The path whose name is being typed; rows that arrive meanwhile wait in `waiting`.
     renaming: RefCell<Option<String>>,
     waiting: RefCell<Option<(Vec<FileRow>, Vec<String>)>>,
+    dragging: RefCell<Option<Vec<String>>>,
+    drag_ended_in_trash: Cell<bool>,
     cancelled: Cell<bool>,
     renamed: RefCell<Option<Renamed>>,
     pending_key: Cell<Option<Key>>,
@@ -519,6 +522,75 @@ define_class!(
         #[unsafe(method(numberOfRowsInTableView:))]
         fn number_of_rows(&self, _table: &NSTableView) -> isize {
             self.ivars().rows.borrow().len() as isize
+        }
+
+        #[unsafe(method_id(tableView:pasteboardWriterForRow:))]
+        fn pasteboard_writer(
+            &self,
+            _table: &NSTableView,
+            index: isize,
+        ) -> Option<Retained<ProtocolObject<dyn NSPasteboardWriting>>> {
+            let ivars = self.ivars();
+            if ivars.flat {
+                return None;
+            }
+            let path = ivars.project.join(self.row(index)?.path);
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+            Some(ProtocolObject::from_retained(url))
+        }
+
+        #[unsafe(method(tableView:draggingSession:willBeginAtPoint:forRowIndexes:))]
+        fn drag_will_begin(
+            &self,
+            table: &NSTableView,
+            _session: &NSDraggingSession,
+            _point: NSPoint,
+            indexes: &NSIndexSet,
+        ) {
+            let ivars = self.ivars();
+            if ivars.flat {
+                return;
+            }
+            let paths = ivars
+                .rows
+                .borrow()
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| indexes.containsIndex(*i))
+                .map(|(_, r)| r.path.clone())
+                .collect();
+            ivars.dragging.replace(Some(paths));
+            if let Some(target) = table.target() {
+                let _: () = unsafe { msg_send![&*target, filesDragBegan: self] };
+            }
+        }
+
+        #[unsafe(method(tableView:draggingSession:endedAtPoint:operation:))]
+        fn drag_ended(
+            &self,
+            table: &NSTableView,
+            _session: &NSDraggingSession,
+            _point: NSPoint,
+            operation: NSDragOperation,
+        ) {
+            let ivars = self.ivars();
+            if ivars.flat {
+                return;
+            }
+            let target = table.target();
+            if operation.contains(NSDragOperation::Delete) {
+                ivars.drag_ended_in_trash.set(true);
+                if let Some(target) = &target {
+                    let _: () = unsafe { msg_send![&**target, filesDraggedToTrash: self] };
+                }
+            }
+            ivars.dragging.replace(None);
+            if let Some((rows, selected)) = ivars.waiting.take() {
+                self.set(rows, selected);
+            }
+            if let Some(target) = &target {
+                let _: () = unsafe { msg_send![&**target, filesDragEnded: self] };
+            }
         }
     }
 
@@ -655,8 +727,8 @@ impl FileList {
 
     pub fn set(&self, rows: Vec<FileRow>, selected: Vec<String>) {
         let ivars = self.ivars();
-        // Reloading would end the typing in the rename field.
-        if ivars.renaming.borrow().is_some() {
+        // Reloading would end the typing in the rename field, or move the rows under a held drag.
+        if ivars.renaming.borrow().is_some() || ivars.dragging.borrow().is_some() {
             ivars.waiting.replace(Some((rows, selected)));
             return;
         }
@@ -664,12 +736,31 @@ impl FileList {
         ivars.checked.borrow_mut().clear();
         ivars.queue.borrow_mut().clear();
         if *ivars.rows.borrow() == rows && *ivars.selected.borrow() == selected {
+            self.mirror_selection();
             // A new file's text can change while git's output stays the same.
             return self.count_visible();
         }
         ivars.rows.replace(rows);
         ivars.selected.replace(selected);
         ivars.table.reloadData();
+        self.mirror_selection();
+    }
+
+    // The table drags its own (never drawn) selected rows, not `selected`.
+    fn mirror_selection(&self) {
+        let ivars = self.ivars();
+        if ivars.flat {
+            return;
+        }
+        let selected = ivars.selected.borrow();
+        let selected: HashSet<&str> = selected.iter().map(String::as_str).collect();
+        let indexes = NSMutableIndexSet::new();
+        for (i, row) in ivars.rows.borrow().iter().enumerate() {
+            if selected.contains(row.path.as_str()) {
+                indexes.addIndex(i);
+            }
+        }
+        ivars.table.selectRowIndexes_byExtendingSelection(&indexes, false);
     }
 
     /// Puts a name field on this path's row, with the name selected.
@@ -748,6 +839,24 @@ impl FileList {
 
     pub fn take_key(&self) -> Option<Key> {
         self.ivars().pending_key.take()
+    }
+
+    pub fn dragged(&self) -> Vec<String> {
+        self.ivars().dragging.borrow().clone().unwrap_or_default()
+    }
+
+    // Leaves the drag open, so rows from the trashing still wait until it ends.
+    pub fn take_dragged(&self) -> Vec<String> {
+        self.ivars()
+            .dragging
+            .borrow_mut()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    pub fn take_ended_in_trash(&self) -> bool {
+        self.ivars().drag_ended_in_trash.take()
     }
 
     pub fn reveal(&self, path: &str) {
@@ -954,6 +1063,8 @@ pub fn table(
         generation: Cell::new(0),
         renaming: RefCell::new(None),
         waiting: RefCell::new(None),
+        dragging: RefCell::new(None),
+        drag_ended_in_trash: Cell::new(false),
         cancelled: Cell::new(false),
         renamed: RefCell::new(None),
         pending_key: Cell::new(None),
@@ -970,6 +1081,18 @@ pub fn table(
                 Some(&clip),
             );
         }
+    } else {
+        table.setDraggingSourceOperationMask_forLocal(
+            NSDragOperation::Copy
+                | NSDragOperation::Move
+                | NSDragOperation::Generic
+                | NSDragOperation::Delete,
+            false,
+        );
+        table.setDraggingSourceOperationMask_forLocal(
+            NSDragOperation::Copy | NSDragOperation::Move,
+            true,
+        );
     }
     unsafe {
         table.setDataSource(Some(ProtocolObject::from_ref(&*list)));
@@ -978,5 +1101,6 @@ pub fn table(
         table.setAction(Some(sel!(clickFile:)));
     }
     table.reloadData();
+    list.mirror_selection();
     (scroll, list)
 }

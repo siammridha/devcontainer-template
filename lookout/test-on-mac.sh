@@ -346,7 +346,7 @@ keep() {
 	done
 }
 dock_rect() {
-	osascript -e 'tell application "System Events" to tell process "Dock" to tell UI element "Lookout" of list 1' -e 'set {x, y} to position' -e 'set {w, h} to size' -e 'return (x as text) & " " & y & " " & w & " " & h' -e 'end tell' 2>>"$RESULTS"
+	osascript -e "tell application \"System Events\" to tell process \"Dock\" to tell UI element \"${1:-Lookout}\" of list 1" -e 'set {x, y} to position' -e 'set {w, h} to size' -e 'return (x as text) & " " & y & " " & w & " " & h' -e 'end tell' 2>>"$RESULTS"
 }
 primary_size() {
 	osascript -l JavaScript -e "ObjC.import('AppKit'); const f = \$.NSScreen.screens.objectAtIndex(0).frame; f.size.width + ' ' + f.size.height" 2>>"$RESULTS"
@@ -999,6 +999,21 @@ finder_close() {
 	osascript -e 'tell application "Finder"' -e 'repeat with i from (count Finder windows) to 1 by -1' -e 'try' -e "if POSIX path of (target of Finder window i as alias) starts with \"$FINDER_DIR/\" then close Finder window i" -e 'end try' -e 'end repeat' -e 'end tell' >/dev/null 2>>"$RESULTS"
 	wait_until 5 "the Finder window at files-finder to close" '! finder_windows | grep -qxF "$FINDER_DIR"'
 }
+# Prints x, y, width and height of the Finder window at files-finder.
+finder_rect() {
+	osascript -e 'tell application "Finder"' -e 'repeat with w in Finder windows' -e 'try' -e "if POSIX path of (target of w as alias) is \"$FINDER_DIR/\" then" -e 'set {l, t, r, b} to bounds of w' -e 'return (l as text) & " " & t & " " & (r - l) & " " & (b - t)' -e 'end if' -e 'end try' -e 'end repeat' -e 'end tell' 2>>"$RESULTS"
+}
+# Prints a point in the empty lower right of the files-finder window that the fixture window doesn't cover.
+finder_drop_point() {
+	read_rect "$(win_rect "$FW")"
+	_lx=$RX _ly=$RY _lw=$RW _lh=$RH
+	read_rect "$(finder_rect)"
+	_px=$((RX + RW - 60)) _py=$((RY + RH - 60))
+	says "fixture window; Finder window; drop at" "$_lx $_ly $_lw $_lh; $RX $RY $RW $RH; $_px $_py"
+	[ "$RW" -gt 120 ] && [ "$RH" -gt 120 ] || return 1
+	[ "$_px" -lt "$_lx" ] || [ "$_px" -ge $((_lx + _lw)) ] || [ "$_py" -lt "$_ly" ] || [ "$_py" -ge $((_ly + _lh)) ] || return 1
+	echo "$_px $_py"
+}
 # Prints the path of each item selected in Finder.
 finder_selection() {
 	osascript -e 'tell application "Finder"' -e 'set out to ""' -e 'repeat with i in (get selection)' -e 'set out to out & POSIX path of (i as alias) & linefeed' -e 'end repeat' -e 'return out' -e 'end tell' 2>>"$RESULTS" | sed '/^$/d'
@@ -1451,6 +1466,20 @@ drag() {
 		for (let t = 0; t < ${5:-0} * 10; t++) { ev(6, $3, $4); delay(0.1); }
 		ev(2, $3, $4); delay(0.2);"
 }
+drag_to() {
+	_flags=0
+	[ "${5:-}" = option ] && _flags=0x80000
+	_space=false
+	[ "${7:-}" = space ] && _space=true
+	osascript -l JavaScript -e "ObjC.import('CoreGraphics');
+		const post = (e) => { if ($_flags) \$.CGEventSetFlags(e, $_flags); \$.CGEventPost(0, e); };
+		const ev = (t, x, y) => { const e = \$.CGEventCreateMouseEvent(null, t, \$.CGPointMake(x, y), 0); \$.CGEventSetIntegerValueField(e, 1, 1); post(e); };
+		ev(5, $1, $2); delay(0.2); ev(1, $1, $2); delay(0.1);
+		for (let i = 1; i <= 10; i++) { ev(6, $1 + ($3 - $1) * i / 10, $2 + ($4 - $2) * i / 10); delay(0.03); }
+		for (let t = 0; t < ${6:-0} * 10; t++) { ev(6, $3, $4); delay(0.1); }
+		if ($_space) { for (const down of [true, false]) { post(\$.CGEventCreateKeyboardEvent(null, 49, down)); delay(0.05); } delay(0.2); }
+		ev(2, $3, $4); delay(0.2);" >/dev/null 2>>"$RESULTS"
+}
 # A failed try can leave the button down, which would turn the next click into a drag.
 release_mouse() {
 	mouse "if (\$.CGEventSourceButtonState(0, 0)) { const p = \$.CGEventGetLocation(\$.CGEventCreate(null)); ev(2, p.x, p.y); delay(0.2); }"
@@ -1826,13 +1855,19 @@ case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host) ;; *)
 				else
 					skip "⌥⌘V moving a Finder file" "from-finder.txt copied in Finder and pasted on box"
 				fi
+				check "dragging the unselected files-test/README.md to the Finder window copies it into files-finder and selects it" 'rm -f "$FINDER_DIR/README.md"; { [ -f "$FIX/files-test/README.md" ] || echo README.md >"$FIX/files-test/README.md"; } && files_test_at open && files_row_shows file.files-test/README.md && from=$(lk_find "$FW" AXButton files.file.files-test/README.md | head -1) && says "README.md row at" "${from:-none}" && [ -n "$from" ] && to=$(finder_drop_point) && lk_front "$FW" && drag_to $from $to - 1 && wait_until 5 "files-finder/README.md on disk" "[ -f \"\$FINDER_DIR/README.md\" ]" && says "files-test/README.md still in files-test" "$([ -f "$FIX/files-test/README.md" ] && echo yes || echo no)" && files_selected_is files-test/README.md'
 			else
-				skip "⌘V in Finder, and Finder files copied and moved into Lookout" "a Finder window at build/files-finder"
+				skip "⌘V in Finder, Finder files copied and moved into Lookout, and README.md dragged to Finder" "a Finder window at build/files-finder"
 			fi
 		else
-			skip "the Finder copy and paste checks" "a.txt's file on the pasteboard after ⌘C"
+			skip "the Finder copy and paste checks, and README.md dragged to Finder" "a.txt's file on the pasteboard after ⌘C"
 		fi
 		check "the Finder window at files-finder closes and the folder is removed" 'finder_close && rm -rf "$FINDER_DIR"'
+		if check "dragging files-test/a.txt and b.txt onto the Dock's Trash moves both to the Trash and shows Moved 2 items to the Trash" '{ [ -f "$FIX/files-test/a.txt" ] || echo a.txt >"$FIX/files-test/a.txt"; } && { [ -f "$FIX/files-test/b.txt" ] || echo b.txt >"$FIX/files-test/b.txt"; } && files_test_at open && files_down_to files-test/a.txt && lk -e "key code 125 using shift down" >/dev/null && files_selected_is "files-test/a.txt files-test/b.txt" && from=$(lk_find "$FW" AXButton files.file.files-test/a.txt | head -1) && dock_on_main && trash=$(dock_rect Trash) && says "a.txt row; Trash in the Dock" "${from:-none}; ${trash:-none}" && [ -n "$from" ] && [ -n "$trash" ] && to=$(mid "$trash") && lk_front "$FW" && drag_to $from $to - 1 && wait_until 5 "a.txt and b.txt to leave the disk" "[ ! -e \"\$FIX/files-test/a.txt\" ] && [ ! -e \"\$FIX/files-test/b.txt\" ]" && wait_has "$FW" "Moved 2 items to the Trash" 5'; then
+			check "⌘Z puts a.txt and b.txt back" 'lk_front "$FW" && lk -e "keystroke \"z\" using command down" >/dev/null && wait_until 5 "a.txt and b.txt back on disk" "[ -f \"\$FIX/files-test/a.txt\" ] && [ -f \"\$FIX/files-test/b.txt\" ]"'
+		else
+			skip "⌘Z putting a.txt and b.txt back" "a.txt and b.txt dragged onto the Dock's Trash"
+		fi
 		# Accessibility lists an alternate item even while ⌥ is up, so its key and modifiers are read instead.
 		check "the Edit menu has Move Item Here ⌥⌘V right after Paste ⌘V" 'lk_front "$FW" && edit=$(lk_menu_items Edit) && pair=$(printf "%s\n" "$edit" | grep -A1 "^Paste|" | paste -sd ";" -) && { [ "$pair" = "Paste|v|0;Move Item Here|v|2" ] || { says "Paste and the item after it" "$pair"; says "Edit menu" "$(printf "%s" "$edit" | paste -sd ";" -)"; false; }; }'
 		if check "⌘D on files-test/a.txt makes a copy.txt and Edit shows Undo Duplicate of “a.txt”" 'rm -f "$FIX/files-test/a copy.txt"; { [ -f "$FIX/files-test/a.txt" ] || echo a.txt >"$FIX/files-test/a.txt"; } && files_test_at open && files_down_to files-test/a.txt && lk -e "keystroke \"d\" using command down" >/dev/null && wait_until 5 "a copy.txt on disk" "[ -f \"\$FIX/files-test/a copy.txt\" ]" && undo_item_is "Undo Duplicate of “a.txt”"'; then

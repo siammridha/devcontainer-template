@@ -408,6 +408,24 @@ define_class!(
             }
         }
 
+        #[unsafe(method(filesDragBegan:))]
+        fn files_drag_began(&self, list: &FileList) {
+            self.drag_began(list.dragged());
+        }
+
+        #[unsafe(method(filesDraggedToTrash:))]
+        fn files_dragged_to_trash(&self, _list: &FileList) {
+            self.dragged_to_trash();
+        }
+
+        // Trashing has already read git.
+        #[unsafe(method(filesDragEnded:))]
+        fn files_drag_ended(&self, list: &FileList) {
+            if !list.take_ended_in_trash() {
+                self.drag_ended();
+            }
+        }
+
         #[unsafe(method(undoFileStep:))]
         fn undo_file_step_action(&self, step: &UndoStep) {
             self.undo_file_step(step);
@@ -1734,7 +1752,7 @@ impl ProjectWindow {
         self.read_git();
     }
 
-    fn trash_items(&self, paths: &[String]) {
+    pub(super) fn trash_items(&self, paths: &[String]) {
         let ivars = self.ivars();
         let mut trashed = Vec::new();
         let mut names = Vec::new();

@@ -257,6 +257,30 @@ impl ProjectWindow {
         self.quick_look_follow();
     }
 
+    pub(super) fn drag_began(&self, paths: Vec<String>) {
+        let ivars = self.ivars();
+        let dragged: HashSet<&String> = paths.iter().collect();
+        if dragged == ivars.selection.borrow().iter().collect::<HashSet<_>>() {
+            return;
+        }
+        ivars.anchor.replace(paths.first().cloned());
+        ivars.selected_path.replace(paths.last().cloned());
+        ivars.selection.replace(paths);
+        self.show_selected_view();
+        self.quick_look_follow();
+    }
+
+    pub(super) fn dragged_to_trash(&self) {
+        let Some(list) = self.ivars().file_list.borrow().clone() else {
+            return;
+        };
+        self.trash_items(&tree::outermost(&list.take_dragged()));
+    }
+
+    pub(super) fn drag_ended(&self) {
+        self.read_git();
+    }
+
     pub(super) fn quick_look_follow(&self) {
         let Some(panel) = file_list::quick_look_shown(self.mtm()) else {
             return;
