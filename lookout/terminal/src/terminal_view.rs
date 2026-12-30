@@ -10,10 +10,13 @@ use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, define_class, msg_send, sel, DefinedClass, MainThreadOnly};
-use objc2_app_kit::{NSEvent, NSMenu, NSMenuItem, NSTextInputClient, NSView};
+use objc2_app_kit::{
+    NSAccessibilityPostNotification, NSAccessibilitySelectedTextChangedNotification, NSEvent,
+    NSMenu, NSMenuItem, NSTextInputClient, NSView,
+};
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSAttributedString, NSObjectProtocol, NSPoint, NSRange, NSRect,
-    NSSize, NSString,
+    NSSize, NSString, NSValue,
 };
 use parking_lot::Mutex;
 
@@ -95,7 +98,24 @@ define_class!(
 
         #[unsafe(method_id(accessibilityValue))]
         fn accessibility_value(&self) -> Option<Retained<NSString>> {
-            Some(NSString::from_str(&self.screen_text()))
+            Some(NSString::from_str(&self.screen_text().0))
+        }
+
+        #[unsafe(method_id(accessibilitySelectedText))]
+        fn accessibility_selected_text(&self) -> Option<Retained<NSString>> {
+            let text = self.ivars().terminal.lock().screen().get_selected_text();
+            Some(NSString::from_str(&text.unwrap_or_default()))
+        }
+
+        #[unsafe(method(accessibilitySelectedTextRange))]
+        fn accessibility_selected_text_range(&self) -> NSRange {
+            self.screen_text().1
+        }
+
+        #[unsafe(method_id(accessibilitySelectedTextRanges))]
+        fn accessibility_selected_text_ranges(&self) -> Option<Retained<NSArray<NSValue>>> {
+            let range = unsafe { NSValue::valueWithRange(self.screen_text().1) };
+            Some(NSArray::from_retained_slice(&[range]))
         }
 
         #[unsafe(method(viewDidMoveToWindow))]
@@ -346,6 +366,7 @@ define_class!(
                     }
                 }
             }
+            self.post_selection_changed();
         }
 
         #[unsafe(method(mouseDragged:))]
@@ -596,6 +617,7 @@ define_class!(
             drop(terminal);
 
             self.set_needs_display();
+            self.post_selection_changed();
         }
 
         #[unsafe(method(rightMouseDown:))]
@@ -835,20 +857,44 @@ define_class!(
 );
 
 impl TerminalView {
-    fn screen_text(&self) -> String {
+    // The range is in UTF-16 units, as NSString counts.
+    fn screen_text(&self) -> (String, NSRange) {
         let terminal = self.ivars().terminal.lock();
         let screen = terminal.screen();
         let width = screen.width();
-        (0..screen.height())
-            .map(|row| {
-                let line = screen.visible_row_to_absolute_line(row);
-                let text: String = (0..width)
-                    .filter_map(|col| screen.get_cell_with_scrollback(line, col).map(|c| c.c))
-                    .collect();
-                text.trim_end().to_string()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        let mut text = String::new();
+        let mut offset = 0;
+        let mut selected: Option<(usize, usize)> = None;
+        for row in 0..screen.height() {
+            if row > 0 {
+                text.push('\n');
+                offset += 1;
+            }
+            let line = screen.visible_row_to_absolute_line(row);
+            let cells: Vec<(usize, char)> = (0..width)
+                .filter_map(|col| {
+                    screen
+                        .get_cell_with_scrollback(line, col)
+                        .map(|c| (col, c.c))
+                })
+                .collect();
+            let kept = cells
+                .iter()
+                .rposition(|(_, c)| !c.is_whitespace())
+                .map_or(0, |i| i + 1);
+            for &(col, c) in &cells[..kept] {
+                let next = offset + c.len_utf16();
+                if screen.is_selected(line, col) {
+                    selected.get_or_insert((offset, next)).1 = next;
+                }
+                text.push(c);
+                offset = next;
+            }
+        }
+        let range = selected.map_or(NSRange::new(0, 0), |(start, end)| {
+            NSRange::new(start, end - start)
+        });
+        (text, range)
     }
 
     pub fn spawn(
@@ -983,6 +1029,13 @@ impl TerminalView {
         if let Err(e) = terminal.write(data) {
             log::error!("Failed to write to PTY: {}", e);
         }
+    }
+
+    fn post_selection_changed(&self) {
+        let element: &AnyObject = self.as_ref();
+        unsafe {
+            NSAccessibilityPostNotification(element, NSAccessibilitySelectedTextChangedNotification)
+        };
     }
 
     fn set_needs_display(&self) {
