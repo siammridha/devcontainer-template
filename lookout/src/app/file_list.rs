@@ -273,7 +273,6 @@ pub fn build_menu(
     menu
 }
 
-/// Lookout sends `menuItem:` tagged Open; an app sends `openWith:` with its URL as the represented object, Other… with none.
 pub fn open_with_menu(
     lookout: bool,
     apps: &[(String, Retained<NSURL>)],

@@ -2026,7 +2026,6 @@ impl ProjectWindow {
         }
     }
 
-    /// With no app, asks for one with an open panel.
     fn open_with(&self, app: Option<Retained<NSURL>>) {
         let urls = target_urls(&self.ivars().project.path, &self.menu_targets());
         let app = app.or_else(|| {
@@ -2074,7 +2073,6 @@ impl ProjectWindow {
         }
     }
 
-    /// True when the file opened in its Mac app instead of a Lookout window.
     pub(super) fn open_media(&self, path: &str) -> bool {
         let full = self.ivars().project.path.join(path);
         opens_in_mac_app(&full)
