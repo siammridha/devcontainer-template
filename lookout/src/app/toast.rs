@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::ptr::NonNull;
 
 use block2::RcBlock;
@@ -56,6 +57,7 @@ const RADIUS: f64 = 14.0;
 const EASE: [f32; 4] = [0.2, 0.8, 0.2, 1.0];
 const SHOW_MORE: &str = "Show full error";
 const SHOW_LESS: &str = "Show less";
+const SHOW_LOG: &str = "Show log";
 const MAX_SHOWN: usize = 3;
 
 pub struct EdgeIvars {
@@ -95,6 +97,13 @@ define_class!(
     }
 );
 
+/// The full container log a failure toast opens with "Show log".
+pub struct Log {
+    pub project: PathBuf,
+    pub name: String,
+    pub text: String,
+}
+
 struct Shown {
     key: u64,
     tone: Tone,
@@ -108,6 +117,7 @@ struct Shown {
     /// A toast for work still going on: it has no timer and is never pushed out.
     working: bool,
     bottom: RefCell<Option<Retained<NSLayoutConstraint>>>,
+    log: Option<Log>,
 }
 
 pub struct Ivars {
@@ -154,6 +164,15 @@ define_class!(
             self.cancel_timer(&toast.view);
             if !open && !toast.hover.get() {
                 self.start_timer(&toast.view, toast.tone);
+            }
+        }
+
+        #[unsafe(method(showLog:))]
+        fn show_log(&self, sender: &NSButton) {
+            let shown = self.ivars().shown.borrow();
+            let log = self.index_of(sender).and_then(|i| shown[i].log.as_ref());
+            if let Some(log) = log {
+                super::open_container_log(self.mtm(), &log.project, &log.name, &log.text);
             }
         }
 
@@ -225,23 +244,33 @@ impl Toaster {
     }
 
     pub fn show(&self, tone: Tone, title: &str, detail: &str) {
-        self.add(tone, title, detail, false);
+        self.add(tone, title, detail, false, None);
     }
 
     /// A notice that stays until `finish` replaces it; returns its key for that.
     pub fn working(&self, title: &str) -> u64 {
-        self.add(Tone::Notice, title, "", true)
+        self.add(Tone::Notice, title, "", true, None)
     }
 
     /// Replaces the working toast `key` in its place, or shows a new toast when it was closed.
     pub fn finish(&self, key: u64, tone: Tone, title: &str, detail: &str) {
+        self.replace(key, tone, title, detail, None);
+    }
+
+    /// Like `finish` with an error, plus a "Show log" button that opens `log`.
+    pub fn finish_with_log(&self, key: u64, title: &str, detail: &str, log: Log) {
+        self.replace(key, Tone::Error, title, detail, Some(log));
+    }
+
+    fn replace(&self, key: u64, tone: Tone, title: &str, detail: &str, log: Option<Log>) {
         let ivars = self.ivars();
         let index = ivars.shown.borrow().iter().position(|s| s.key == key);
         let Some(index) = index else {
-            return self.show(tone, title, detail);
+            self.add(tone, title, detail, false, log);
+            return;
         };
         let hover = ivars.shown.borrow()[index].hover.get();
-        let toast = self.make_toast(tone, title, detail, false, hover);
+        let toast = self.make_toast(tone, title, detail, false, hover, log);
         toast.slide.setConstant(self.margin());
         let old = std::mem::replace(&mut ivars.shown.borrow_mut()[index], toast);
         old.view.removeFromSuperview();
@@ -253,7 +282,7 @@ impl Toaster {
         }
     }
 
-    fn add(&self, tone: Tone, title: &str, detail: &str, working: bool) -> u64 {
+    fn add(&self, tone: Tone, title: &str, detail: &str, working: bool, log: Option<Log>) -> u64 {
         let ivars = self.ivars();
         if let Some(window) = &ivars.window {
             window.orderFrontRegardless();
@@ -267,7 +296,7 @@ impl Toaster {
         if let Some(index) = oldest {
             self.hide(index);
         }
-        let toast = self.make_toast(tone, title, detail, working, false);
+        let toast = self.make_toast(tone, title, detail, working, false, log);
         let key = toast.key;
         let view = toast.view.clone();
         let slide = toast.slide.clone();
@@ -305,10 +334,11 @@ impl Toaster {
         detail: &str,
         working: bool,
         hover: bool,
+        log: Option<Log>,
     ) -> Shown {
         let ivars = self.ivars();
         let target: &AnyObject = self.as_ref();
-        let (view, body) = build(self.mtm(), tone, title, detail, target);
+        let (view, body) = build(self.mtm(), tone, title, detail, log.as_ref(), target);
         let mut options = NSTrackingAreaOptions::MouseEnteredAndExited
             | NSTrackingAreaOptions::ActiveAlways
             | NSTrackingAreaOptions::InVisibleRect;
@@ -346,6 +376,7 @@ impl Toaster {
             open: Cell::new(false),
             working,
             bottom: RefCell::new(None),
+            log,
         }
     }
 
@@ -463,6 +494,7 @@ fn build(
     tone: Tone,
     title: &str,
     detail: &str,
+    log: Option<&Log>,
     target: &AnyObject,
 ) -> (Retained<NSView>, Option<Retained<NSTextField>>) {
     let (view, content) = glass(mtm, RADIUS);
@@ -547,18 +579,26 @@ fn build(
         last = body.bottomAnchor();
         body
     });
-    if tone == Tone::Error && needs_more(detail) {
+    let link = match log {
+        Some(_) => Some((SHOW_LOG, sel!(showLog:), "toast.log")),
+        None => (tone == Tone::Error && needs_more(detail)).then_some((
+            SHOW_MORE,
+            sel!(toastMore:),
+            "toast.more",
+        )),
+    };
+    if let Some((label, action, id)) = link {
         let more = unsafe {
             NSButton::buttonWithTitle_target_action(
-                &NSString::from_str(SHOW_MORE),
+                &NSString::from_str(label),
                 Some(target),
-                Some(sel!(toastMore:)),
+                Some(action),
                 mtm,
             )
         };
         more.setBordered(false);
-        link_title(&more, SHOW_MORE);
-        more.setAccessibilityIdentifier(Some(&NSString::from_str("toast.more")));
+        link_title(&more, label);
+        more.setAccessibilityIdentifier(Some(&NSString::from_str(id)));
         add(&content, &more);
         eq(&more.leadingAnchor(), &heading.leadingAnchor(), 0.0);
         eq(&more.topAnchor(), &last, 5.0);

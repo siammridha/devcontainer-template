@@ -5,6 +5,7 @@ mod file_window;
 mod files_table;
 mod history_view;
 mod list_view;
+mod log_window;
 mod preview;
 mod project_window;
 mod projects_window;
@@ -36,6 +37,7 @@ use lookout::git::Status;
 use lookout::projects::{self, PROJECT_COLORS, Project};
 
 use file_window::{FileWindow, View};
+use log_window::LogWindow;
 use project_window::ProjectWindow;
 use projects_window::ProjectsWindow;
 use terminal_window::{Key, TerminalWindow};
@@ -58,6 +60,7 @@ struct State {
     last_terminal_top_left: Cell<Option<NSPoint>>,
     file_windows: RefCell<HashMap<file_window::Key, Retained<FileWindow>>>,
     file_cascade: Cell<Option<(NSPoint, usize)>>,
+    log_windows: RefCell<HashMap<PathBuf, Retained<LogWindow>>>,
     /// Starts, stops and rebuilds running in any project window.
     actions: Cell<usize>,
     /// Shows errors while no project window is open; kept so its window is reused.
@@ -349,6 +352,24 @@ fn terminal_window_closed(mtm: MainThreadMarker, key: &Key) {
         }
         terminals_changed(&key.0);
     });
+}
+
+pub fn open_container_log(mtm: MainThreadMarker, project: &Path, name: &str, text: &str) {
+    if let Some(w) = STATE.with(|s| s.log_windows.borrow().get(project).cloned()) {
+        w.set_text(text);
+        w.show();
+        return;
+    }
+    let title = format!("Container log — {name}");
+    let w = LogWindow::new(mtm, project.to_path_buf(), &title, text);
+    STATE.with(|s| s.log_windows.borrow_mut().insert(project.to_path_buf(), w.clone()));
+    w.show();
+}
+
+fn log_window_closed(mtm: MainThreadMarker, project: &Path) {
+    let window = STATE.with(|s| s.log_windows.borrow_mut().remove(project));
+    let window = MainThreadBound::new(window, mtm);
+    later(move || drop(window));
 }
 
 pub fn open_file(
