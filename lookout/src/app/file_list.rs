@@ -491,6 +491,7 @@ pub struct PendingDrop {
     pub into: String,
     pub copy: bool,
     pub folder: Option<DropFolder>,
+    pub errors: Vec<(String, String)>,
 }
 
 pub struct DropFolder(PathBuf);
@@ -512,6 +513,7 @@ struct Receiving {
     folder: RefCell<Option<DropFolder>>,
     left: Cell<usize>,
     items: RefCell<Vec<PathBuf>>,
+    errors: RefCell<Vec<(String, String)>>,
 }
 
 /// A finished rename: the path, and the typed name unless Escape was pressed.
@@ -665,6 +667,7 @@ define_class!(
                         into,
                         copy,
                         folder: None,
+                        errors: Vec::new(),
                     });
                     true
                 }
@@ -1001,12 +1004,18 @@ impl FileList {
         if receivers.is_empty() {
             return false;
         }
-        let n = ivars.drops.get();
-        ivars.drops.set(n.wrapping_add(1));
-        let path = std::env::temp_dir().join(format!("lookout-drop-{}-{n}", std::process::id()));
-        if std::fs::create_dir_all(&path).is_err() {
-            return false;
-        }
+        // Each window and tab has its own list and counter, so a name can already be taken.
+        let path = loop {
+            let n = ivars.drops.get();
+            ivars.drops.set(n.wrapping_add(1));
+            let path =
+                std::env::temp_dir().join(format!("lookout-drop-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => break path,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return false,
+            }
+        };
         let destination = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
         let shared = Rc::new(Receiving {
             list: Weak::new(self),
@@ -1014,15 +1023,21 @@ impl FileList {
             folder: RefCell::new(Some(DropFolder(path))),
             left: Cell::new(0),
             items: RefCell::new(Vec::new()),
+            errors: RefCell::new(Vec::new()),
         });
         let state = Rc::clone(&shared);
         let reader = RcBlock::new(move |url: NonNull<NSURL>, error: *mut NSError| {
             if state.left.get() == 0 {
                 return;
             }
-            if error.is_null()
-                && let Some(path) = unsafe { url.as_ref() }.path()
-            {
+            let url = unsafe { url.as_ref() };
+            if let Some(error) = unsafe { error.as_ref() } {
+                let name = url.lastPathComponent().map(|n| n.to_string());
+                state.errors.borrow_mut().push((
+                    name.unwrap_or_default(),
+                    error.localizedDescription().to_string(),
+                ));
+            } else if let Some(path) = url.path() {
                 state
                     .items
                     .borrow_mut()
@@ -1039,6 +1054,7 @@ impl FileList {
                     into: state.into.clone(),
                     copy: true,
                     folder,
+                    errors: state.errors.take(),
                 });
             }
         });

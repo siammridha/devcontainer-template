@@ -335,6 +335,12 @@ impl ProjectWindow {
         if let Some(list) = list {
             list.end_rename();
         }
+        for (name, e) in &drop.errors {
+            self.toast(Tone::Error, &format!("Couldn't receive {name}"), e);
+        }
+        if drop.items.is_empty() {
+            return;
+        }
         let into = ivars.project.path.join(&drop.into);
         let paths: Vec<String> = drop
             .items
