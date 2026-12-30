@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run on the Mac: lookout/test-on-mac.sh, or lookout/test-on-mac.sh m3 (or m4, m5, m6, m6-budget, memory or host) for only those checks. Each run first builds the app in the Tart VM with vm-build.sh, when an app file changed since the last build.
+# Run on the Mac: lookout/test-on-mac.sh, or lookout/test-on-mac.sh m3 (or files, m4, m5, m6, m6-budget, memory or host) for only those checks. Each run first builds the app in the Tart VM with vm-build.sh, when an app file changed since the last build.
 # It runs in a loop: it pauses on each FAIL until Claude writes build/continue, build/retry, build/rewind or build/verdict, and after each run it waits for Claude's verdict in build/verdict (rerun or done).
 # The verdict stop, or Ctrl-C, ends it with Lookout and its windows left open; starting it again goes on from the step it was on, saved in build/progress.
 # lookout/test-on-mac.sh skip runs no tests: each time Claude writes build in build/verdict it quits Lookout, builds the app and opens the new build; done in build/verdict, or Ctrl-C, ends it.
@@ -305,7 +305,9 @@ timed() {
 	_main=$$
 	(sleep "$_limit"; touch "$HERE/build/timed-out"; while kill -0 "$_main" 2>/dev/null; do pkill -x osascript; pkill -f test-look.py; sleep 1; done) 2>/dev/null &
 	_dog=$!
-	eval "$1"
+	# A return in the check code would leave timed() too and keep the watchdog killing osascript.
+	_run() { eval "$1"; }
+	_run "$1"
 	_rc=$?
 	# The timer goes before its sleep, or the sleep's end lets it mark the check as timed out.
 	{ _sl=$(pgrep -P "$_dog"); kill "$_dog"; wait "$_dog"; kill $_sl; } 2>/dev/null
@@ -346,7 +348,7 @@ keep() {
 	done
 }
 dock_rect() {
-	osascript -e 'tell application "System Events" to tell process "Dock" to tell UI element "Lookout" of list 1' -e 'set {x, y} to position' -e 'set {w, h} to size' -e 'return (x as text) & " " & y & " " & w & " " & h' -e 'end tell' 2>>"$RESULTS"
+	osascript -e "tell application \"System Events\" to tell process \"Dock\" to tell UI element \"${1:-Lookout}\" of list 1" -e 'set {x, y} to position' -e 'set {w, h} to size' -e 'return (x as text) & " " & y & " " & w & " " & h' -e 'end tell' 2>>"$RESULTS"
 }
 primary_size() {
 	osascript -l JavaScript -e "ObjC.import('AppKit'); const f = \$.NSScreen.screens.objectAtIndex(0).frame; f.size.width + ' ' + f.size.height" 2>>"$RESULTS"
@@ -859,6 +861,280 @@ popup_click() {
 	# shellcheck disable=SC2086
 	[ -n "$_item" ] && click_at $_item
 }
+lk_selected() { ax selected "$1"; }
+# Prints the path of each row of the Files tree on screen, top to bottom.
+files_rows() {
+	lk_elements "$FW" | awk -F'\t' '$8 ~ /^files\.(file|folder)\./ { p = $8; sub(/^files\.(file|folder)\./, "", p); print $5 "\t" p }' | sort -n | cut -f2-
+}
+# Waits up to $2 seconds (default 5) for the Files row files.$1, such as file.files-test/a.txt, to show on screen.
+files_row_shows() {
+	_row=$1
+	wait_until "${2:-5}" "files.$1 on screen" '[ -n "$(lk_find "$FW" AXButton "files.$_row")" ]'
+}
+files_row_gone() {
+	_row=$1
+	wait_until "${2:-5}" "files.$1 to leave the screen" '[ -z "$(lk_find "$FW" AXButton "files.$_row")" ]'
+}
+# Waits up to 5 s for the Files selection, top to bottom and joined by spaces, to be $1.
+files_selected_is() {
+	_sel=$1
+	wait_until 5 "the selection $1" '[ "$(lk_selected "$FW" | paste -sd " " -)" = "$_sel" ]' && return 0
+	says "selected" "$(lk_selected "$FW" | paste -sd " " -)"
+	return 1
+}
+# Clicks the Files row files.$1 with the mouse, which also gives the list focus.
+files_click() {
+	_at=$(lk_find "$FW" AXButton "files.$1" | head -1)
+	says "files.$1 at" "${_at:-none}"
+	[ -n "$_at" ] || return 1
+	lk_front "$FW"
+	# shellcheck disable=SC2086
+	click_at $_at
+}
+# Closes every folder, then clicks files-test so it alone is selected, the list has focus, and files-test is open ($1 open) or closed ($1 closed).
+files_test_at() {
+	_shut=$1
+	lk_press "$FW" files.collapse && files_row_gone file.files-test/a.txt || return 1
+	files_click folder.files-test && files_row_shows file.files-test/a.txt && files_selected_is files-test || return 1
+	[ "$_shut" = open ] && return 0
+	files_click folder.files-test && files_row_gone file.files-test/a.txt && files_selected_is files-test
+}
+# Prints a point in the empty part of the Files list under the rows.
+files_empty_point() {
+	read_rect "$(lk_rect "$FW" AXScrollArea "scroll area" | awk '{ printf "%d %d %d %d\n", $1, $2, $3, $4 }')"
+	_bottom=$(lk_elements "$FW" | awk -F'\t' '$8 ~ /^files\.(file|folder)\./ && $5 + $7 > b { b = $5 + $7 } END { printf "%d\n", b }')
+	_y=$((RY + RH - 12))
+	says "list; bottom of the last row; empty point y" "$RX $RY $RW $RH; $_bottom; $_y"
+	[ "$RH" -gt 0 ] && [ "$_y" -gt "$_bottom" ] || return 1
+	echo "$((RX + RW / 2)) $_y"
+}
+# Closes every folder, then clicks the empty part of the Files list under the rows, which selects nothing and gives the list focus.
+files_none() {
+	lk_press "$FW" files.collapse && files_row_gone file.files-test/a.txt || return 1
+	_empty=$(files_empty_point) || return 1
+	lk_front "$FW"
+	# shellcheck disable=SC2086
+	click_at $_empty
+	files_selected_is ""
+}
+# Prints the centre of the Files row files.$1.
+files_row_at() {
+	_ra=$(lk_find "$FW" AXButton "files.$1" | head -1)
+	says "files.$1 at" "${_ra:-none}"
+	[ -n "$_ra" ] && echo "$_ra"
+}
+# Presses ↓ once for each row from the one selected row down to $1, then waits for $1 to be selected.
+files_down_to() {
+	_to=$1
+	_from=$(lk_selected "$FW")
+	[ -n "$_from" ] && [ "$(printf '%s\n' "$_from" | grep -c .)" = 1 ] || { says "selected before ↓" "$(printf '%s' "$_from" | paste -sd " " -)"; return 1; }
+	_n=$(files_rows | awk -v a="$_from" -v b="$_to" '$0 == a { i = NR } $0 == b { j = NR } END { n = (i && j > i) ? j - i : 0; print n }')
+	says "↓ presses from $_from to $_to" "$_n"
+	[ "$_n" -gt 0 ] || return 1
+	lk_front "$FW"
+	lk -e "repeat $_n times" -e 'key code 125' -e 'end repeat' >/dev/null
+	files_selected_is "$_to"
+}
+# Opens the name field on the selected Files row, types $1 and Enter, and waits for the field to close.
+files_rename_to() {
+	lk_front "$FW" && lk -e "key code 36" >/dev/null && wait_until 5 "the name field" "lk_find \"\$FW\" AXTextField files.rename | grep -q ." || return 1
+	lk -e "keystroke \"$1\"" -e "key code 36" >/dev/null
+	wait_until 5 "the name field to close" "! lk_find \"\$FW\" AXTextField files.rename | grep -q ."
+}
+# Is the first item of the Edit menu, read with the fixture window in front, named $1, such as Undo Rename?
+undo_item_is() {
+	lk_front "$FW" || return 1
+	_undo=$(lk_menu_items Edit | head -1 | cut -d'|' -f1)
+	says "Edit menu's first item" "$_undo"
+	[ "$_undo" = "$1" ]
+}
+UNDO_FAILED="Couldn't undo Rename"
+# Waits up to 5 s for every Files row on screen, more than one, to be selected.
+files_all_selected() {
+	wait_until 5 "every row selected" '[ "$(lk_selected "$FW" | grep -c .)" = "$(files_rows | grep -c .)" ]'
+	_rc=$?
+	says "selected of rows" "$(lk_selected "$FW" | grep -c .) of $(files_rows | grep -c .)"
+	[ $_rc = 0 ] && [ "$(files_rows | grep -c .)" -gt 1 ]
+}
+files_toggle_hidden() {
+	lk -e "key code 47 using {command down, shift down}" >/dev/null
+}
+# Gives the Files list focus and turns hidden items off when they are on, since the setting outlasts a stopped run.
+files_hidden_off() {
+	files_none || return 1
+	[ -z "$(lk_find "$FW" AXButton files.file..git)" ] || files_toggle_hidden
+	files_row_gone file..git
+}
+# A retry can start with Quick Look still open from the try before; its title is the file's name.
+quick_look_closed() {
+	for _w in a.txt b.txt; do
+		! lk_windows | grep -qxF "$_w" || lk_close "$_w"
+	done
+	wait_until 5 "Quick Look from before to close" '! lk_windows | grep -qxF -e a.txt -e b.txt'
+}
+make_files_test() {
+	rm -rf "$FIX/files-test"
+	mkdir -p "$FIX/files-test/box" "$FIX/files-test/many" || return 1
+	for _f in a.txt b.txt README.md box/inner.txt; do echo "$_f" >"$FIX/files-test/$_f"; done
+	awk 'BEGIN { for (i = 1; i <= 60; i++) printf "f%02d.txt\n", i }' | (cd "$FIX/files-test/many" && xargs touch)
+}
+make_files_big() {
+	rm -rf "$FIX/files-test/big"
+	mkdir -p "$FIX/files-test/big" || return 1
+	(cd "$FIX/files-test/big" &&
+		awk 'BEGIN { for (i = 0; i < 500; i++) printf "d%03d\n", i }' | xargs mkdir &&
+		awk 'BEGIN { for (i = 0; i < 500; i++) for (j = 0; j < 10; j++) printf "d%03d/f%d.txt\n", i, j }' | xargs touch)
+}
+FINDER_DIR="$HERE/build/files-finder"
+CLASH_COPY="An item named “a.txt” already exists in this location. Do you want to replace it with the one you're copying?"
+CLASH_MOVE="An item named “a.txt” already exists in this location. Do you want to replace it with the one you're moving?"
+COPY_FAILED="Couldn't copy files-test"
+# Prints the folder of each Finder window, front first.
+finder_windows() {
+	osascript -e 'tell application "Finder"' -e 'set out to ""' -e 'repeat with w in Finder windows' -e 'try' -e 'set out to out & POSIX path of (target of w as alias) & linefeed' -e 'end try' -e 'end repeat' -e 'return out' -e 'end tell' 2>>"$RESULTS" | sed '/^$/d; s:/$::'
+}
+# Is Finder the front app, with its front window at $1?
+finder_in_front() {
+	[ "$(osascript -e 'tell application "System Events" to return frontmost of process "Finder"' 2>>"$RESULTS")" = true ] && [ "$(finder_windows | head -1)" = "$1" ]
+}
+# Opens a Finder window at $1 in list view, right of the fixture window (or as far right as the screen allows), and waits for it in front.
+finder_open() {
+	_fdir=$1
+	read_rect "$(win_rect "$FW")"
+	_sw=$(primary_size | cut -d' ' -f1)
+	_sw=${_sw%.*}
+	_fx=$((RX + RW))
+	[ $((_fx + 500)) -le "${_sw:-0}" ] || _fx=$((${_sw:-500} - 500))
+	says "Finder window left, top" "$_fx $RY"
+	osascript -e "set f to (POSIX file \"$_fdir\") as alias" -e 'tell application "Finder"' -e 'set w to make new Finder window to f' -e 'set current view of w to list view' -e "set bounds of w to {$_fx, $RY, $((_fx + 500)), $((RY + 400))}" -e 'activate' -e 'end tell' >/dev/null 2>>"$RESULTS" || return 1
+	wait_until 5 "a Finder window at $_fdir in front" 'finder_in_front "$_fdir"'
+}
+# Closes every Finder window at files-finder.
+finder_close() {
+	osascript -e 'tell application "Finder"' -e 'repeat with i from (count Finder windows) to 1 by -1' -e 'try' -e "if POSIX path of (target of Finder window i as alias) starts with \"$FINDER_DIR/\" then close Finder window i" -e 'end try' -e 'end repeat' -e 'end tell' >/dev/null 2>>"$RESULTS"
+	wait_until 5 "the Finder window at files-finder to close" '! finder_windows | grep -qxF "$FINDER_DIR"'
+}
+# Prints x, y, width and height of the Finder window at files-finder.
+finder_rect() {
+	osascript -e 'tell application "Finder"' -e 'repeat with w in Finder windows' -e 'try' -e "if POSIX path of (target of w as alias) is \"$FINDER_DIR/\" then" -e 'set {l, t, r, b} to bounds of w' -e 'return (l as text) & " " & t & " " & (r - l) & " " & (b - t)' -e 'end if' -e 'end try' -e 'end repeat' -e 'end tell' 2>>"$RESULTS"
+}
+# Prints a point in the empty lower right of the files-finder window that the fixture window doesn't cover.
+finder_drop_point() {
+	read_rect "$(win_rect "$FW")"
+	_lx=$RX _ly=$RY _lw=$RW _lh=$RH
+	read_rect "$(finder_rect)"
+	_px=$((RX + RW - 60)) _py=$((RY + RH - 60))
+	says "fixture window; Finder window; drop at" "$_lx $_ly $_lw $_lh; $RX $RY $RW $RH; $_px $_py"
+	[ "$RW" -gt 120 ] && [ "$RH" -gt 120 ] || return 1
+	[ "$_px" -lt "$_lx" ] || [ "$_px" -ge $((_lx + _lw)) ] || [ "$_py" -lt "$_ly" ] || [ "$_py" -ge $((_ly + _lh)) ] || return 1
+	echo "$_px $_py"
+}
+# Prints the path of each item selected in Finder.
+finder_selection() {
+	osascript -e 'tell application "Finder"' -e 'set out to ""' -e 'repeat with i in (get selection)' -e 'set out to out & POSIX path of (i as alias) & linefeed' -e 'end repeat' -e 'return out' -e 'end tell' 2>>"$RESULTS" | sed '/^$/d'
+}
+# Selects files-finder/$1 in Finder, alone, and waits for Finder to report it.
+finder_select() {
+	_want="$FINDER_DIR/$1"
+	osascript -e "set f to (POSIX file \"$_want\") as alias" -e 'tell application "Finder"' -e 'activate' -e 'select f' -e 'end tell' >/dev/null 2>>"$RESULTS" || return 1
+	wait_until 5 "$1 selected in Finder" '[ "$(finder_selection)" = "$_want" ]'
+}
+finder_front() {
+	osascript -e 'tell application "Finder" to activate' >/dev/null 2>>"$RESULTS"
+	wait_until 5 "Finder in front at files-finder" 'finder_in_front "$FINDER_DIR"'
+}
+# Brings Finder to the front at files-finder and presses ⌘ and $1 there.
+finder_key() {
+	finder_front || return 1
+	osascript -e "tell application \"System Events\" to keystroke \"$1\" using command down" >/dev/null 2>>"$RESULTS"
+}
+# Prints the path of each file URL on the general pasteboard, or on the drag pasteboard with $1 drag.
+pasteboard_files() {
+	_board=generalPasteboard
+	[ "${1:-}" = drag ] && _board='pasteboardWithName($.NSPasteboardNameDrag)'
+	osascript -l JavaScript -e "ObjC.import('AppKit');
+		const options = \$.NSMutableDictionary.alloc.init;
+		options.setObjectForKey(\$.NSNumber.numberWithBool(true), \$.NSPasteboardURLReadingFileURLsOnlyKey);
+		const urls = \$.NSPasteboard.$_board.readObjectsForClassesOptions(\$.NSArray.arrayWithObject(\$.NSURL), options);
+		const out = [];
+		if (!urls.isNil()) for (let i = 0; i < urls.count; i++) out.push(urls.objectAtIndex(i).path.js);
+		out.join('\n')" 2>>"$RESULTS" | sed '/^$/d'
+}
+# Waits up to 5 s for the pasteboard's files, sorted and joined by |, to be $1.
+pasteboard_is() {
+	_pb=$1
+	wait_until 5 "the pasteboard to hold $1" '[ "$(pasteboard_files | sort | paste -sd "|" -)" = "$_pb" ]' && return 0
+	says "pasteboard" "$(pasteboard_files | paste -sd "|" -)"
+	return 1
+}
+clash_sheet_open() {
+	[ "$(lk -e "exists sheet 1 of window \"$FW\"")" = true ]
+}
+# Waits for the name-clash sheet, then checks that it says $1 and has its Keep Both, Stop and Replace buttons.
+clash_sheet_shows() {
+	wait_until 5 "the name-clash sheet" clash_sheet_open || return 1
+	_text=$(lk -e 'set out to ""' -e "repeat with t in (static texts of sheet 1 of window \"$FW\")" -e 'set out to out & value of t & linefeed' -e 'end repeat' -e 'return out' | sed '/^$/d')
+	says "sheet text" "$(printf '%s' "$_text" | paste -sd "|" -)"
+	printf '%s\n' "$_text" | grep -qxF "$1" || return 1
+	for _b in "Keep Both" Stop Replace; do
+		[ "$(lk -e "exists button \"$_b\" of sheet 1 of window \"$FW\"")" = true ] || { says "no button" "$_b"; return 1; }
+	done
+}
+# Presses the sheet's button $1 and waits for the sheet to close.
+clash_press() {
+	lk -e "click button \"$1\" of sheet 1 of window \"$FW\"" >/dev/null
+	wait_until 5 "the name-clash sheet to close" '! clash_sheet_open'
+}
+clash_has_apply_all() {
+	[ "$(lk -e "exists checkbox \"Apply to all\" of sheet 1 of window \"$FW\"")" = true ]
+}
+# Checks the sheet's Apply to all box and waits for it to read as checked.
+clash_apply_all() {
+	lk -e "click checkbox \"Apply to all\" of sheet 1 of window \"$FW\"" >/dev/null
+	wait_until 5 "Apply to all checked" '[ "$(lk -e "get value of checkbox \"Apply to all\" of sheet 1 of window \"$FW\"")" = 1 ]'
+}
+# A retry can start with the sheet still open from the try before.
+clash_sheet_closed() {
+	! clash_sheet_open || clash_press Stop
+}
+# Prints a point at the start of the name of $1 in Finder's front window; Finder can hide the extension.
+finder_item_at() {
+	osascript -e 'tell application "System Events" to tell process "Finder"' -e 'repeat with e in (entire contents of window 1)' -e 'try' -e "if (value of e as text) is in {\"$1\", \"${1%.*}\"} then" -e 'set {x, y} to position of e' -e 'set {w, h} to size of e' -e 'return ((x + 12) as text) & " " & ((y + h div 2) as text)' -e 'end if' -e 'end try' -e 'end repeat' -e 'end tell' 2>>"$RESULTS"
+}
+# Is the point $2 $3 outside the rectangle $1?
+outside() {
+	read_rect "$1"
+	[ "$2" -lt "$RX" ] || [ "$2" -ge $((RX + RW)) ] || [ "$3" -lt "$RY" ] || [ "$3" -ge $((RY + RH)) ]
+}
+# Is the left button down with the pointer within 2 points of $1 $2?
+pointer_held_at() {
+	[ "$(osascript -l JavaScript -e "ObjC.import('CoreGraphics'); const p = \$.CGEventGetLocation(\$.CGEventCreate(null)); \$.CGEventSourceButtonState(0, 0) && Math.abs(p.x - $1) <= 2 && Math.abs(p.y - $2) <= 2" 2>>"$RESULTS")" = true ]
+}
+# Puts a.txt, b.txt and box/inner.txt back in files-test as make_files_test made them, with nothing left from a drop.
+drop_reset() {
+	clash_sheet_closed || return 1
+	rm -rf "$FIX/a.txt" "$FIX/files-test/a-new" "$FIX/files-test/from-finder.txt" "$FIX/files-test/box"
+	mkdir -p "$FIX/files-test/box" || return 1
+	for _f in a.txt b.txt box/inner.txt; do echo "$_f" >"$FIX/files-test/$_f"; done
+}
+# The system's spring-loading delay in seconds; unset means 0.5.
+spring_delay() {
+	defaults read -g com.apple.springing.delay 2>/dev/null || echo 0.5
+}
+# Unset means on.
+spring_off() {
+	[ "$(defaults read -g com.apple.springing.enabled 2>/dev/null)" = 0 ]
+}
+# Prints the middle of the Files list's bottom edge.
+files_bottom_edge() {
+	read_rect "$(lk_rect "$FW" AXScrollArea "scroll area" | awk '{ printf "%d %d %d %d\n", $1, $2, $3, $4 }')"
+	says "list" "$RX $RY $RW $RH"
+	[ "$RH" -gt 0 ] && echo "$((RX + RW / 2)) $((RY + RH - 4))"
+}
+# Prints each item in files-test/box with its content, joined by |.
+box_state() {
+	for _f in "$FIX/files-test/box/"*; do printf '%s=%s|' "${_f##*/}" "$(cat "$_f" 2>/dev/null)"; done
+}
 # While the fixture container is not running yet, Container starting… must stay; then Container started replaces it.
 starting_stays() {
 	_end=$(($(date +%s) + 300))
@@ -1176,7 +1452,7 @@ clean_fixture() {
 	for f in m3 m4; do
 		[ -e "$FIX/.devcontainer/devcontainer-lock.json.$f" ] && mv "$FIX/.devcontainer/devcontainer-lock.json.$f" "$FIX/.devcontainer/devcontainer-lock.json"
 	done
-	rm -rf "$FIX/m3-new.ts" "$FIX/m3-ignored" "$FIX/m4-new.rs" "$FIX/m4-notes.md" "$FIX/m4-page.html" "$FIX/m10-typed.txt" "$FIX/untitled" "$FIX/untitled folder" "$FIX/m10-menu.txt" "$FIX/m10-renamed.txt" "$FIX/m10-stack.txt"
+	rm -rf "$FIX/m3-new.ts" "$FIX/m3-ignored" "$FIX/m4-new.rs" "$FIX/m4-notes.md" "$FIX/m4-page.html" "$FIX/m10-typed.txt" "$FIX/untitled" "$FIX/untitled folder" "$FIX/m10-menu.txt" "$FIX/m10-renamed.txt" "$FIX/m10-stack.txt" "$FIX/files-test" "$FIX/a.txt" "$FIXB/CVS"
 	# A run stopped inside M5 or M6 left its values here; the subshell keeps them out of this run.
 	if [ -f "$HERE/build/leftover.sh" ]; then
 		(. "$HERE/build/leftover.sh" && m5_cleanup; m6_cleanup) >/dev/null 2>&1
@@ -1243,6 +1519,49 @@ drag() {
 		for (let i = 1; i <= 10; i++) { ev(6, $1 + ($3 - $1) * i / 10, $2 + ($4 - $2) * i / 10); delay(0.03); }
 		for (let t = 0; t < ${5:-0} * 10; t++) { ev(6, $3, $4); delay(0.1); }
 		ev(2, $3, $4); delay(0.2);"
+}
+drag_to() {
+	_flags=0
+	[ "${5:-}" = option ] && _flags=0x80000
+	[ "${5:-}" = command ] && _flags=0x100000
+	_space=false
+	[ "${7:-}" = space ] && _space=true
+	osascript -l JavaScript -e "ObjC.import('CoreGraphics');
+		const post = (e) => { if ($_flags) \$.CGEventSetFlags(e, $_flags); \$.CGEventPost(0, e); };
+		const ev = (t, x, y) => { const e = \$.CGEventCreateMouseEvent(null, t, \$.CGPointMake(x, y), 0); \$.CGEventSetIntegerValueField(e, 1, 1); post(e); };
+		ev(5, $1, $2); delay(0.2); ev(1, $1, $2); delay(0.1);
+		for (let i = 1; i <= 10; i++) { ev(6, $1 + ($3 - $1) * i / 10, $2 + ($4 - $2) * i / 10); delay(0.03); }
+		for (let t = 0; t < ${6:-0} * 10; t++) { ev(6, $3, $4); delay(0.1); }
+		if ($_space) { for (const down of [true, false]) { post(\$.CGEventCreateKeyboardEvent(null, 49, down)); delay(0.05); } delay(0.2); }
+		ev(2, $3, $4); delay(0.2);" >/dev/null 2>>"$RESULTS"
+}
+# Drags from $1 $2 to $3 $4, presses Space there when $6 is space, holds $5 s, then drops at once on $7 $8.
+drag_via() {
+	_space=false
+	[ "$6" = space ] && _space=true
+	osascript -l JavaScript -e "ObjC.import('CoreGraphics');
+		const ev = (t, x, y) => { const e = \$.CGEventCreateMouseEvent(null, t, \$.CGPointMake(x, y), 0); \$.CGEventSetIntegerValueField(e, 1, 1); \$.CGEventPost(0, e); };
+		ev(5, $1, $2); delay(0.2); ev(1, $1, $2); delay(0.1);
+		for (let i = 1; i <= 10; i++) { ev(6, $1 + ($3 - $1) * i / 10, $2 + ($4 - $2) * i / 10); delay(0.03); }
+		if ($_space) { for (const down of [true, false]) { \$.CGEventPost(0, \$.CGEventCreateKeyboardEvent(null, 49, down)); delay(0.05); } }
+		for (let t = 0; t < $5 * 10; t++) { ev(6, $3, $4); delay(0.1); }
+		ev(6, $7, $8); delay(0.05); ev(2, $7, $8); delay(0.2);" >/dev/null 2>>"$RESULTS"
+}
+# Drags from $1 $2 and holds at the point written in the file $3, which can change mid-drag; "drop" there drops, and $4 s drops anyway.
+drag_steer() {
+	osascript -l JavaScript -e "ObjC.import('CoreGraphics');
+		const ev = (t, x, y) => { const e = \$.CGEventCreateMouseEvent(null, t, \$.CGPointMake(x, y), 0); \$.CGEventSetIntegerValueField(e, 1, 1); \$.CGEventPost(0, e); };
+		const read = () => { const s = \$.NSString.stringWithContentsOfFileEncodingError('$3', 4, null); return s.isNil() ? '' : s.js.trim(); };
+		let x = $1, y = $2;
+		ev(5, x, y); delay(0.2); ev(1, x, y); delay(0.1);
+		for (let t = 0; t < $4 * 10; t++) {
+			const at = read();
+			if (at === 'drop') break;
+			const [nx, ny] = at.split(' ').map(Number);
+			if (nx > 0 && ny > 0 && (nx !== x || ny !== y)) { for (let i = 1; i <= 10; i++) { ev(6, x + (nx - x) * i / 10, y + (ny - y) * i / 10); delay(0.03); } x = nx; y = ny; }
+			ev(6, x, y); delay(0.1);
+		}
+		ev(2, x, y); delay(0.2);" >/dev/null 2>>"$RESULTS"
 }
 # A failed try can leave the button down, which would turn the next click into a drag.
 release_mouse() {
@@ -1419,7 +1738,7 @@ elif [ -z "$ONLY" ]; then
 	check "ticker shows its command" 'lk_has "$FW" "while true; do date; sleep 5; done"'
 	check "a note is under the list" 'lk_has "$FW" "Tasks and terminals keep running in the background."'
 	check "ticker opens its window when started" '{ [ -z "$(lk_find "$FW" AXButton terminal.task.ticker.start)" ] || lk_press "$FW" terminal.task.ticker.start; } && wait_until 15 "ticker to run" "has_session ticker" && lk_wait "fixture: ticker — while true; do date; sleep 5; done" 20'
-	check "ticker's row has an attached pill and Show" 'lk_find "$FW" "*" terminal.task.ticker.state | grep -q . && wait_until 10 "Show ticker" "lk_find \"\$FW\" AXButton \"Show ticker\" | grep -q ."'
+	check "ticker's row has an attached pill and Show" 'wait_until 10 "ticker'\''s state pill" "lk_find \"\$FW\" \"*\" terminal.task.ticker.state | grep -q ." && wait_until 10 "Show ticker" "lk_find \"\$FW\" AXButton \"Show ticker\" | grep -q ."'
 	check "the ticker session runs in the container" 'has_session ticker'
 	if check "the ticker window is open" 'TW="fixture: ticker — while true; do date; sleep 5; done"; keep TW; { lk_windows | grep -qxF "$TW" || lk_press "$FW" terminal.task.ticker.open; } && lk_wait "$TW" 20'; then
 		check "the ticker window prints the date" 'wait_until 15 "a date" "[ \"\$(year_count \"\$TW\")\" -gt 0 ]"'
@@ -1441,7 +1760,7 @@ elif [ -z "$ONLY" ]; then
 	fi
 	# check ends after 3 s, so its checks press Start themselves when it shows, which a retry needs too.
 	check "check runs and opens its window when started" '{ [ -z "$(lk_find "$FW" AXButton terminal.task.check.start)" ] || lk_press "$FW" terminal.task.check.start; } && wait_until 10 "check to run" "has_session check" && wait_win_like "fixture: check — " 10'
-	check "check shows exited after it ends and Command-R" 'wait_until 25 "check to exit" "lk_key \"\$FW\" r \"command down\"; [ \"\$(row_state \"\$FW\" task check)\" = exited ]"'
+	check "check shows exited after it ends and Command-R" 'wait_until 25 "check to exit" "lk_key \"\$FW\" r \"command down\"; [ \"\$(row_state \"\$FW\" task check)\" = exited ]" || { says "check row" "$(lk_label "$FW" AXGroup terminal.task.check)"; says "sessions" "$(devcontainer exec --workspace-folder "$FIX" abduco 2>&1 | paste -sd "|" -)"; says "windows" "$(lk_windows | paste -sd "|" -)"; false; }'
 	check "the check window closed" 'CK=$(win_like "fixture: check — "); { [ -z "$CK" ] || lk_close "$CK"; } && wait_until 10 "the check window to close" "[ -z \"\$(win_like \"fixture: check — \")\" ]"'
 	check "check has Start again" 'lk_find "$FW" AXButton terminal.task.check.start | grep -q .'
 	check "check runs again when started again" '{ [ -z "$(lk_find "$FW" AXButton terminal.task.check.start)" ] || lk_press "$FW" terminal.task.check.start; } && wait_until 10 "check to run" "[ \"\$(row_state \"\$FW\" task check)\" = attached ]" && wait_win_like "fixture: check — " 10'
@@ -1516,7 +1835,7 @@ m4_memory_and_idle() {
 	check "no git child process is left" '[ -z "$(git_children "$pid")" ]'
 }
 
-case "$ONLY" in m4 | m5 | m6 | m6-budget | memory | host) ;; *)
+case "$ONLY" in m4 | m5 | m6 | m6-budget | memory | host | files) ;; *)
 	echo "== M3 Changes and Files"
 	check "Changes says No changes / Working tree matches HEAD." 'lk_press "$FW" rail.changes AXRadioButton && { wait_has "$FW" "No changes" 15 || { says "git status" "$(git -C "$FIX" status --porcelain | paste -sd "|" -)"; false; }; } && lk_has "$FW" "Working tree matches HEAD."'
 	check "Changes shows mount/marker as modified, with its added count (made from the container while Lookout was behind)" 'back_to_terminal; [ -e "$FIX/m3-new.ts" ] || devcontainer exec --workspace-folder "$FIX" sh -c "printf \"one\\ntwo\\nthree\\n\" >m3-new.ts && echo changed >>mount/marker && mkdir -p m3-ignored && printf \"*\\n\" >m3-ignored/.gitignore && echo x >m3-ignored/out.bin" >/dev/null; lk_front "$FW"; says "Changes selected" "$(lk_value "$FW" AXRadioButton rail.changes)"; lk_press "$FW" rail.changes AXRadioButton; marker_add=$(git -C "$FIX" diff --numstat -- mount/marker | cut -f1); keep marker_add; says added "+$marker_add"; change_is mount/marker modified 15 && row_has "$FW" marker "+$marker_add"'
@@ -1561,7 +1880,194 @@ case "$ONLY" in m4 | m5 | m6 | m6-budget | memory | host) ;; *)
 	;;
 esac
 
-case "$ONLY" in m3 | m5 | m6 | m6-budget | host) ;; *)
+case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host) ;; *)
+	echo "== Files drag and keys"
+	if check "files-test is made and shows in Files" 'lk_press "$FW" rail.files AXRadioButton && make_files_test && files_row_shows folder.files-test 15'; then
+		check "↓ with nothing selected selects the first row" 'files_none && first=$(files_rows | head -1) && says "first row" "$first" && lk -e "key code 125" >/dev/null && files_selected_is "$first"'
+		check "↑ with nothing selected selects the last row" 'files_none && last=$(files_rows | tail -1) && says "last row" "$last" && lk -e "key code 126" >/dev/null && files_selected_is "$last"'
+		check "Shift-↓ twice from a.txt selects it and the two rows under it" 'files_test_at open && files_down_to files-test/a.txt && want=$(files_rows | grep -A2 -xF files-test/a.txt | paste -sd " " -) && says "a.txt and the two rows under it" "$want" && lk -e "key code 125 using shift down" -e "key code 125 using shift down" >/dev/null && files_selected_is "$want"'
+		check "→ on files-test opens it" 'files_test_at closed && lk -e "key code 124" >/dev/null && files_row_shows file.files-test/a.txt'
+		check "← on the open files-test closes it" 'files_test_at open && lk -e "key code 123" >/dev/null && files_row_gone file.files-test/a.txt && files_selected_is files-test'
+		check "← on files-test/a.txt selects files-test" 'files_test_at open && files_down_to files-test/a.txt && lk -e "key code 123" >/dev/null && files_selected_is files-test'
+		check "Option-→ on files-test opens it and every folder inside it" 'files_test_at closed && lk -e "key code 124 using option down" >/dev/null && files_row_shows file.files-test/box/inner.txt && files_row_shows file.files-test/many/f01.txt'
+		check "Return opens the name field on files-test, and Escape closes it" 'files_test_at closed && lk -e "key code 36" >/dev/null && wait_until 5 "the name field" "lk_find \"\$FW\" AXTextField files.rename | grep -q ." && lk -e "key code 53" >/dev/null && wait_until 5 "the name field to close" "! lk_find \"\$FW\" AXTextField files.rename | grep -q ." && [ -d "$FIX/files-test" ]'
+		check "Command-↓ on files-test/a.txt opens its file window" 'if lk_windows | grep -qxF "a.txt — fixture"; then lk_close "a.txt — fixture"; wait_until 5 "the a.txt window from before to close" "! lk_windows | grep -qxF \"a.txt — fixture\"" || return 1; fi; files_test_at open && files_down_to files-test/a.txt && lk -e "key code 125 using command down" >/dev/null && lk_wait "a.txt — fixture" 10 && lk_close "a.txt — fixture" && wait_until 5 "the a.txt window to close" "! lk_windows | grep -qxF \"a.txt — fixture\""'
+		check "Command-↑ on files-test/a.txt selects files-test" 'files_test_at open && files_down_to files-test/a.txt && lk -e "key code 126 using command down" >/dev/null && files_selected_is files-test'
+		check "typing re selects files-test/README.md" 'files_test_at open && lk -e "keystroke \"re\"" >/dev/null && files_selected_is files-test/README.md'
+		check "Command-A selects every row" 'files_test_at open && lk -e "keystroke \"a\" using command down" >/dev/null && files_all_selected'
+		if check "Space on files-test/a.txt opens Quick Look titled a.txt" 'quick_look_closed && files_test_at open && files_down_to files-test/a.txt && lk -e "key code 49" >/dev/null && lk_wait a.txt 5'; then
+			if check "↓ in Quick Look shows b.txt and selects files-test/b.txt" 'lk -e "key code 125" >/dev/null && wait_until 5 "the Quick Look title b.txt" "lk_windows | grep -qxF b.txt && ! lk_windows | grep -qxF a.txt" && files_selected_is files-test/b.txt'; then
+				check "Space again closes Quick Look" 'lk -e "key code 49" >/dev/null && wait_until 5 "Quick Look to close" "! lk_windows | grep -qxF b.txt"'
+			else
+				skip "Space closing Quick Look" "↓ moving Quick Look to b.txt"
+			fi
+		else
+			skip "↓ in Quick Look, and Space closing it" "Space opening Quick Look on a.txt"
+		fi
+		if check "renaming files-test/a.txt to a2.txt makes Edit show Undo Rename" '{ [ ! -e "$FIX/files-test/a2.txt" ] || mv "$FIX/files-test/a2.txt" "$FIX/files-test/a.txt"; } && files_test_at open && files_down_to files-test/a.txt && files_rename_to a2.txt && wait_until 5 "a2.txt on disk" "[ -f \"\$FIX/files-test/a2.txt\" ] && [ ! -e \"\$FIX/files-test/a.txt\" ]" && undo_item_is "Undo Rename"'; then
+			check "⌘Z brings back a.txt, ⌘⇧Z makes a2.txt again, and ⌘Z brings back a.txt" 'lk_front "$FW" && lk -e "keystroke \"z\" using command down" >/dev/null && wait_until 5 "a.txt back on disk" "[ -f \"\$FIX/files-test/a.txt\" ] && [ ! -e \"\$FIX/files-test/a2.txt\" ]" && lk -e "keystroke \"z\" using {command down, shift down}" >/dev/null && wait_until 5 "a2.txt on disk again" "[ -f \"\$FIX/files-test/a2.txt\" ] && [ ! -e \"\$FIX/files-test/a.txt\" ]" && lk -e "keystroke \"z\" using command down" >/dev/null && wait_until 5 "a.txt back on disk again" "[ -f \"\$FIX/files-test/a.txt\" ] && [ ! -e \"\$FIX/files-test/a2.txt\" ]"'
+		else
+			skip "⌘Z and ⌘⇧Z on the rename" "renaming a.txt to a2.txt with Undo Rename in Edit"
+		fi
+		if check "⌘⌫ on files-test/b.txt makes Edit show Undo Move of “b.txt”" '{ [ -f "$FIX/files-test/b.txt" ] || echo b.txt >"$FIX/files-test/b.txt"; } && files_test_at open && files_down_to files-test/b.txt && lk -e "key code 51 using command down" >/dev/null && wait_until 5 "b.txt to leave the disk" "[ ! -e \"\$FIX/files-test/b.txt\" ]" && undo_item_is "Undo Move of “b.txt”"'; then
+			check "⌘Z puts b.txt back" 'lk_front "$FW" && lk -e "keystroke \"z\" using command down" >/dev/null && wait_until 5 "b.txt back on disk" "[ -f \"\$FIX/files-test/b.txt\" ]" && files_row_shows file.files-test/b.txt'
+		else
+			skip "⌘Z putting b.txt back" "b.txt moved to the Trash with Undo Move of “b.txt” in Edit"
+		fi
+		if check "New File then Escape makes Edit show Undo New File" 'rm -rf "$FIX/files-test/untitled"; files_test_at open && lk_press "$FW" files.newFile && wait_until 5 "the name field" "lk_find \"\$FW\" AXTextField files.rename | grep -q ." && lk_front "$FW" && lk -e "key code 53" >/dev/null && wait_until 5 "the name field to close" "! lk_find \"\$FW\" AXTextField files.rename | grep -q ." && [ -f "$FIX/files-test/untitled" ] && undo_item_is "Undo New File"'; then
+			check "⌘Z removes untitled" 'lk_front "$FW" && lk -e "keystroke \"z\" using command down" >/dev/null && wait_until 5 "untitled to leave the disk" "[ ! -e \"\$FIX/files-test/untitled\" ]" && files_row_gone file.files-test/untitled'
+		else
+			skip "⌘Z removing untitled" "New File then Escape with Undo New File in Edit"
+		fi
+		if check "renaming files-test/a.txt to a3.txt, then deleting a3.txt outside Lookout" 'rm -f "$FIX/files-test/a3.txt"; { [ -f "$FIX/files-test/a.txt" ] || echo a.txt >"$FIX/files-test/a.txt"; } && files_test_at open && files_down_to files-test/a.txt && files_rename_to a3.txt && wait_until 5 "a3.txt on disk" "[ -f \"\$FIX/files-test/a3.txt\" ]" && rm "$FIX/files-test/a3.txt"'; then
+			check "⌘Z shows Couldn't undo Rename, and Edit no longer shows Undo Rename" 'lk_front "$FW" && lk -e "keystroke \"z\" using command down" >/dev/null && wait_has "$FW" "$UNDO_FAILED" 5 && ! undo_item_is "Undo Rename"'
+		else
+			skip "the failed undo toast and menu" "a.txt renamed to a3.txt and a3.txt deleted"
+		fi
+		if check "typing xy in the name field on files-test/a.txt" '{ [ -f "$FIX/files-test/a.txt" ] || echo a.txt >"$FIX/files-test/a.txt"; } && files_test_at open && files_down_to files-test/a.txt && lk -e "key code 36" >/dev/null && wait_until 5 "the name field" "lk_find \"\$FW\" AXTextField files.rename | grep -q ." && lk_front "$FW" && lk -e "keystroke \"xy\"" >/dev/null && wait_until 5 "xy in the name field" "[ \"\$(lk_value \"\$FW\" AXTextField files.rename)\" = xy ]"'; then
+			check "⌘Z in the name field leaves it open with x" 'lk_front "$FW" && lk -e "keystroke \"z\" using command down" >/dev/null && wait_until 5 "x in the name field" "[ \"\$(lk_value \"\$FW\" AXTextField files.rename)\" = x ]" || { says "name field" "$(lk_value "$FW" AXTextField files.rename)"; false; }'
+		else
+			skip "⌘Z in the name field" "xy typed in the name field"
+		fi
+		check "Escape closes the name field and a.txt keeps its name" 'if lk_find "$FW" AXTextField files.rename | grep -q .; then lk_front "$FW" && lk -e "key code 53" >/dev/null && wait_until 5 "the name field to close" "! lk_find \"\$FW\" AXTextField files.rename | grep -q ." || return 1; fi; [ -f "$FIX/files-test/a.txt" ]'
+		if check "⌘C on files-test/a.txt puts its file on the pasteboard" 'printf "" | pbcopy && { [ -f "$FIX/files-test/a.txt" ] || echo a.txt >"$FIX/files-test/a.txt"; } && files_test_at open && files_down_to files-test/a.txt && lk -e "keystroke \"c\" using command down" >/dev/null && pasteboard_is "$FIX/files-test/a.txt"'; then
+			if check "a Finder window opens at build/files-finder, right of the fixture window" 'finder_close && rm -rf "$FINDER_DIR" && mkdir -p "$FINDER_DIR" && echo from-finder.txt >"$FINDER_DIR/from-finder.txt" && finder_open "$FINDER_DIR"'; then
+				check "⌘V in Finder makes files-finder/a.txt" 'finder_key v && wait_until 5 "files-finder/a.txt on disk" "[ -f \"\$FINDER_DIR/a.txt\" ]"'
+				if check "⌘C on from-finder.txt in Finder, then ⌘V in Lookout on box, makes box/from-finder.txt and the Finder file stays" 'rm -f "$FIX/files-test/box/from-finder.txt"; finder_select from-finder.txt && finder_key c && pasteboard_is "$FINDER_DIR/from-finder.txt" && files_test_at open && files_down_to files-test/box && lk -e "keystroke \"v\" using command down" >/dev/null && wait_until 5 "box/from-finder.txt on disk" "[ -f \"\$FIX/files-test/box/from-finder.txt\" ]" && [ -f "$FINDER_DIR/from-finder.txt" ]'; then
+					check "⌥⌘V in Lookout on files-test moves from-finder.txt out of files-finder" 'rm -f "$FIX/files-test/from-finder.txt"; files_test_at open && lk -e "keystroke \"v\" using {command down, option down}" >/dev/null && wait_until 5 "from-finder.txt to move into files-test" "[ -f \"\$FIX/files-test/from-finder.txt\" ] && [ ! -e \"\$FINDER_DIR/from-finder.txt\" ]"'
+				else
+					skip "⌥⌘V moving a Finder file" "from-finder.txt copied in Finder and pasted on box"
+				fi
+				if check "dragging the unselected files-test/README.md to the Finder window puts it in files-finder" 'rm -f "$FINDER_DIR/README.md"; { [ -f "$FIX/files-test/README.md" ] || echo README.md >"$FIX/files-test/README.md"; } && files_test_at open && files_row_shows file.files-test/README.md && from=$(lk_find "$FW" AXButton files.file.files-test/README.md | head -1) && says "README.md row at" "${from:-none}" && [ -n "$from" ] && to=$(finder_drop_point) && lk_front "$FW" && drag_to $from $to - 1 && wait_until 5 "files-finder/README.md on disk" "[ -f \"\$FINDER_DIR/README.md\" ]" && says "files-test/README.md still in files-test" "$([ -f "$FIX/files-test/README.md" ] && echo yes || echo no)"'; then
+					# Finder moves on the same volume, and a moved row is gone, so its selection can't be read.
+					if [ -f "$FIX/files-test/README.md" ]; then
+						check "the dragged files-test/README.md is selected" 'files_selected_is files-test/README.md'
+					else
+						skip "the dragged files-test/README.md being selected" "files-test/README.md to stay in files-test"
+					fi
+				else
+					skip "the dragged files-test/README.md being selected" "README.md dragged into files-finder"
+				fi
+				check "dragging the folder files-test/drag-out with its selected x.txt to the Finder window carries only the folder" 'rm -rf "$FIX/files-test/drag-out" "$FINDER_DIR/drag-out" "$FINDER_DIR/x.txt"; mkdir "$FIX/files-test/drag-out" && echo x.txt >"$FIX/files-test/drag-out/x.txt" && files_test_at open && files_row_shows folder.files-test/drag-out && files_click folder.files-test/drag-out && files_row_shows file.files-test/drag-out/x.txt && files_selected_is files-test/drag-out && lk -e "key code 125 using shift down" >/dev/null && files_selected_is "files-test/drag-out files-test/drag-out/x.txt" && from=$(files_row_at folder.files-test/drag-out) && to=$(finder_drop_point) && lk_front "$FW" && drag_to $from $to - 1 && wait_until 5 "files-finder/drag-out/x.txt on disk" "[ -f \"\$FINDER_DIR/drag-out/x.txt\" ]" && says "drag pasteboard" "$(pasteboard_files drag | paste -sd "|" -)" && [ "$(pasteboard_files drag)" = "$FIX/files-test/drag-out" ] && [ ! -e "$FINDER_DIR/x.txt" ]; ok=$?; rm -rf "$FIX/files-test/drag-out" "$FINDER_DIR/drag-out" "$FINDER_DIR/x.txt"; files_row_gone folder.files-test/drag-out 10 || ok=1; [ $ok = 0 ]'
+			else
+				skip "⌘V in Finder, Finder files copied and moved into Lookout, and README.md dragged to Finder" "a Finder window at build/files-finder"
+			fi
+		else
+			skip "the Finder copy and paste checks, and README.md dragged to Finder" "a.txt's file on the pasteboard after ⌘C"
+		fi
+		check "the Finder window at files-finder closes and the folder is removed" 'finder_close && rm -rf "$FINDER_DIR"'
+		if check "dragging files-test/a.txt and b.txt onto the Dock's Trash moves both to the Trash and shows Moved 2 items to the Trash" '{ [ -f "$FIX/files-test/a.txt" ] || echo a.txt >"$FIX/files-test/a.txt"; } && { [ -f "$FIX/files-test/b.txt" ] || echo b.txt >"$FIX/files-test/b.txt"; } && files_test_at open && files_down_to files-test/a.txt && lk -e "key code 125 using shift down" >/dev/null && files_selected_is "files-test/a.txt files-test/b.txt" && from=$(lk_find "$FW" AXButton files.file.files-test/a.txt | head -1) && dock_on_main && trash=$(dock_rect Trash) && says "a.txt row; Trash in the Dock" "${from:-none}; ${trash:-none}" && [ -n "$from" ] && [ -n "$trash" ] && to=$(mid "$trash") && lk_front "$FW" && drag_to $from $to - 1 && wait_until 5 "a.txt and b.txt to leave the disk" "[ ! -e \"\$FIX/files-test/a.txt\" ] && [ ! -e \"\$FIX/files-test/b.txt\" ]" && wait_has "$FW" "Moved 2 items to the Trash" 5'; then
+			check "⌘Z puts a.txt and b.txt back" 'lk_front "$FW" && lk -e "keystroke \"z\" using command down" >/dev/null && wait_until 5 "a.txt and b.txt back on disk" "[ -f \"\$FIX/files-test/a.txt\" ] && [ -f \"\$FIX/files-test/b.txt\" ]"'
+		else
+			skip "⌘Z putting a.txt and b.txt back" "a.txt and b.txt dragged onto the Dock's Trash"
+		fi
+		# Accessibility lists an alternate item even while ⌥ is up, so its key and modifiers are read instead.
+		check "the Edit menu has Move Item Here ⌥⌘V right after Paste ⌘V" 'lk_front "$FW" && edit=$(lk_menu_items Edit) && pair=$(printf "%s\n" "$edit" | grep -A1 "^Paste|" | paste -sd ";" -) && { [ "$pair" = "Paste|v|0;Move Item Here|v|2" ] || { says "Paste and the item after it" "$pair"; says "Edit menu" "$(printf "%s" "$edit" | paste -sd ";" -)"; false; }; }'
+		if check "⌘D on files-test/a.txt makes a copy.txt and Edit shows Undo Duplicate of “a.txt”" 'rm -f "$FIX/files-test/a copy.txt"; { [ -f "$FIX/files-test/a.txt" ] || echo a.txt >"$FIX/files-test/a.txt"; } && files_test_at open && files_down_to files-test/a.txt && lk -e "keystroke \"d\" using command down" >/dev/null && wait_until 5 "a copy.txt on disk" "[ -f \"\$FIX/files-test/a copy.txt\" ]" && undo_item_is "Undo Duplicate of “a.txt”"'; then
+			check "⌘Z removes a copy.txt" 'lk_front "$FW" && lk -e "keystroke \"z\" using command down" >/dev/null && wait_until 5 "a copy.txt to leave the disk" "[ ! -e \"\$FIX/files-test/a copy.txt\" ]"'
+		else
+			skip "⌘Z removing a copy.txt" "⌘D making a copy.txt with Undo Duplicate of “a.txt” in Edit"
+		fi
+		if check "⌘V of a.txt on box, which has an a.txt, shows the name-clash sheet with Keep Both, Stop and Replace" 'clash_sheet_closed && { [ -f "$FIX/files-test/a.txt" ] || echo a.txt >"$FIX/files-test/a.txt"; } && echo box-a >"$FIX/files-test/box/a.txt" && rm -f "$FIX/files-test/box/a 2.txt" && files_test_at open && files_down_to files-test/a.txt && lk -e "keystroke \"c\" using command down" >/dev/null && pasteboard_is "$FIX/files-test/a.txt" && files_test_at open && files_down_to files-test/box && lk -e "keystroke \"v\" using command down" >/dev/null && clash_sheet_shows "$CLASH_COPY"'; then
+			if check "Keep Both makes box/a 2.txt and leaves box/a.txt as it was" 'clash_press "Keep Both" && wait_until 5 "box/a 2.txt on disk" "[ -f \"\$FIX/files-test/box/a 2.txt\" ]" && [ "$(cat "$FIX/files-test/box/a.txt")" = box-a ]'; then
+				if check "⌘V again with Replace leaves one box/a.txt, with a.txt in it" 'files_test_at open && files_down_to files-test/box && lk -e "keystroke \"v\" using command down" >/dev/null && clash_sheet_shows "$CLASH_COPY" && clash_press Replace && wait_until 5 "box/a.txt with a.txt in it" "[ \"\$(cat \"\$FIX/files-test/box/a.txt\")\" = a.txt ]" && [ ! -e "$FIX/files-test/box/a 3.txt" ]'; then
+					check "⌘Z brings back box/a.txt with box-a in it" 'lk_front "$FW" && lk -e "keystroke \"z\" using command down" >/dev/null && wait_until 5 "box/a.txt with box-a in it" "[ \"\$(cat \"\$FIX/files-test/box/a.txt\" 2>/dev/null)\" = box-a ]"'
+				else
+					skip "⌘Z after Replace" "Replace putting a.txt's content in box/a.txt"
+				fi
+			else
+				skip "Replace, and ⌘Z after it" "Keep Both making box/a 2.txt"
+			fi
+		else
+			skip "Keep Both, Replace, and ⌘Z after Replace" "the name-clash sheet on ⌘V of a.txt on box"
+		fi
+		if check "⌘V of a.txt and b.txt on box, which has both, shows the sheet with Apply to all" 'clash_sheet_closed && { [ -f "$FIX/files-test/b.txt" ] || echo b.txt >"$FIX/files-test/b.txt"; } && echo box-a >"$FIX/files-test/box/a.txt" && echo box-b >"$FIX/files-test/box/b.txt" && files_test_at open && files_down_to files-test/a.txt && lk -e "key code 125 using shift down" >/dev/null && files_selected_is "files-test/a.txt files-test/b.txt" && lk -e "keystroke \"c\" using command down" >/dev/null && pasteboard_is "$FIX/files-test/a.txt|$FIX/files-test/b.txt" && files_test_at open && files_down_to files-test/box && lk -e "keystroke \"v\" using command down" >/dev/null && clash_sheet_shows "$CLASH_COPY" && clash_has_apply_all'; then
+			check "checking Apply to all and pressing Stop leaves box as it was" 'before=$(box_state) && clash_apply_all && clash_press Stop && says "box before; after" "$before; $(box_state)" && [ "$(box_state)" = "$before" ]'
+		else
+			skip "Apply to all with Stop" "the sheet with Apply to all on ⌘V of a.txt and b.txt on box"
+		fi
+		check "⌘C on files-test, then ⌘V on files-test/box, shows $COPY_FAILED" 'clash_sheet_closed && files_test_at open && lk -e "keystroke \"c\" using command down" >/dev/null && pasteboard_is "$FIX/files-test" && files_down_to files-test/box && lk -e "keystroke \"v\" using command down" >/dev/null && wait_has "$FW" "$COPY_FAILED" 5 && [ ! -e "$FIX/files-test/box/files-test" ]'
+		if check "dragging files-test/a.txt onto box moves it into box, selects box/a.txt and opens box" 'drop_reset && files_test_at open && from=$(files_row_at file.files-test/a.txt) && to=$(files_row_at folder.files-test/box) && lk_front "$FW" && drag_to $from $to - 1 && wait_until 5 "a.txt to move into box" "[ -f \"\$FIX/files-test/box/a.txt\" ] && [ ! -e \"\$FIX/files-test/a.txt\" ]" && files_selected_is files-test/box/a.txt && files_row_shows file.files-test/box/inner.txt'; then
+			check "⌘Z after the drop puts a.txt back" 'undo_item_is "Undo Move of “a.txt”" && lk -e "keystroke \"z\" using command down" >/dev/null && wait_until 5 "a.txt back in files-test" "[ -f \"\$FIX/files-test/a.txt\" ] && [ ! -e \"\$FIX/files-test/box/a.txt\" ]"'
+		else
+			skip "⌘Z after a drop" "a.txt dragged onto box and moved into it"
+		fi
+		check "the same drag with ⌥ copies a.txt into box" 'drop_reset && files_test_at open && from=$(files_row_at file.files-test/a.txt) && to=$(files_row_at folder.files-test/box) && lk_front "$FW" && drag_to $from $to option 1 && wait_until 5 "box/a.txt on disk" "[ -f \"\$FIX/files-test/box/a.txt\" ]" && [ -f "$FIX/files-test/a.txt" ]'
+		check "dragging files-test/box/a.txt onto the files-test/b.txt row moves it into files-test" 'drop_reset && echo box-a >"$FIX/files-test/box/a.txt" && rm "$FIX/files-test/a.txt" && files_test_at open && files_click folder.files-test/box && files_row_shows file.files-test/box/a.txt && from=$(files_row_at file.files-test/box/a.txt) && to=$(files_row_at file.files-test/b.txt) && lk_front "$FW" && drag_to $from $to - 1 && wait_until 5 "box/a.txt to move into files-test" "[ \"\$(cat \"\$FIX/files-test/a.txt\" 2>/dev/null)\" = box-a ] && [ ! -e \"\$FIX/files-test/box/a.txt\" ]"'
+		check "dragging files-test/a.txt onto the empty part under the rows moves it to the top folder" 'drop_reset && files_test_at open && from=$(files_row_at file.files-test/a.txt) && to=$(files_empty_point) && lk_front "$FW" && drag_to $from $to - 1 && wait_until 5 "a.txt to move to the top folder" "[ -f \"\$FIX/a.txt\" ] && [ ! -e \"\$FIX/files-test/a.txt\" ]" && rm "$FIX/a.txt"'
+		check "dragging box onto the box/inner.txt row changes nothing on disk" 'drop_reset && files_test_at open && files_click folder.files-test/box && files_row_shows file.files-test/box/inner.txt && before=$(cd "$FIX/files-test" && find . | sort | paste -sd " " -) && from=$(files_row_at folder.files-test/box) && to=$(files_row_at file.files-test/box/inner.txt) && lk_front "$FW" && drag_to $from $to - 1 && files_row_shows file.files-test/box/inner.txt && ! clash_sheet_open && after=$(cd "$FIX/files-test" && find . | sort | paste -sd " " -) && says "files-test before; after" "$before; $after" && [ "$after" = "$before" ]'
+		if check "a clash on dropping a.txt onto box, which has an a.txt, shows the name-clash sheet" 'drop_reset && echo box-a >"$FIX/files-test/box/a.txt" && files_test_at open && from=$(files_row_at file.files-test/a.txt) && to=$(files_row_at folder.files-test/box) && lk_front "$FW" && drag_to $from $to - 1 && clash_sheet_shows "$CLASH_MOVE"'; then
+			check "Stop leaves a.txt and box/a.txt as they were" 'clash_press Stop && [ "$(cat "$FIX/files-test/a.txt")" = a.txt ] && [ "$(cat "$FIX/files-test/box/a.txt")" = box-a ]'
+		else
+			skip "Stop on the drop clash" "the name-clash sheet on dropping a.txt onto box"
+		fi
+		# Rows that come in during a drag wait for it to end, so the drop still lands on box.
+		# The 8 s hold springs box open first (when spring-loading is on), so the git change comes after the spring and must wait.
+		check "a new files-test/a-new/c.txt during a held drag onto box changes the Changes badge while the drag is held, the a-new row waits, a.txt still drops into box, and the a-new row shows after" 'held=1 dpid=; drop_reset && files_test_at open && from=$(files_row_at file.files-test/a.txt) && to=$(files_row_at folder.files-test/box) && badge=$(changes_badge) && says "Changes badge before" "${badge:-none}" && lk_front "$FW" && { drag_to $from $to - 8 & dpid=$!; } && wait_until 5 "the drag to hold over box" "pointer_held_at $to" && { spring_off || files_row_shows file.files-test/box/inner.txt 3; } && mkdir "$FIX/files-test/a-new" && echo c.txt >"$FIX/files-test/a-new/c.txt" && wait_until 6 "the Changes badge to change" "[ \"\$(changes_badge)\" != \"\$badge\" ]" && says "Changes badge during the drag" "$(changes_badge)" && [ -z "$(lk_find "$FW" AXButton files.folder.files-test/a-new)" ] && pointer_held_at $to && held=0; says "drag still held after the badge changed" "$([ $held = 0 ] && echo yes || echo no)"; [ -z "$dpid" ] || wait_until 12 "the drag to finish" "! kill -0 $dpid 2>/dev/null" || { kill $dpid 2>/dev/null; release_mouse; }; [ $held = 0 ] && wait_until 5 "a.txt to move into box" "[ -f \"\$FIX/files-test/box/a.txt\" ] && [ ! -e \"\$FIX/files-test/a.txt\" ]" && files_row_shows folder.files-test/a-new; ok=$?; rm -rf "$FIX/files-test/a-new"; [ $ok = 0 ]'
+		spring_at=$(spring_delay)
+		spring_hold=$(awk -v d="$spring_at" 'BEGIN { print d + 0.5 }')
+		spring_wait=$(awk -v d="$spring_at" 'BEGIN { w = int(d + 0.5); if (w < d + 0.5) w++; print w }')
+		if spring_off; then
+			skip "the spring-loading checks" "spring-loading is off in System Settings"
+		else
+			if check "holding a drag of a.txt over the closed box for the delay plus 0.5 s shows box/inner.txt" 'spring_pid=; drop_reset && files_test_at open && from=$(files_row_at file.files-test/a.txt) && box=$(files_row_at folder.files-test/box) && top=$(files_row_at folder.files-test) && says "spring-loading delay" "$spring_at s" && lk_front "$FW" && { drag_via $from $box $((spring_wait + 4)) - $top & spring_pid=$!; } && wait_until 5 "the drag to hold over box" "pointer_held_at $box" && files_row_shows file.files-test/box/inner.txt "$spring_wait" && pointer_held_at $box; ok=$?; [ $ok = 0 ] || { [ -z "$spring_pid" ] || kill "$spring_pid" 2>/dev/null; release_mouse; }; [ $ok = 0 ]'; then
+				check "releasing the drag on files-test closes box again" 'if wait_until 12 "the drag to finish" "! kill -0 $spring_pid 2>/dev/null"; then files_row_gone file.files-test/box/inner.txt && [ -f "$FIX/files-test/a.txt" ]; else kill "$spring_pid" 2>/dev/null; release_mouse; false; fi'
+				check "dropping a.txt into the sprung box leaves box open" 'drop_reset && files_test_at open && from=$(files_row_at file.files-test/a.txt) && to=$(files_row_at folder.files-test/box) && lk_front "$FW" && drag_to $from $to - "$spring_hold" && wait_until 5 "a.txt to move into box" "[ -f \"\$FIX/files-test/box/a.txt\" ] && [ ! -e \"\$FIX/files-test/a.txt\" ]" && files_row_shows file.files-test/box/inner.txt'
+				# Every finished drop opens its folder, so only box closing shows the keep or close choice.
+				if check "one drag springs box, then many, and drops a.txt into many" 'steer_pid=; steer="$HERE/build/steer-point"; rm -f "$FIX/files-test/many/a.txt" && drop_reset && files_test_at open && from=$(files_row_at file.files-test/a.txt) && box=$(files_row_at folder.files-test/box) && echo "$box" >"$steer" && lk_front "$FW" && { drag_steer $from "$steer" 20 & steer_pid=$!; } && wait_until 5 "the drag to hold over box" "pointer_held_at $box" && files_row_shows file.files-test/box/inner.txt "$spring_wait" && many=$(files_row_at folder.files-test/many) && echo "$many" >"$steer" && wait_until 3 "the drag to hold over many" "pointer_held_at $many" && files_row_shows file.files-test/many/f01.txt "$spring_wait" && files_row_shows file.files-test/box/inner.txt 1 && echo drop >"$steer" && wait_until 5 "the drag to finish" "! kill -0 $steer_pid 2>/dev/null" && wait_until 5 "a.txt to move into many" "[ -f \"\$FIX/files-test/many/a.txt\" ] && [ ! -e \"\$FIX/files-test/a.txt\" ]"; ok=$?; [ $ok = 0 ] || { [ -z "$steer_pid" ] || kill "$steer_pid" 2>/dev/null; release_mouse; }; rm -f "$steer"; [ $ok = 0 ]'; then
+					check "after the drop into many, many stays open and box is closed again" 'files_row_shows file.files-test/many/f01.txt && files_row_gone file.files-test/box/inner.txt'
+				else
+					skip "many staying open and box closing after the drop into many" "one drag springing box, then many, and dropping a.txt into many"
+				fi
+				check "files-test is put back after the drop into many" 'rm -f "$FIX/files-test/many/a.txt" && drop_reset && lk_press "$FW" files.collapse && files_row_gone file.files-test/a.txt'
+			else
+				skip "box closing after the drag, the drop into a sprung box, and the drop into many after box and many spring" "box opening under a held drag"
+			fi
+			# Dropped on the row under box: box/inner.txt if Space opened box, many if not.
+			if awk -v d="$spring_at" 'BEGIN { exit !(d >= 0.4) }'; then
+				check "pressing Space while over box opens it at once" 'drop_reset && rm -f "$FIX/files-test/many/a.txt" && files_test_at open && says "row under box" "$(files_rows | grep -A1 -xF files-test/box | tail -1)" && [ "$(files_rows | grep -A1 -xF files-test/box | tail -1)" = files-test/many ] && from=$(files_row_at file.files-test/a.txt) && box=$(files_row_at folder.files-test/box) && under=$(files_row_at folder.files-test/many) && lk_front "$FW" && drag_via $from $box 0.1 space $under && wait_until 5 "a.txt to leave files-test" "[ ! -e \"\$FIX/files-test/a.txt\" ]" && says "a.txt in box; in many" "$([ -f "$FIX/files-test/box/a.txt" ] && echo yes || echo no); $([ -f "$FIX/files-test/many/a.txt" ] && echo yes || echo no)" && [ -f "$FIX/files-test/box/a.txt" ]; ok=$?; rm -f "$FIX/files-test/many/a.txt"; [ $ok = 0 ]'
+			else
+				skip "Space opening box at once" "a spring-loading delay of at least 0.4 s, to tell Space from the delay"
+			fi
+		fi
+		# The drop at the edge moves box into many, so box is put back after.
+		check "holding a drag of box at the list's bottom edge for 2 s, with many open, shows many/f60.txt" 'drop_reset && rm -rf "$FIX/files-test/many/box" && files_test_at open && files_click folder.files-test/many && files_row_shows file.files-test/many/f01.txt && { [ -z "$(lk_find "$FW" AXButton files.file.files-test/many/f60.txt)" ] || { says "many/f60.txt" "on screen before the drag"; false; }; } && from=$(files_row_at folder.files-test/box) && edge=$(files_bottom_edge) && lk_front "$FW" && drag_to $from $edge - 2 && files_row_shows file.files-test/many/f60.txt 2; ok=$?; rm -rf "$FIX/files-test/many/box"; drop_reset; [ $ok = 0 ]'
+		if check "a Finder window at files-finder shows from-finder.txt" 'finder_close && rm -rf "$FINDER_DIR" && mkdir -p "$FINDER_DIR" && echo from-finder.txt >"$FINDER_DIR/from-finder.txt" && finder_open "$FINDER_DIR" && wait_until 5 "from-finder.txt in the Finder window" "finder_item_at from-finder.txt | grep -q ."'; then
+			check "dragging from-finder.txt from Finder onto box moves it out of files-finder" 'drop_reset && { [ -f "$FINDER_DIR/from-finder.txt" ] || echo from-finder.txt >"$FINDER_DIR/from-finder.txt"; } && files_test_at open && to=$(files_row_at folder.files-test/box) && finder_front && from=$(finder_item_at from-finder.txt) && says "from-finder.txt in Finder at" "${from:-none}" && [ -n "$from" ] && outside "$(win_rect "$FW")" $from && outside "$(finder_rect)" $to && drag_to $from $to - 1 && wait_until 5 "from-finder.txt to move into box" "[ -f \"\$FIX/files-test/box/from-finder.txt\" ] && [ ! -e \"\$FINDER_DIR/from-finder.txt\" ]"'
+			check "the same Finder drag with ⌥ copies from-finder.txt into box, and it stays in files-finder" 'drop_reset && { [ -f "$FINDER_DIR/from-finder.txt" ] || echo from-finder.txt >"$FINDER_DIR/from-finder.txt"; } && files_test_at open && to=$(files_row_at folder.files-test/box) && finder_front && from=$(finder_item_at from-finder.txt) && says "from-finder.txt in Finder at" "${from:-none}" && [ -n "$from" ] && outside "$(win_rect "$FW")" $from && outside "$(finder_rect)" $to && drag_to $from $to option 1 && wait_until 5 "box/from-finder.txt on disk" "[ -f \"\$FIX/files-test/box/from-finder.txt\" ]" && [ -f "$FINDER_DIR/from-finder.txt" ]'
+		else
+			skip "the Finder drags onto box" "a Finder window at files-finder showing from-finder.txt"
+		fi
+		check "the Finder window at files-finder closes, the folder is removed, and files-test is as it was" 'finder_close && rm -rf "$FINDER_DIR" && drop_reset'
+		check "dragging from the empty part up to the files-test/a.txt row selects every row from a.txt down" 'files_test_at open && want=$(files_rows | grep -xF -A999 files-test/a.txt | paste -sd " " -) && says "rows from a.txt down" "$want" && [ -n "$want" ] && from=$(files_empty_point) && to=$(files_row_at file.files-test/a.txt) && lk_front "$FW" && drag_to $from $to - 0 && files_selected_is "$want"'
+		check "the same box with ⌘ held, after files-test and a.txt are selected, keeps files-test, drops a.txt and adds the rows below it" 'files_test_at open && lk -e "key code 125 using shift down" >/dev/null && files_selected_is "files-test files-test/a.txt" && want="files-test $(files_rows | grep -xF -A999 files-test/a.txt | tail -n +2 | paste -sd " " -)" && says "files-test and the rows below a.txt" "$want" && [ "$want" != "files-test " ] && from=$(files_empty_point) && to=$(files_row_at file.files-test/a.txt) && lk_front "$FW" && drag_to $from $to command 0 && files_selected_is "$want"'
+		check "a plain click on the empty part clears the selection" 'files_test_at open && at=$(files_empty_point) && lk_front "$FW" && click_at $at && files_selected_is ""'
+		if check "files-test/big is made with 500 folders of 10 files" 'make_files_big && files_test_at open && files_row_shows folder.files-test/big 15' 60; then
+			# Shift-↓ puts the cursor on box, the row after big's last file, so the list scrolls that file into view.
+			if check "Option-→ on big and box shows big/d499/f9.txt within 5 s" 'files_test_at open && files_down_to files-test/big && lk -e "key code 125 using shift down" >/dev/null && files_selected_is "files-test/big files-test/box" && t0=$(date +%s) && lk -e "key code 124 using option down" >/dev/null && files_row_shows file.files-test/big/d499/f9.txt 5 && says "it showed in" "$(($(date +%s) - t0)) s"'; then
+				check "Lookout stays under 70 MB with big open" 'mb=$(mem_mb "$(app_pid)"); says footprint "$mb MB"; [ "$mb" -gt 0 ] && [ "$mb" -lt 70 ]'
+				check "← closes big" 'lk_front "$FW" && lk -e "key code 123" >/dev/null && files_row_shows folder.files-test/big && files_row_gone folder.files-test/big/d000'
+			else
+				skip "memory with big open, and ← closing big" "Option-→ showing big/d499/f9.txt"
+			fi
+		else
+			skip "Option-→ on big, memory with big open, and ← closing big" "files-test/big made"
+		fi
+	else
+		skip "the Files keys" "files-test made and shown in Files"
+	fi
+	check "⌘⇧. shows .git and ⌘⇧. again hides it" 'lk_press "$FW" rail.files AXRadioButton && files_hidden_off && files_toggle_hidden && files_row_shows file..git && files_toggle_hidden && files_row_gone file..git'
+	if check "with hidden items on, a fixture-b window opened after shows CVS" 'rm -rf "$FIXB/CVS" && mkdir "$FIXB/CVS" && lk_press "$FW" rail.files AXRadioButton && files_hidden_off && files_toggle_hidden && files_row_shows file..git && { lk_windows | grep -qxF "$BW" || lk_open_project "$FIXB"; } && lk_wait "$BW" 10 && lk_press "$BW" rail.files AXRadioButton && wait_until 15 "files.folder.CVS in fixture-b" "[ -n \"\$(lk_find \"\$BW\" AXButton files.folder.CVS)\" ]"'; then
+		check "⌘⇧. off hides .git in the fixture window and CVS in fixture-b" 'files_none && files_toggle_hidden && files_row_gone file..git && wait_until 5 "files.folder.CVS to leave fixture-b" "[ -z \"\$(lk_find \"\$BW\" AXButton files.folder.CVS)\" ]"'
+	else
+		skip "⌘⇧. off hiding .git and CVS" "CVS shown in fixture-b"
+	fi
+	check "hidden items are off, and the CVS folder and fixture-b window are gone" 'files_hidden_off && rm -rf "$FIXB/CVS" && { ! lk_windows | grep -qxF "$BW" || lk_close "$BW"; } && wait_until 5 "the fixture-b window to close" "! lk_windows | grep -qxF \"\$BW\""'
+	check "files-test is deleted and leaves Files" 'rm -rf "$FIX/files-test" && files_row_gone folder.files-test 15'
+	;;
+esac
+
+case "$ONLY" in m3 | m5 | m6 | m6-budget | host | files) ;; *)
 	echo "== M4 File and diff windows"
 	check "the M4 test changes are made" '[ -e "$FIX/m4-new.rs" ] || devcontainer exec --workspace-folder "$FIX" sh -c "printf \"fn main() {\n    // hi\n    let n = 3;\n}\n\" >m4-new.rs && echo changed >>mount/marker" >/dev/null; [ -e "$FIX/.devcontainer/devcontainer-lock.json.m4" ] || mv "$FIX/.devcontainer/devcontainer-lock.json" "$FIX/.devcontainer/devcontainer-lock.json.m4"; [ -e "$FIX/m4-new.rs" ] && [ -e "$FIX/.devcontainer/devcontainer-lock.json.m4" ]'
 	MW="marker — fixture"
@@ -1850,7 +2356,7 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ] || [ "$ONLY" = 
 
 	echo "== M6 Menus"
 	check "Lookout menu: About Lookout, a line, Change Project List Location…, a line, Quit Lookout ⌘Q" 'menu_is Lookout "$(printf "About Lookout||\n-||\nChange Project List Location…||\n-||\nQuit Lookout|q|0")"'
-	check "File menu: Open Project… ⌘O, Projects… ⇧⌘0" 'menu_is File "$(printf "Open Project…|o|0\nProjects…|0|1")"'
+	check "File menu: Open Project… ⌘O, Projects… ⇧⌘0, a line, Duplicate ⌘D, Move to Trash ⌘⌫" 'menu_is File "$(printf "Open Project…|o|0\nProjects…|0|1\n-||\nDuplicate|d|0\nMove to Trash|\b|0")"'
 	check "About Lookout opened a window with the Lookout name" 'lk_menu Lookout "About Lookout"; wait_until 5 "the About window" "lk -e \"return value of every static text of window 1\" | grep -q Lookout"'
 	# Command-W closes the front window, so it is pressed only while the front one is not a project, Projects, file or terminal window.
 	check "the About and Projects windows closed" 'case "$(front_window)" in "Lookout — "* | Projects | *" — fixture"* | "fixture: "*) ;; *) lk -e "keystroke \"w\" using command down" >/dev/null ;; esac; { ! lk_windows | grep -qx Projects || lk_close Projects; }; wait_until 5 "the Projects window to close" "! lk_windows | grep -qx Projects"'

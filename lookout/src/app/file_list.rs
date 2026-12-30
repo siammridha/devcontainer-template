@@ -1,34 +1,47 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::rc::Rc;
 use std::time::SystemTime;
 
-use objc2::rc::Retained;
+use block2::RcBlock;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{
     AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     sel,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSColor, NSControl, NSControlTextEditingDelegate, NSEvent, NSFocusRingType,
-    NSFont, NSFontAttributeName, NSFontDescriptor, NSFontWeightBold,
-    NSForegroundColorAttributeName, NSLayoutConstraintOrientation, NSMenu, NSMenuItem, NSRectFill,
-    NSResponder, NSScrollView, NSStrikethroughStyleAttributeName, NSTableColumn,
-    NSTableColumnResizingOptions, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
+    NSAccessibility, NSColor, NSControl, NSControlTextEditingDelegate, NSDragOperation,
+    NSDraggingInfo, NSDraggingSession, NSEvent, NSEventModifierFlags, NSEventType,
+    NSFilePromiseReceiver, NSFocusRingType, NSFont, NSFontAttributeName, NSFontDescriptor,
+    NSFontWeightBold, NSForegroundColorAttributeName, NSLayoutConstraintOrientation, NSMenu,
+    NSMenuItem, NSPasteboardTypeFileURL, NSPasteboardWriting, NSRectFill, NSResponder,
+    NSScrollView, NSStrikethroughStyleAttributeName, NSTableColumn, NSTableColumnResizingOptions,
+    NSTableView, NSTableViewDataSource, NSTableViewDelegate,
+    NSTableViewDraggingDestinationFeedbackStyle, NSTableViewDropOperation,
     NSTableViewGridLineStyle, NSTableViewSelectionHighlightStyle, NSTableViewStyle,
     NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTextView, NSView,
-    NSViewBoundsDidChangeNotification,
+    NSViewBoundsDidChangeNotification, NSWindowDelegate,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSBundle, NSData, NSDictionary,
-    NSEdgeInsets, NSIndexSet, NSNotification, NSNotificationCenter, NSNumber, NSPoint, NSRect,
-    NSSize, NSString, ns_string,
+    NSEdgeInsets, NSError, NSIndexSet, NSMutableIndexSet, NSNotification, NSNotificationCenter,
+    NSNumber, NSOperationQueue, NSPoint, NSRect, NSSize, NSString, NSURL, ns_string,
+};
+use objc2_quick_look_ui::{
+    QLPreviewItem, QLPreviewPanel, QLPreviewPanelDataSource, QLPreviewPanelDelegate,
 };
 
+use lookout::file_nav::Key;
+use lookout::file_ops;
 use lookout::git::{self, Status};
 use lookout::icons::Icon;
-use lookout::tree::{FileRow, Kind};
+use lookout::tree::{self, FileRow, Kind};
 
+use super::file_actions::file_urls;
+use super::files_table::FilesTable;
 use super::style::{
     ButtonStyle, DIM, GIT_ADDED, GIT_CONFLICT, GIT_DELETED, GIT_IGNORED, GIT_MODIFIED,
     GIT_UNTRACKED, GREEN, GlassButtonSpec, Icon as StyleIcon, RED, Rgba, SEL, VS_FOREGROUND, WHITE,
@@ -171,6 +184,11 @@ define_class!(
         #[unsafe(method_id(accessibilityLabel))]
         fn accessibility_label(&self) -> Option<Retained<NSString>> {
             Some(NSString::from_str(&self.ivars().label))
+        }
+
+        #[unsafe(method_id(accessibilityValue))]
+        fn accessibility_value(&self) -> Option<Retained<NSString>> {
+            self.ivars().selected.then(|| NSString::from_str("selected"))
         }
 
         // The press reloads the table, which would remove this cell during its own call.
@@ -459,8 +477,47 @@ pub struct ListIvars {
     /// The path whose name is being typed; rows that arrive meanwhile wait in `waiting`.
     renaming: RefCell<Option<String>>,
     waiting: RefCell<Option<(Vec<FileRow>, Vec<String>)>>,
+    dragging: RefCell<Option<Vec<String>>>,
+    drag_ended_in_trash: Cell<bool>,
     cancelled: Cell<bool>,
     renamed: RefCell<Option<Renamed>>,
+    pending_key: Cell<Option<Key>>,
+    pending_drop: RefCell<Option<PendingDrop>>,
+    drops: Cell<u32>,
+    drop_accepted: Cell<bool>,
+    springing: Cell<bool>,
+    pending_spring: RefCell<Option<String>>,
+    pending_box: RefCell<Option<(Vec<String>, bool)>>,
+}
+
+pub struct PendingDrop {
+    pub items: Vec<PathBuf>,
+    pub into: String,
+    pub copy: bool,
+    pub folder: Option<DropFolder>,
+    pub errors: Vec<(String, String)>,
+}
+
+pub struct DropFolder(PathBuf);
+
+impl Drop for DropFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+enum Dragged {
+    Files(Vec<PathBuf>),
+    Promises,
+}
+
+struct Receiving {
+    list: Weak<FileList>,
+    into: String,
+    folder: RefCell<Option<DropFolder>>,
+    left: Cell<usize>,
+    items: RefCell<Vec<PathBuf>>,
+    errors: RefCell<Vec<(String, String)>>,
 }
 
 /// A finished rename: the path, and the typed name unless Escape was pressed.
@@ -509,6 +566,116 @@ define_class!(
         fn number_of_rows(&self, _table: &NSTableView) -> isize {
             self.ivars().rows.borrow().len() as isize
         }
+
+        #[unsafe(method_id(tableView:pasteboardWriterForRow:))]
+        fn pasteboard_writer(
+            &self,
+            table: &NSTableView,
+            index: isize,
+        ) -> Option<Retained<ProtocolObject<dyn NSPasteboardWriting>>> {
+            self.drag_url(table, index).map(ProtocolObject::from_retained)
+        }
+
+        #[unsafe(method(tableView:draggingSession:willBeginAtPoint:forRowIndexes:))]
+        fn drag_will_begin(
+            &self,
+            table: &NSTableView,
+            _session: &NSDraggingSession,
+            _point: NSPoint,
+            indexes: &NSIndexSet,
+        ) {
+            let ivars = self.ivars();
+            if ivars.flat {
+                return;
+            }
+            let paths = ivars
+                .rows
+                .borrow()
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| indexes.containsIndex(*i))
+                .map(|(_, r)| r.path.clone())
+                .collect::<Vec<_>>();
+            ivars.dragging.replace(Some(tree::outermost(&paths)));
+            if let Some(target) = table.target() {
+                let _: () = unsafe { msg_send![&*target, filesDragBegan: self] };
+            }
+        }
+
+        #[unsafe(method(tableView:draggingSession:endedAtPoint:operation:))]
+        fn drag_ended(
+            &self,
+            table: &NSTableView,
+            _session: &NSDraggingSession,
+            _point: NSPoint,
+            operation: NSDragOperation,
+        ) {
+            let ivars = self.ivars();
+            if ivars.flat {
+                return;
+            }
+            let target = table.target();
+            if operation.contains(NSDragOperation::Delete) {
+                ivars.drag_ended_in_trash.set(true);
+                if let Some(target) = &target {
+                    let _: () = unsafe { msg_send![&**target, filesDraggedToTrash: self] };
+                }
+            }
+            ivars.dragging.replace(None);
+            if let Some((rows, selected)) = ivars.waiting.take() {
+                self.set(rows, selected);
+            }
+            if let Some(target) = &target {
+                let _: () = unsafe { msg_send![&**target, filesDragEnded: self] };
+            }
+        }
+
+        #[unsafe(method(tableView:validateDrop:proposedRow:proposedDropOperation:))]
+        fn validate_drop(
+            &self,
+            table: &NSTableView,
+            info: &ProtocolObject<dyn NSDraggingInfo>,
+            _row: isize,
+            _operation: NSTableViewDropOperation,
+        ) -> NSDragOperation {
+            self.ivars().drop_accepted.set(false);
+            let Some((_, into, copy)) = self.plan_drop(info) else {
+                return NSDragOperation::None;
+            };
+            let folder = self.index_of(&into).map_or(-1, |i| i as isize);
+            table.setDropRow_dropOperation(folder, NSTableViewDropOperation::On);
+            if copy {
+                NSDragOperation::Copy
+            } else {
+                NSDragOperation::Move
+            }
+        }
+
+        #[unsafe(method(tableView:acceptDrop:row:dropOperation:))]
+        fn accept_drop(
+            &self,
+            _table: &NSTableView,
+            info: &ProtocolObject<dyn NSDraggingInfo>,
+            _row: isize,
+            _operation: NSTableViewDropOperation,
+        ) -> bool {
+            let accepted = match self.plan_drop(info) {
+                Some((Dragged::Files(items), into, copy)) => {
+                    self.send_drop(PendingDrop {
+                        items,
+                        into,
+                        copy,
+                        folder: None,
+                        errors: Vec::new(),
+                    });
+                    true
+                }
+                Some((Dragged::Promises, into, _)) => self.receive(info, into),
+                None => false,
+            };
+            self.ivars().drop_accepted.set(accepted);
+            accepted
+        }
     }
 
     unsafe impl NSControlTextEditingDelegate for FileList {
@@ -544,6 +711,35 @@ define_class!(
 
     unsafe impl NSTextFieldDelegate for FileList {}
 
+    unsafe impl QLPreviewPanelDataSource for FileList {
+        #[unsafe(method(numberOfPreviewItemsInPreviewPanel:))]
+        fn number_of_preview_items(&self, _panel: &QLPreviewPanel) -> isize {
+            self.ivars().selected.borrow().len() as isize
+        }
+
+        #[unsafe(method_id(previewPanel:previewItemAtIndex:))]
+        fn preview_item(
+            &self,
+            _panel: &QLPreviewPanel,
+            index: isize,
+        ) -> Option<Retained<ProtocolObject<dyn QLPreviewItem>>> {
+            self.preview_url(index).map(ProtocolObject::from_retained)
+        }
+    }
+
+    unsafe impl NSWindowDelegate for FileList {}
+
+    unsafe impl QLPreviewPanelDelegate for FileList {
+        #[unsafe(method(previewPanel:handleEvent:))]
+        fn preview_panel_handle_event(&self, _panel: &QLPreviewPanel, event: &NSEvent) -> bool {
+            let key = event.r#type() == NSEventType::KeyDown;
+            if key {
+                let _: () = unsafe { msg_send![&*self.ivars().table, keyDown: event] };
+            }
+            key
+        }
+    }
+
     unsafe impl NSTableViewDelegate for FileList {
         #[unsafe(method_id(tableView:viewForTableColumn:row:))]
         fn view_for_row(
@@ -572,7 +768,63 @@ define_class!(
     }
 );
 
+// The panel does not retain its data source or delegate, so it must let go before this list is freed.
+impl Drop for FileList {
+    fn drop(&mut self) {
+        let mtm = self.mtm();
+        if !unsafe { QLPreviewPanel::sharedPreviewPanelExists(mtm) } {
+            return;
+        }
+        let Some(panel) = (unsafe { QLPreviewPanel::sharedPreviewPanel(mtm) }) else {
+            return;
+        };
+        // Raw pointers: retaining an object while it is being freed is not allowed.
+        let source: *mut AnyObject = unsafe { msg_send![&*panel, dataSource] };
+        let delegate: *mut AnyObject = unsafe { msg_send![&*panel, delegate] };
+        let this = (self as *const Self).cast::<AnyObject>();
+        if std::ptr::eq(source, this) || std::ptr::eq(delegate, this) {
+            unsafe {
+                panel.setDataSource(None);
+                panel.setDelegate(None);
+            }
+            panel.orderOut(None);
+        }
+    }
+}
+
+pub fn quick_look_shown(mtm: MainThreadMarker) -> Option<Retained<QLPreviewPanel>> {
+    if !unsafe { QLPreviewPanel::sharedPreviewPanelExists(mtm) } {
+        return None;
+    }
+    unsafe { QLPreviewPanel::sharedPreviewPanel(mtm) }.filter(|panel| panel.isVisible())
+}
+
 impl FileList {
+    fn drag_url(&self, table: &NSTableView, index: isize) -> Option<Retained<NSURL>> {
+        let ivars = self.ivars();
+        if ivars.flat {
+            return None;
+        }
+        let index = usize::try_from(index).ok()?;
+        let rows = ivars.rows.borrow();
+        let picked = table.selectedRowIndexes();
+        // A Finder drop would copy the folder and its dragged files too, so only the folder goes.
+        if picked.containsIndex(index)
+            && tree::in_picked_folder(&rows, index, |i| picked.containsIndex(i))
+        {
+            return None;
+        }
+        let path = ivars.project.join(&rows.get(index)?.path);
+        Some(NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy())))
+    }
+
+    fn preview_url(&self, index: isize) -> Option<Retained<NSURL>> {
+        let ivars = self.ivars();
+        let index = usize::try_from(index).ok()?;
+        let path = ivars.project.join(ivars.selected.borrow().get(index)?);
+        Some(NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy())))
+    }
+
     pub fn row(&self, index: isize) -> Option<FileRow> {
         let index = usize::try_from(index).ok()?;
         self.ivars().rows.borrow().get(index).cloned()
@@ -580,21 +832,45 @@ impl FileList {
 
     pub fn set(&self, rows: Vec<FileRow>, selected: Vec<String>) {
         let ivars = self.ivars();
-        // Reloading would end the typing in the rename field.
-        if ivars.renaming.borrow().is_some() {
+        let springing = ivars.springing.get();
+        let held = ivars.dragging.borrow().is_some() && !springing;
+        // Reloading would end the typing in the rename field, or move the rows under a held drag.
+        if ivars.renaming.borrow().is_some() || held {
             ivars.waiting.replace(Some((rows, selected)));
             return;
+        }
+        if springing {
+            ivars.waiting.take();
         }
         ivars.generation.set(ivars.generation.get().wrapping_add(1));
         ivars.checked.borrow_mut().clear();
         ivars.queue.borrow_mut().clear();
         if *ivars.rows.borrow() == rows && *ivars.selected.borrow() == selected {
+            self.mirror_selection();
             // A new file's text can change while git's output stays the same.
             return self.count_visible();
         }
         ivars.rows.replace(rows);
         ivars.selected.replace(selected);
         ivars.table.reloadData();
+        self.mirror_selection();
+    }
+
+    // The table drags its own (never drawn) selected rows, not `selected`.
+    fn mirror_selection(&self) {
+        let ivars = self.ivars();
+        if ivars.flat {
+            return;
+        }
+        let selected = ivars.selected.borrow();
+        let selected: HashSet<&str> = selected.iter().map(String::as_str).collect();
+        let indexes = NSMutableIndexSet::new();
+        for (i, row) in ivars.rows.borrow().iter().enumerate() {
+            if selected.contains(row.path.as_str()) {
+                indexes.addIndex(i);
+            }
+        }
+        ivars.table.selectRowIndexes_byExtendingSelection(&indexes, false);
     }
 
     /// Puts a name field on this path's row, with the name selected.
@@ -665,6 +941,210 @@ impl FileList {
 
     pub fn take_renamed(&self) -> Option<Renamed> {
         self.ivars().renamed.take()
+    }
+
+    pub fn set_key(&self, key: Key) {
+        self.ivars().pending_key.set(Some(key));
+    }
+
+    pub fn take_key(&self) -> Option<Key> {
+        self.ivars().pending_key.take()
+    }
+
+    pub fn dragged(&self) -> Vec<String> {
+        self.ivars().dragging.borrow().clone().unwrap_or_default()
+    }
+
+    // Leaves the drag open, so rows from the trashing still wait until it ends.
+    pub fn take_dragged(&self) -> Vec<String> {
+        self.ivars()
+            .dragging
+            .borrow_mut()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    pub fn take_ended_in_trash(&self) -> bool {
+        self.ivars().drag_ended_in_trash.take()
+    }
+
+    pub fn take_drop(&self) -> Option<PendingDrop> {
+        self.ivars().pending_drop.take()
+    }
+
+    pub fn take_drop_accepted(&self) -> bool {
+        self.ivars().drop_accepted.take()
+    }
+
+    // A sprung folder's rows must show during the held drag that `set` otherwise waits out.
+    pub fn spring(&self, show: impl FnOnce()) {
+        let springing = &self.ivars().springing;
+        springing.set(true);
+        show();
+        springing.set(false);
+    }
+
+    pub fn set_spring(&self, folder: String) {
+        self.ivars().pending_spring.replace(Some(folder));
+    }
+
+    pub fn take_spring(&self) -> Option<String> {
+        self.ivars().pending_spring.take()
+    }
+
+    pub fn set_boxed(&self, paths: Vec<String>, toggle: bool) {
+        self.ivars().pending_box.replace(Some((paths, toggle)));
+    }
+
+    pub fn take_boxed(&self) -> Option<(Vec<String>, bool)> {
+        self.ivars().pending_box.take()
+    }
+
+    pub fn closed_folder_at(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> Option<String> {
+        let index = self.row_under(info)?;
+        let rows = self.ivars().rows.borrow();
+        let row = rows.get(index)?;
+        matches!(row.kind, Kind::Folder { open: false, .. }).then(|| row.path.clone())
+    }
+
+    fn row_under(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> Option<usize> {
+        let table = &self.ivars().table;
+        let point = table.convertPoint_fromView(info.draggingLocation(), None);
+        usize::try_from(table.rowAtPoint(point)).ok()
+    }
+
+    fn send_drop(&self, drop: PendingDrop) {
+        let ivars = self.ivars();
+        ivars.pending_drop.replace(Some(drop));
+        if let Some(target) = ivars.table.target() {
+            let _: () = unsafe { msg_send![&*target, filesDropped: self] };
+        }
+    }
+
+    // Called on every pointer move of a drag, so no git reads or folder scans here.
+    fn plan_drop(
+        &self,
+        info: &ProtocolObject<dyn NSDraggingInfo>,
+    ) -> Option<(Dragged, String, bool)> {
+        let ivars = self.ivars();
+        if ivars.flat {
+            return None;
+        }
+        let into = file_ops::drop_dir(&ivars.rows.borrow(), self.row_under(info));
+        let board = info.draggingPasteboard();
+        let items = file_urls(&board);
+        if items.is_empty() {
+            board.availableTypeFromArray(&NSFilePromiseReceiver::readableDraggedTypes())?;
+            return Some((Dragged::Promises, into, true));
+        }
+        let option = NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option);
+        let movable = info
+            .draggingSourceOperationMask()
+            .contains(NSDragOperation::Move);
+        let copy = file_ops::drop_copies(file_ops::same_disk(&items[0], &ivars.project), option)
+            || !movable;
+        file_ops::can_drop(&items, &ivars.project.join(&into), copy).then_some((
+            Dragged::Files(items),
+            into,
+            copy,
+        ))
+    }
+
+    fn receive(&self, info: &ProtocolObject<dyn NSDraggingInfo>, into: String) -> bool {
+        let ivars = self.ivars();
+        let classes = NSArray::from_slice(&[NSFilePromiseReceiver::class()]);
+        let read = unsafe {
+            info.draggingPasteboard()
+                .readObjectsForClasses_options(&classes, None)
+        };
+        let receivers: Vec<Retained<NSFilePromiseReceiver>> = read
+            .map(|objects| {
+                objects
+                    .iter()
+                    .filter_map(|o| o.downcast::<NSFilePromiseReceiver>().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if receivers.is_empty() {
+            return false;
+        }
+        // Each window and tab has its own list and counter, so a name can already be taken.
+        let path = loop {
+            let n = ivars.drops.get();
+            ivars.drops.set(n.wrapping_add(1));
+            let path =
+                std::env::temp_dir().join(format!("lookout-drop-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => break path,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return false,
+            }
+        };
+        let destination = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+        let shared = Rc::new(Receiving {
+            list: Weak::new(self),
+            into,
+            folder: RefCell::new(Some(DropFolder(path))),
+            left: Cell::new(0),
+            items: RefCell::new(Vec::new()),
+            errors: RefCell::new(Vec::new()),
+        });
+        let state = Rc::clone(&shared);
+        let reader = RcBlock::new(move |url: NonNull<NSURL>, error: *mut NSError| {
+            if state.left.get() == 0 {
+                return;
+            }
+            let url = unsafe { url.as_ref() };
+            if let Some(error) = unsafe { error.as_ref() } {
+                let name = url.lastPathComponent().map(|n| n.to_string());
+                state.errors.borrow_mut().push((
+                    name.unwrap_or_default(),
+                    error.localizedDescription().to_string(),
+                ));
+            } else if let Some(path) = url.path() {
+                state
+                    .items
+                    .borrow_mut()
+                    .push(PathBuf::from(path.to_string()));
+            }
+            state.left.set(state.left.get() - 1);
+            if state.left.get() > 0 {
+                return;
+            }
+            let folder = state.folder.take();
+            if let Some(list) = state.list.load() {
+                list.send_drop(PendingDrop {
+                    items: state.items.take(),
+                    into: state.into.clone(),
+                    copy: true,
+                    folder,
+                    errors: state.errors.take(),
+                });
+            }
+        });
+        let options = NSDictionary::new();
+        let queue = NSOperationQueue::mainQueue();
+        for receiver in &receivers {
+            unsafe {
+                receiver.receivePromisedFilesAtDestination_options_operationQueue_reader(
+                    &destination,
+                    &options,
+                    &queue,
+                    &reader,
+                )
+            };
+        }
+        // fileNames is only filled once receiving has begun.
+        let files = receivers.iter().map(|r| r.fileNames().count().max(1)).sum();
+        shared.left.set(files);
+        true
+    }
+
+    pub fn reveal(&self, path: &str) {
+        if let Some(index) = self.index_of(path) {
+            self.ivars().table.scrollRowToVisible(index as isize);
+        }
     }
 
     fn count_visible(&self) {
@@ -833,7 +1313,11 @@ pub fn table(
         bottom: 4.0,
         right: 0.0,
     });
-    let table = NSTableView::initWithFrame(NSTableView::alloc(mtm), NSRect::ZERO);
+    let table = if flat {
+        NSTableView::initWithFrame(NSTableView::alloc(mtm), NSRect::ZERO)
+    } else {
+        Retained::into_super(FilesTable::new(mtm))
+    };
     let column = NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), ns_string!("file"));
     column.setResizingMask(NSTableColumnResizingOptions::AutoresizingMask);
     table.addTableColumn(&column);
@@ -861,8 +1345,17 @@ pub fn table(
         generation: Cell::new(0),
         renaming: RefCell::new(None),
         waiting: RefCell::new(None),
+        dragging: RefCell::new(None),
+        drag_ended_in_trash: Cell::new(false),
         cancelled: Cell::new(false),
         renamed: RefCell::new(None),
+        pending_key: Cell::new(None),
+        pending_drop: RefCell::new(None),
+        drops: Cell::new(0),
+        drop_accepted: Cell::new(false),
+        springing: Cell::new(false),
+        pending_spring: RefCell::new(None),
+        pending_box: RefCell::new(None),
     });
     let list: Retained<FileList> = unsafe { msg_send![super(list), init] };
     if flat {
@@ -876,6 +1369,24 @@ pub fn table(
                 Some(&clip),
             );
         }
+    } else {
+        table.setDraggingSourceOperationMask_forLocal(
+            NSDragOperation::Copy
+                | NSDragOperation::Move
+                | NSDragOperation::Generic
+                | NSDragOperation::Delete,
+            false,
+        );
+        table.setDraggingSourceOperationMask_forLocal(
+            NSDragOperation::Copy | NSDragOperation::Move,
+            true,
+        );
+        let types = NSFilePromiseReceiver::readableDraggedTypes()
+            .arrayByAddingObject(unsafe { NSPasteboardTypeFileURL });
+        table.registerForDraggedTypes(&types);
+        table.setDraggingDestinationFeedbackStyle(
+            NSTableViewDraggingDestinationFeedbackStyle::Regular,
+        );
     }
     unsafe {
         table.setDataSource(Some(ProtocolObject::from_ref(&*list)));
@@ -884,5 +1395,6 @@ pub fn table(
         table.setAction(Some(sel!(clickFile:)));
     }
     table.reloadData();
+    list.mirror_selection();
     (scroll, list)
 }

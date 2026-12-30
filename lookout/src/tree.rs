@@ -57,7 +57,7 @@ pub fn change_rows(changes: &[Change]) -> Vec<FileRow> {
 }
 
 // VS Code's default `files.exclude`.
-const HIDDEN: [&str; 6] = [".git", ".svn", ".hg", "CVS", ".DS_Store", "Thumbs.db"];
+pub const HIDDEN: [&str; 6] = [".git", ".svn", ".hg", "CVS", ".DS_Store", "Thumbs.db"];
 
 #[derive(Default)]
 struct Dir {
@@ -68,9 +68,9 @@ struct Dir {
 }
 
 impl Dir {
-    fn insert(&mut self, path: &str, ignored: bool) {
+    fn insert(&mut self, path: &str, ignored: bool, hidden: bool) {
         let (name, rest) = path.split_once('/').unwrap_or((path, ""));
-        if HIDDEN.contains(&name) {
+        if !hidden && HIDDEN.contains(&name) {
             return;
         }
         if !path.contains('/') {
@@ -82,7 +82,7 @@ impl Dir {
             dir.on_disk = true;
             dir.ignored = ignored;
         } else {
-            dir.insert(rest, ignored);
+            dir.insert(rest, ignored, hidden);
         }
     }
 }
@@ -95,6 +95,14 @@ impl Dir {
                 .get(name)
                 .is_some_and(|d| d.on_disk || d.has_dir(rest)),
             None => self.dirs.contains_key(path),
+        }
+    }
+
+    fn has_unlisted_hidden(&self, path: &str) -> bool {
+        let (name, rest) = path.split_once('/').unwrap_or((path, ""));
+        match self.dirs.get(name) {
+            Some(dir) => !rest.is_empty() && dir.has_unlisted_hidden(rest),
+            None => path.split('/').any(|n| HIDDEN.contains(&n)),
         }
     }
 }
@@ -110,6 +118,7 @@ pub fn tree_rows(
     expanded: &HashSet<String>,
     read_dir: &dyn Fn(&str) -> Vec<String>,
     new_folders: &[String],
+    show_hidden: bool,
 ) -> Vec<FileRow> {
     let deleted: HashSet<&str> = repo
         .changes
@@ -119,14 +128,15 @@ pub fn tree_rows(
         .collect();
     let mut root = Dir::default();
     for path in repo.files.iter().filter(|p| !deleted.contains(p.as_str())) {
-        root.insert(path, false);
+        root.insert(path, false, show_hidden);
     }
     for path in &repo.ignored {
-        root.insert(path, true);
+        root.insert(path, true, show_hidden);
     }
     for path in new_folders {
-        if !root.has_dir(path) {
-            root.insert(&format!("{path}/"), false);
+        // Inserting it would count the hidden folder as listed; reading that folder from disk finds it.
+        if !root.has_dir(path) && !root.has_unlisted_hidden(path) {
+            root.insert(&format!("{path}/"), false, show_hidden);
         }
     }
     let changed: BTreeMap<&str, &Change> =
@@ -136,8 +146,10 @@ pub fn tree_rows(
         changed: &changed,
         expanded,
         read_dir,
+        show_hidden,
     };
-    walk_with.walk(&root, "", 0, &mut rows);
+    walk_with.add_hidden(&mut root, "");
+    walk_with.walk(&mut root, "", 0, &mut rows);
     rows
 }
 
@@ -145,11 +157,25 @@ struct Walk<'a> {
     changed: &'a BTreeMap<&'a str, &'a Change>,
     expanded: &'a HashSet<String>,
     read_dir: &'a dyn Fn(&str) -> Vec<String>,
+    show_hidden: bool,
 }
 
 impl Walk<'_> {
-    fn walk(&self, dir: &Dir, prefix: &str, depth: usize, rows: &mut Vec<FileRow>) {
-        let mut dirs: Vec<_> = dir.dirs.iter().collect();
+    fn add_hidden(&self, dir: &mut Dir, path: &str) {
+        if !self.show_hidden {
+            return;
+        }
+        for entry in (self.read_dir)(path) {
+            let name = entry.trim_end_matches('/');
+            let listed = dir.dirs.contains_key(name) || dir.files.iter().any(|(f, _)| f == name);
+            if HIDDEN.contains(&name) && !listed {
+                dir.insert(&entry, true, true);
+            }
+        }
+    }
+
+    fn walk(&self, dir: &mut Dir, prefix: &str, depth: usize, rows: &mut Vec<FileRow>) {
+        let mut dirs: Vec<_> = dir.dirs.iter_mut().collect();
         dirs.sort_by(|a, b| by_name(a.0, b.0));
         for (name, sub) in dirs {
             let path = format!("{prefix}{name}");
@@ -177,10 +203,12 @@ impl Walk<'_> {
             if sub.on_disk {
                 let mut loaded = Dir::default();
                 for entry in (self.read_dir)(&path) {
-                    loaded.insert(&entry, sub.ignored);
+                    let hidden = HIDDEN.contains(&entry.trim_end_matches('/'));
+                    loaded.insert(&entry, sub.ignored || hidden, self.show_hidden);
                 }
-                self.walk(&loaded, &inside, depth + 1, rows);
+                self.walk(&mut loaded, &inside, depth + 1, rows);
             } else {
+                self.add_hidden(sub, &path);
                 self.walk(sub, &inside, depth + 1, rows);
             }
         }
@@ -280,6 +308,17 @@ pub fn outermost(paths: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Whether a picked row above `index` is a folder holding it, so dragging that folder already takes it.
+pub fn in_picked_folder(rows: &[FileRow], index: usize, picked: impl Fn(usize) -> bool) -> bool {
+    let Some(row) = rows.get(index) else {
+        return false;
+    };
+    rows[..index]
+        .iter()
+        .enumerate()
+        .any(|(i, r)| moved_path(&row.path, &r.path, "").is_some() && picked(i))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Badges {
     pub changes: usize,
@@ -369,7 +408,7 @@ mod tests {
 
     #[test]
     fn folders_start_closed() {
-        let rows = tree_rows(&repo(), &HashSet::new(), &no_disk, &[]);
+        let rows = tree_rows(&repo(), &HashSet::new(), &no_disk, &[], false);
         assert_eq!(
             names(&rows),
             [".devcontainer", "src", "Zeta", "package.json", "README.md"]
@@ -378,7 +417,13 @@ mod tests {
 
     #[test]
     fn opening_a_folder_shows_one_level() {
-        let rows = tree_rows(&repo(), &HashSet::from(["src".to_string()]), &no_disk, &[]);
+        let rows = tree_rows(
+            &repo(),
+            &HashSet::from(["src".to_string()]),
+            &no_disk,
+            &[],
+            false,
+        );
         assert_eq!(
             names(&rows),
             [
@@ -395,7 +440,7 @@ mod tests {
 
     #[test]
     fn folders_come_before_files_then_by_name() {
-        let rows = tree_rows(&repo(), &all_open(), &no_disk, &[]);
+        let rows = tree_rows(&repo(), &all_open(), &no_disk, &[], false);
         assert_eq!(
             names(&rows),
             [
@@ -415,7 +460,7 @@ mod tests {
 
     #[test]
     fn a_closed_folder_hides_its_rows_and_shows_the_closed_icon() {
-        let rows = tree_rows(&repo(), &HashSet::new(), &no_disk, &[]);
+        let rows = tree_rows(&repo(), &HashSet::new(), &no_disk, &[], false);
         let src = rows.iter().find(|r| r.path == "src").unwrap();
         assert_eq!(
             src.kind,
@@ -435,7 +480,7 @@ mod tests {
             .extend(["src/a.ts", "Zeta/gone.ts", "Zeta/kept.ts"].map(String::from));
         repo.changes.push(change("src/a.ts", Status::Untracked));
         repo.changes.push(change("Zeta/gone.ts", Status::Deleted));
-        let rows = tree_rows(&repo, &all_open(), &no_disk, &[]);
+        let rows = tree_rows(&repo, &all_open(), &no_disk, &[], false);
         let status = |path: &str| match &rows.iter().find(|r| r.path == path).unwrap().kind {
             Kind::Folder { status, .. } => *status,
             Kind::File { .. } => panic!("not a folder"),
@@ -453,7 +498,7 @@ mod tests {
             .extend(["Gone/a.ts", "src/gone.ts"].map(String::from));
         repo.changes.push(change("Gone/a.ts", Status::Deleted));
         repo.changes.push(change("src/gone.ts", Status::Deleted));
-        let rows = tree_rows(&repo, &all_open(), &no_disk, &[]);
+        let rows = tree_rows(&repo, &all_open(), &no_disk, &[], false);
         assert!(!rows.iter().any(|r| r.path.starts_with("Gone")));
         assert!(!rows.iter().any(|r| r.path == "src/gone.ts"));
         assert!(rows.iter().any(|r| r.path == "src/server.ts"));
@@ -461,7 +506,7 @@ mod tests {
 
     #[test]
     fn changed_files_carry_their_change() {
-        let rows = tree_rows(&repo(), &all_open(), &no_disk, &[]);
+        let rows = tree_rows(&repo(), &all_open(), &no_disk, &[], false);
         let file = rows.iter().find(|r| r.path == "README.md").unwrap();
         assert_eq!(
             file.kind,
@@ -498,7 +543,7 @@ mod tests {
         repo.ignored = ["build/", "debug.log", "src/cache.tmp"]
             .map(String::from)
             .to_vec();
-        let rows = tree_rows(&repo, &all_open(), &no_disk, &[]);
+        let rows = tree_rows(&repo, &all_open(), &no_disk, &[], false);
         assert_eq!(
             names(&rows),
             [
@@ -530,7 +575,7 @@ mod tests {
             _ => panic!("read {path}"),
         };
         let expanded = HashSet::from(["build".to_string()]);
-        let rows = tree_rows(&repo, &expanded, &read_dir, &[]);
+        let rows = tree_rows(&repo, &expanded, &read_dir, &[], false);
         let build: Vec<_> = rows
             .iter()
             .filter(|r| r.path.starts_with("build"))
@@ -551,7 +596,7 @@ mod tests {
             ]
         );
         let expanded = HashSet::from(["build".to_string(), "build/cache".to_string()]);
-        let rows = tree_rows(&repo, &expanded, &read_dir, &[]);
+        let rows = tree_rows(&repo, &expanded, &read_dir, &[], false);
         assert!(
             rows.iter()
                 .any(|r| r.path == "build/cache/deep.bin" && r.ignored)
@@ -564,7 +609,7 @@ mod tests {
         repo.files.push("nested/".to_string());
         let read_dir = |_: &str| vec!["main.rs".to_string()];
         let expanded = HashSet::from(["nested".to_string()]);
-        let rows = tree_rows(&repo, &expanded, &read_dir, &[]);
+        let rows = tree_rows(&repo, &expanded, &read_dir, &[], false);
         let nested: Vec<_> = rows
             .iter()
             .filter(|r| r.path.starts_with("nested"))
@@ -591,7 +636,7 @@ mod tests {
         repo.ignored = [".DS_Store", "build/"].map(String::from).to_vec();
         let read_dir = |_: &str| [".git/", "Thumbs.db", "a.o"].map(String::from).to_vec();
         let expanded = HashSet::from(["build".to_string()]);
-        let rows = tree_rows(&repo, &expanded, &read_dir, &[]);
+        let rows = tree_rows(&repo, &expanded, &read_dir, &[], false);
         let paths: Vec<_> = rows.iter().map(|r| r.path.as_str()).collect();
         assert!(paths.contains(&"build/a.o"));
         for hidden in [".DS_Store", "build/.git", "build/Thumbs.db"] {
@@ -607,7 +652,7 @@ mod tests {
             _ => Vec::new(),
         };
         let new = ["src/untitled folder".to_string(), "src/routes".to_string()];
-        let rows = tree_rows(&repo(), &expanded, &read_dir, &new);
+        let rows = tree_rows(&repo(), &expanded, &read_dir, &new, false);
         let names: Vec<_> = rows.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(
             names,
@@ -623,6 +668,84 @@ mod tests {
                 "README.md",
             ]
         );
+    }
+
+    fn hidden_rows(files: &[&str], on_disk: &[&str], show_hidden: bool) -> Vec<FileRow> {
+        let repo = Repo {
+            files: files.iter().map(|f| f.to_string()).collect(),
+            ..Repo::default()
+        };
+        let read_dir = |_: &str| on_disk.iter().map(|e| e.to_string()).collect();
+        tree_rows(&repo, &HashSet::new(), &read_dir, &[], show_hidden)
+    }
+
+    #[test]
+    fn hidden_names_stay_out_by_default() {
+        let rows = hidden_rows(&["a.txt", ".DS_Store"], &[".git/", "a.txt"], false);
+        assert_eq!(names(&rows), ["a.txt"]);
+    }
+
+    #[test]
+    fn show_hidden_adds_git_as_an_ignored_folder_and_keeps_ds_store() {
+        let rows = hidden_rows(&["a.txt", ".DS_Store"], &[".git/", "a.txt"], true);
+        assert_eq!(names(&rows), [".git", ".DS_Store", "a.txt"]);
+        assert!(matches!(rows[0].kind, Kind::Folder { .. }));
+        assert_eq!(ignored(&rows), [".git"]);
+    }
+
+    #[test]
+    fn show_hidden_adds_a_git_file() {
+        let rows = hidden_rows(&[], &[".git"], true);
+        assert_eq!(names(&rows), [".git"]);
+        assert!(matches!(rows[0].kind, Kind::File { .. }));
+        assert_eq!(ignored(&rows), [".git"]);
+    }
+
+    #[test]
+    fn show_hidden_does_not_list_a_name_twice() {
+        let rows = hidden_rows(&[".DS_Store", "CVS/Root"], &[".DS_Store", "CVS/"], true);
+        assert_eq!(names(&rows), ["CVS", ".DS_Store"]);
+        assert!(ignored(&rows).is_empty());
+    }
+
+    #[test]
+    fn show_hidden_reaches_open_folders_and_folders_read_from_disk() {
+        let repo = Repo {
+            files: ["src/a.rs", "nested/"].map(String::from).to_vec(),
+            ..Repo::default()
+        };
+        let read_dir = |path: &str| match path {
+            "src" => vec![".svn/".to_string(), "a.rs".to_string()],
+            "nested" => vec![".git/".to_string(), "b.rs".to_string()],
+            _ => Vec::new(),
+        };
+        let expanded: HashSet<String> = ["src", "nested"].map(String::from).into();
+        let rows = tree_rows(&repo, &expanded, &read_dir, &[], true);
+        assert_eq!(
+            names(&rows),
+            ["nested", "  .git", "  b.rs", "src", "  .svn", "  a.rs"]
+        );
+        assert_eq!(ignored(&rows), ["nested/.git", "src/.svn"]);
+    }
+
+    #[test]
+    fn show_hidden_keeps_git_gray_with_a_new_folder_inside() {
+        let repo = Repo::default();
+        let read_dir = |path: &str| match path {
+            "" => vec![".git/".to_string()],
+            ".git" => ["hooks/", "untitled folder/", "HEAD"]
+                .map(String::from)
+                .to_vec(),
+            _ => Vec::new(),
+        };
+        let expanded = HashSet::from([".git".to_string()]);
+        let new = [".git/untitled folder".to_string()];
+        let rows = tree_rows(&repo, &expanded, &read_dir, &new, true);
+        assert_eq!(
+            names(&rows),
+            [".git", "  hooks", "  untitled folder", "  HEAD"]
+        );
+        assert_eq!(ignored(&rows).len(), 4);
     }
 
     #[test]
@@ -686,6 +809,21 @@ mod tests {
             outermost(&paths),
             strings(&["src", "srcs.txt", "README.md"])
         );
+    }
+
+    #[test]
+    fn a_row_in_a_picked_folder_is_left_out_of_the_drag() {
+        let rows = tree_rows(&repo(), &all_open(), &no_disk, &[], false);
+        let at = |path: &str| rows.iter().position(|r| r.path == path).unwrap();
+        let picked = [at("src/routes"), at("src/routes/users.ts"), at("Zeta/a.ts")];
+        let carried = |path: &str| !in_picked_folder(&rows, at(path), |i| picked.contains(&i));
+        assert!(carried("src/routes"));
+        assert!(!carried("src/routes/users.ts"));
+        assert!(carried("Zeta/a.ts"));
+        let all = |_: usize| true;
+        assert!(in_picked_folder(&rows, at("src/routes/users.ts"), all));
+        assert!(!in_picked_folder(&rows, at("src"), all));
+        assert!(!in_picked_folder(&rows, at("package.json"), all));
     }
 
     fn strings(paths: &[&str]) -> Vec<String> {

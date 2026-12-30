@@ -1,5 +1,8 @@
+mod disk;
+mod file_actions;
 mod file_list;
 mod file_window;
+mod files_table;
 mod history_view;
 mod list_view;
 mod project_window;
@@ -38,6 +41,7 @@ use terminal_window::{Key, TerminalWindow};
 use toast::{Toaster, Tone};
 
 const LIST_FOLDER_KEY: &str = "ProjectListFolder";
+const SHOW_HIDDEN_KEY: &str = "show hidden items";
 // Tags the Window menu's separator that the window list follows.
 const WINDOW_LIST: isize = 1;
 
@@ -427,6 +431,17 @@ fn terminals_changed(path: &Path) {
     }
 }
 
+fn show_hidden() -> bool {
+    NSUserDefaults::standardUserDefaults().boolForKey(&NSString::from_str(SHOW_HIDDEN_KEY))
+}
+
+pub fn hidden_changed() {
+    let windows: Vec<_> = STATE.with(|s| s.project_windows.borrow().values().cloned().collect());
+    for window in windows {
+        window.hidden_changed();
+    }
+}
+
 /// A file or terminal window of this project opened, closed, minimized or came back.
 pub fn windows_changed(path: &Path) {
     if let Some(w) = STATE.with(|s| s.project_windows.borrow().get(path).cloned()) {
@@ -593,15 +608,20 @@ fn main_menu(mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
                 ("Open Project…", "o", Some(sel!(openProjectFolder:))),
                 ("Projects…", "⇧0", Some(sel!(showProjects:))),
                 ("", "", None),
+                ("Duplicate", "d", Some(sel!(duplicate:))),
                 ("Move to Trash", "\u{8}", Some(sel!(trashSelected:))),
             ][..],
         ),
         (
             "Edit",
             &[
+                ("Undo", "z", Some(sel!(undo:))),
+                ("Redo", "⇧z", Some(sel!(redo:))),
+                ("", "", None),
                 ("Cut", "x", Some(sel!(cut:))),
                 ("Copy", "c", Some(sel!(copy:))),
                 ("Paste", "v", Some(sel!(paste:))),
+                ("Move Item Here", "⌥v", Some(sel!(moveItemHere:))),
                 ("Select All", "a", Some(sel!(selectAll:))),
             ][..],
         ),
@@ -633,18 +653,26 @@ fn main_menu(mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
                 None => NSMenuItem::separatorItem(mtm),
                 Some(action) => {
                     let shift = key.strip_prefix('⇧');
+                    let option = key.strip_prefix('⌥');
                     let item = unsafe {
                         NSMenuItem::initWithTitle_action_keyEquivalent(
                             NSMenuItem::alloc(mtm),
                             &NSString::from_str(name),
                             Some(action),
-                            &NSString::from_str(shift.unwrap_or(key)),
+                            &NSString::from_str(shift.or(option).unwrap_or(key)),
                         )
                     };
                     if shift.is_some() {
                         item.setKeyEquivalentModifierMask(
                             NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
                         );
+                    }
+                    // An ⌥ item shows in place of the one before it while ⌥ is held.
+                    if option.is_some() {
+                        item.setKeyEquivalentModifierMask(
+                            NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+                        );
+                        item.setAlternate(true);
                     }
                     item
                 }

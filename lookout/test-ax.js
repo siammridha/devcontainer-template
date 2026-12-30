@@ -8,6 +8,7 @@
 // label: the name of the first element with ROLE whose name or id is NAME.
 // enabled: true or false, whether the first element with ROLE whose name or id is NAME can be used.
 // rows: each code row's text, top to bottom.
+// selected: the path of each selected row of the Files tree, top to bottom.
 // menu: title, x, y, width, height of each item of the open pop-up menu (WINDOW is ignored).
 // press: presses the first element with ROLE whose name is NAME; prints "pressed", "press failed: CODE" or "not found".
 ObjC.import('ApplicationServices');
@@ -115,6 +116,13 @@ function run(argv) {
 	} else if (cmd === 'rows') {
 		const rows = [];
 		walk(win, (el, e) => { if (name(e) === 'code line' && e.AXValue !== undefined) rows.push([e.AXPosition[1], text(e)]); });
+		rows.sort((a, b) => a[0] - b[0]).forEach((r) => lines.push(r[1]));
+	} else if (cmd === 'selected') {
+		const rows = [];
+		walk(win, (el, e) => {
+			const m = (e.AXIdentifier || '').match(/^files\.(?:file|folder)\.(.*)$/);
+			if (m && e.AXValue === 'selected') rows.push([e.AXPosition[1], m[1]]);
+		});
 		rows.sort((a, b) => a[0] - b[0]).forEach((r) => lines.push(r[1]));
 	} else if (cmd === 'press') {
 		let r = 'not found';
