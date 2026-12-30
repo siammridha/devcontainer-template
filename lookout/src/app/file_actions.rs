@@ -210,7 +210,11 @@ impl ProjectWindow {
             Key::Open => {
                 for row in rows.iter().filter(picked) {
                     match row.kind {
-                        Kind::File { .. } => self.open_file(&row.path, View::File, None),
+                        Kind::File { .. } => {
+                            if !self.open_media(&row.path) {
+                                self.open_file(&row.path, View::File, None);
+                            }
+                        }
                         Kind::Folder { .. } => {
                             ivars.expanded.borrow_mut().insert(row.path.clone());
                         }

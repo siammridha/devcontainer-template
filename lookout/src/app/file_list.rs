@@ -265,20 +265,57 @@ pub fn build_menu(
             menu.addItem(&NSMenuItem::separatorItem(mtm));
             continue;
         }
-        let item = unsafe {
-            NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(mtm),
-                &NSString::from_str(entry.item.title()),
-                Some(sel!(menuItem:)),
-                ns_string!(""),
-            )
-        };
-        unsafe { item.setTarget(Some(target)) };
+        let item = menu_item(entry.item.title(), sel!(menuItem:), target, mtm);
         item.setTag(entry.item as isize);
         item.setEnabled(entry.enabled);
         menu.addItem(&item);
     }
     menu
+}
+
+/// Lookout sends `menuItem:` tagged Open; an app sends `openWith:` with its URL as the represented object, Other… with none.
+pub fn open_with_menu(
+    lookout: bool,
+    apps: &[(String, Retained<NSURL>)],
+    target: &AnyObject,
+    mtm: MainThreadMarker,
+) -> Retained<NSMenu> {
+    let menu = NSMenu::new(mtm);
+    menu.setAutoenablesItems(false);
+    if lookout {
+        let item = menu_item("Lookout", sel!(menuItem:), target, mtm);
+        item.setTag(Item::Open as isize);
+        menu.addItem(&item);
+    }
+    for (title, app) in apps {
+        let item = menu_item(title, sel!(openWith:), target, mtm);
+        let app: &AnyObject = app;
+        unsafe { item.setRepresentedObject(Some(app)) };
+        menu.addItem(&item);
+    }
+    if menu.numberOfItems() > 0 {
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+    }
+    menu.addItem(&menu_item("Other…", sel!(openWith:), target, mtm));
+    menu
+}
+
+fn menu_item(
+    title: &str,
+    action: Sel,
+    target: &AnyObject,
+    mtm: MainThreadMarker,
+) -> Retained<NSMenuItem> {
+    let item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str(title),
+            Some(action),
+            ns_string!(""),
+        )
+    };
+    unsafe { item.setTarget(Some(target)) };
+    item
 }
 
 fn struck(value: &str, font: &NSFont, color: &NSColor) -> Retained<NSAttributedString> {

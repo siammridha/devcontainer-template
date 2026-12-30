@@ -118,6 +118,13 @@ pub fn next_shell_name(sessions: &[Session], taken: impl Fn(&str) -> bool) -> St
         .expect("there is always a free number")
 }
 
+pub fn shell_in(rel: &str) -> String {
+    if rel.is_empty() {
+        return SHELL.to_string();
+    }
+    format!("cd -- '{}' && {SHELL}", rel.replace('\'', r"'\''"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,5 +257,14 @@ mod tests {
         let listed = [session("shell-1", false), session("shell-3", true)];
         assert_eq!(next_shell_name(&listed, |_| false), "shell-2");
         assert_eq!(next_shell_name(&listed, |n| n == "shell-2"), "shell-4");
+    }
+
+    #[test]
+    fn shell_in_quotes_odd_names() {
+        assert_eq!(
+            shell_in("a b/it's"),
+            r#"cd -- 'a b/it'\''s' && exec "${SHELL:-/bin/sh}" -l"#
+        );
+        assert_eq!(shell_in(""), SHELL);
     }
 }

@@ -6,20 +6,24 @@ use std::time::Instant;
 
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityRadioButtonRole, NSBackingStoreType, NSButton, NSControl,
     NSControlSize, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel,
     NSFont, NSFontWeightBold, NSFontWeightSemibold, NSGlassEffectView, NSImageScaling, NSImageView,
-    NSLayoutYAxisAnchor, NSMenu, NSMenuItem, NSNormalWindowLevel, NSPasteboard,
-    NSPasteboardTypeString, NSProgressIndicator, NSProgressIndicatorStyle, NSScreen, NSTableView,
-    NSTextField, NSTitlebarSeparatorStyle, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
-    NSWindowTitleVisibility, NSWorkspace,
+    NSLayoutYAxisAnchor, NSMenu, NSMenuItem, NSModalResponseOK, NSNormalWindowLevel, NSOpenPanel,
+    NSPasteboard, NSPasteboardTypeString, NSProgressIndicator, NSProgressIndicatorStyle, NSScreen,
+    NSSharingServicePicker, NSTableView, NSTextField, NSTitlebarSeparatorStyle, NSView, NSWindow,
+    NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSWorkspaceOpenConfiguration,
 };
 use objc2_foundation::{
     NSArray, NSNotification, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL,
     NSUndoManager,
 };
+use objc2_uniform_type_identifiers::UTType;
 
 use lookout::arrange::{self, Frame};
 use lookout::config;
@@ -75,10 +79,18 @@ const TASKS_FILE: &str = ".devcontainer/tasks.toml";
 const TERMINAL_NOTE: &str = "Tasks and terminals keep running in the background. Open one to see it in a terminal window. Closing the window keeps it running.";
 const PORTS_NOTE: &str = "When another open project already uses the same port, Lookout maps this one to the next free port on your Mac.";
 
+const MAC_APP_TYPES: [&str; 3] = [
+    "public.image",
+    "public.audiovisual-content",
+    "com.adobe.pdf",
+];
+
 // Right-click items not listed here show greyed until their own tasks route them.
-const ROUTED: [MenuItem; 14] = [
+const ROUTED: [MenuItem; 17] = [
     MenuItem::Open,
+    MenuItem::OpenWith,
     MenuItem::ShowInFinder,
+    MenuItem::OpenInTerminal,
     MenuItem::Rename,
     MenuItem::Duplicate,
     MenuItem::MoveToTrash,
@@ -87,6 +99,7 @@ const ROUTED: [MenuItem; 14] = [
     MenuItem::Paste,
     MenuItem::CopyPath,
     MenuItem::CopyRelativePath,
+    MenuItem::Share,
     MenuItem::NewFile,
     MenuItem::NewFolder,
     MenuItem::NewFolderWithSelection,
@@ -519,6 +532,12 @@ define_class!(
         #[unsafe(method(menuItem:))]
         fn menu_item(&self, sender: &NSMenuItem) {
             self.menu_item_chosen(sender.tag());
+        }
+
+        #[unsafe(method(openWith:))]
+        fn open_with_action(&self, sender: &NSMenuItem) {
+            let app = sender.representedObject().and_then(|o| o.downcast::<NSURL>().ok());
+            self.open_with(app);
         }
 
         #[unsafe(method(trashSelected:))]
@@ -1919,11 +1938,35 @@ impl ProjectWindow {
             .collect();
         ivars.menu_place.set(place);
         ivars.menu_targets.replace(targets);
-        let menu = file_list::build_menu(&entries, self, self.mtm());
+        let mtm = self.mtm();
+        let menu = file_list::build_menu(&entries, self, mtm);
         if ctx.hidden_shown
             && let Some(item) = menu.itemWithTag(MenuItem::ShowHiddenFiles as isize)
         {
             item.setState(NSControlStateValueOn);
+        }
+        let urls = target_urls(root, &self.menu_targets());
+        if let Some(item) = menu.itemWithTag(MenuItem::OpenWith as isize) {
+            let apps = open_with_apps(&urls);
+            item.setSubmenu(Some(&file_list::open_with_menu(ctx.text, &apps, self, mtm)));
+        }
+        if let Some(item) = menu.itemWithTag(MenuItem::Share as isize) {
+            let items: Vec<&AnyObject> = urls
+                .iter()
+                .map(|u| {
+                    let url: &AnyObject = u;
+                    url
+                })
+                .collect();
+            let picker = unsafe {
+                NSSharingServicePicker::initWithItems(
+                    NSSharingServicePicker::alloc(),
+                    &NSArray::from_slice(&items),
+                )
+            };
+            let at = menu.indexOfItem(&item);
+            menu.removeItemAtIndex(at);
+            menu.insertItem_atIndex(&picker.standardShareMenuItem(mtm), at);
         }
         menu
     }
@@ -1978,8 +2021,66 @@ impl ProjectWindow {
             }
             MenuItem::CopyRelativePath => self.copy_path(&targets.join("\n")),
             MenuItem::ShowInFinder => self.show_in_finder(&targets),
+            MenuItem::OpenInTerminal => self.terminal_in(&dir),
             _ => {}
         }
+    }
+
+    /// With no app, asks for one with an open panel.
+    fn open_with(&self, app: Option<Retained<NSURL>>) {
+        let urls = target_urls(&self.ivars().project.path, &self.menu_targets());
+        let app = app.or_else(|| {
+            let panel = NSOpenPanel::openPanel(self.mtm());
+            panel.setDirectoryURL(Some(&NSURL::fileURLWithPath(&NSString::from_str(
+                "/Applications",
+            ))));
+            if let Some(bundle) =
+                UTType::typeWithIdentifier(&NSString::from_str("com.apple.application-bundle"))
+            {
+                panel.setAllowedContentTypes(&NSArray::from_retained_slice(&[bundle]));
+            }
+            (panel.runModal() == NSModalResponseOK)
+                .then(|| panel.URL())
+                .flatten()
+        });
+        if let Some(app) = app {
+            NSWorkspace::sharedWorkspace()
+                .openURLs_withApplicationAtURL_configuration_completionHandler(
+                    &NSArray::from_retained_slice(&urls),
+                    &app,
+                    &NSWorkspaceOpenConfiguration::configuration(),
+                    None,
+                );
+        }
+    }
+
+    fn terminal_in(&self, rel: &str) {
+        let ivars = self.ivars();
+        let path = &ivars.project.path;
+        let name = match &*ivars.sessions.borrow() {
+            Some(Sessions::List(list)) => next_shell_name(list, |n| terminal_open(path, n)),
+            _ => return,
+        };
+        match sessions::attach_cmd(path, &name, &sessions::shell_in(rel)) {
+            Ok(attach) => open_terminal(
+                self.mtm(),
+                &ivars.project,
+                &name,
+                shown_command(&name, &[]),
+                false,
+                attach,
+            ),
+            Err(e) => self.toast(Tone::Error, "Couldn't open the terminal", &e),
+        }
+    }
+
+    /// True when the file opened in its Mac app instead of a Lookout window.
+    pub(super) fn open_media(&self, path: &str) -> bool {
+        let full = self.ivars().project.path.join(path);
+        opens_in_mac_app(&full)
+            && NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(&NSString::from_str(
+                &full.to_string_lossy(),
+            )))
     }
 
     fn open_file_row(&self, row: &FileRow) {
@@ -1992,6 +2093,9 @@ impl ProjectWindow {
                 }
             }
             TreeKind::File { change } => {
+                if self.open_media(&row.path) {
+                    return;
+                }
                 if ivars.selected.get() == CHANGES {
                     self.open_file(&row.path, View::Diff, change.as_ref().map(|c| c.status));
                 } else {
@@ -2018,11 +2122,9 @@ impl ProjectWindow {
             );
             return;
         }
-        let urls: Vec<Retained<NSURL>> = paths
-            .iter()
-            .map(|p| NSURL::fileURLWithPath(&NSString::from_str(&root.join(p).to_string_lossy())))
-            .collect();
-        workspace.activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&urls));
+        workspace.activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&target_urls(
+            root, paths,
+        )));
     }
 
     fn can_trash_selection(&self) -> bool {
@@ -2187,13 +2289,79 @@ fn copy_string(text: &str) -> bool {
     board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString })
 }
 
-fn is_text(path: &Path) -> bool {
+fn target_urls(root: &Path, paths: &[String]) -> Vec<Retained<NSURL>> {
+    paths
+        .iter()
+        .map(|p| NSURL::fileURLWithPath(&NSString::from_str(&root.join(p).to_string_lossy())))
+        .collect()
+}
+
+fn open_with_apps(urls: &[Retained<NSURL>]) -> Vec<(String, Retained<NSURL>)> {
+    let workspace = NSWorkspace::sharedWorkspace();
+    let lists: Vec<Vec<Retained<NSURL>>> = urls
+        .iter()
+        .map(|u| workspace.URLsForApplicationsToOpenURL(u).to_vec())
+        .collect();
+    let Some((first, rest)) = lists.split_first() else {
+        return Vec::new();
+    };
+    let mut apps: Vec<Retained<NSURL>> = first
+        .iter()
+        .filter(|&app| rest.iter().all(|list| list.contains(app)))
+        .cloned()
+        .collect();
+    let defaults: Vec<Option<Retained<NSURL>>> = urls
+        .iter()
+        .map(|u| workspace.URLForApplicationToOpenURL(u))
+        .collect();
+    let default = defaults[0]
+        .clone()
+        .filter(|d| defaults.iter().all(|o| o.as_ref() == Some(d)) && apps.contains(d));
+    let name = |app: &NSURL| {
+        app.path()
+            .and_then(|p| {
+                Path::new(&p.to_string())
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default()
+    };
+    let mut titled = Vec::new();
+    if let Some(default) = default {
+        apps.retain(|a| *a != default);
+        titled.push((format!("{} (default)", name(&default)), default));
+    }
+    titled.extend(apps.into_iter().map(|a| (name(&a), a)));
+    titled
+}
+
+fn file_head(path: &Path) -> Option<Vec<u8>> {
     let mut head = Vec::new();
-    path.is_file()
+    (path.is_file()
         && std::fs::File::open(path)
             .and_then(|file| file.take(8000).read_to_end(&mut head))
-            .is_ok()
-        && !git::is_binary(&head)
+            .is_ok())
+    .then_some(head)
+}
+
+fn is_text(path: &Path) -> bool {
+    file_head(path).is_some_and(|head| !git::is_binary(&head))
+}
+
+// The Mac types `.ts` as video and `.svg` as an image, so text must never reach the type check.
+fn opens_in_mac_app(path: &Path) -> bool {
+    file_head(path).is_some_and(|head| git::is_binary(&head))
+        && path
+            .extension()
+            .and_then(|e| {
+                UTType::typeWithFilenameExtension(&NSString::from_str(&e.to_string_lossy()))
+            })
+            .is_some_and(|kind| {
+                MAC_APP_TYPES.iter().any(|id| {
+                    UTType::typeWithIdentifier(&NSString::from_str(id))
+                        .is_some_and(|media| kind.conformsToType(&media))
+                })
+            })
 }
 
 fn is_markdown(path: &str) -> bool {
