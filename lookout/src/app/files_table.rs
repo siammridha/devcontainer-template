@@ -1,8 +1,9 @@
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{NSControl, NSEvent, NSEventModifierFlags, NSResponder, NSTableView, NSView};
 use objc2_foundation::NSRect;
+use objc2_quick_look_ui::QLPreviewPanel;
 
 use lookout::file_nav::{self, Mods};
 
@@ -41,6 +42,30 @@ define_class!(
         fn select_all(&self, _sender: Option<&AnyObject>) {
             if let Some(target) = self.target() {
                 let _: () = unsafe { msg_send![&*target, selectAll: self] };
+            }
+        }
+
+        #[unsafe(method(acceptsPreviewPanelControl:))]
+        fn accepts_preview_panel_control(&self, _panel: &QLPreviewPanel) -> bool {
+            true
+        }
+
+        #[unsafe(method(beginPreviewPanelControl:))]
+        fn begin_preview_panel_control(&self, panel: &QLPreviewPanel) {
+            if let Some(list) = self.list() {
+                let delegate: &AnyObject = &list;
+                unsafe {
+                    panel.setDataSource(Some(ProtocolObject::from_ref(&*list)));
+                    panel.setDelegate(Some(delegate));
+                }
+            }
+        }
+
+        #[unsafe(method(endPreviewPanelControl:))]
+        fn end_preview_panel_control(&self, panel: &QLPreviewPanel) {
+            unsafe {
+                panel.setDataSource(None);
+                panel.setDelegate(None);
             }
         }
     }

@@ -10,19 +10,22 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSColor, NSControl, NSControlTextEditingDelegate, NSEvent, NSFocusRingType,
-    NSFont, NSFontAttributeName, NSFontDescriptor, NSFontWeightBold,
+    NSAccessibility, NSColor, NSControl, NSControlTextEditingDelegate, NSEvent, NSEventType,
+    NSFocusRingType, NSFont, NSFontAttributeName, NSFontDescriptor, NSFontWeightBold,
     NSForegroundColorAttributeName, NSLayoutConstraintOrientation, NSMenu, NSMenuItem, NSRectFill,
     NSResponder, NSScrollView, NSStrikethroughStyleAttributeName, NSTableColumn,
     NSTableColumnResizingOptions, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
     NSTableViewGridLineStyle, NSTableViewSelectionHighlightStyle, NSTableViewStyle,
     NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTextView, NSView,
-    NSViewBoundsDidChangeNotification,
+    NSViewBoundsDidChangeNotification, NSWindowDelegate,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSBundle, NSData, NSDictionary,
     NSEdgeInsets, NSIndexSet, NSNotification, NSNotificationCenter, NSNumber, NSPoint, NSRect,
-    NSSize, NSString, ns_string,
+    NSSize, NSString, NSURL, ns_string,
+};
+use objc2_quick_look_ui::{
+    QLPreviewItem, QLPreviewPanel, QLPreviewPanelDataSource, QLPreviewPanelDelegate,
 };
 
 use lookout::file_nav::Key;
@@ -551,6 +554,39 @@ define_class!(
     }
 
     unsafe impl NSTextFieldDelegate for FileList {}
+
+    unsafe impl QLPreviewPanelDataSource for FileList {
+        #[unsafe(method(numberOfPreviewItemsInPreviewPanel:))]
+        fn number_of_preview_items(&self, _panel: &QLPreviewPanel) -> isize {
+            self.ivars().selected.borrow().len() as isize
+        }
+
+        #[unsafe(method_id(previewPanel:previewItemAtIndex:))]
+        fn preview_item(
+            &self,
+            _panel: &QLPreviewPanel,
+            index: isize,
+        ) -> Option<Retained<ProtocolObject<dyn QLPreviewItem>>> {
+            let ivars = self.ivars();
+            let index = usize::try_from(index).ok()?;
+            let path = ivars.project.join(ivars.selected.borrow().get(index)?);
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+            Some(ProtocolObject::from_retained(url))
+        }
+    }
+
+    unsafe impl NSWindowDelegate for FileList {}
+
+    unsafe impl QLPreviewPanelDelegate for FileList {
+        #[unsafe(method(previewPanel:handleEvent:))]
+        fn preview_panel_handle_event(&self, _panel: &QLPreviewPanel, event: &NSEvent) -> bool {
+            if event.r#type() != NSEventType::KeyDown {
+                return false;
+            }
+            let _: () = unsafe { msg_send![&*self.ivars().table, keyDown: event] };
+            true
+        }
+    }
 
     unsafe impl NSTableViewDelegate for FileList {
         #[unsafe(method_id(tableView:viewForTableColumn:row:))]

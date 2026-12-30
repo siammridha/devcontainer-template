@@ -1,7 +1,8 @@
 use std::time::Instant;
 
-use objc2::DefinedClass;
+use objc2::{DefinedClass, MainThreadOnly};
 use objc2_foundation::{NSString, NSUserDefaults};
+use objc2_quick_look_ui::QLPreviewPanel;
 
 use lookout::file_nav::{self, Key, Left, Sel};
 use lookout::tree::{FileRow, Kind};
@@ -98,9 +99,18 @@ impl ProjectWindow {
                 );
                 super::hidden_changed();
             }
-            Key::QuickLook => {}
+            Key::QuickLook => {
+                if let Some(panel) = unsafe { QLPreviewPanel::sharedPreviewPanel(self.mtm()) } {
+                    if panel.isVisible() {
+                        panel.orderOut(None);
+                    } else {
+                        panel.makeKeyAndOrderFront(None);
+                    }
+                }
+            }
         }
         self.show_selected_view();
+        self.quick_look_follow();
         let list = ivars.file_list.borrow().clone();
         let cursor = ivars.selected_path.borrow().clone();
         if let (Some(list), Some(cursor)) = (list, cursor) {
@@ -118,5 +128,18 @@ impl ProjectWindow {
         ivars.selected_path.replace(paths.last().cloned());
         ivars.selection.replace(paths);
         self.show_selected_view();
+        self.quick_look_follow();
+    }
+
+    pub(super) fn quick_look_follow(&self) {
+        let mtm = self.mtm();
+        if !unsafe { QLPreviewPanel::sharedPreviewPanelExists(mtm) } {
+            return;
+        }
+        if let Some(panel) = unsafe { QLPreviewPanel::sharedPreviewPanel(mtm) }
+            && panel.isVisible()
+        {
+            unsafe { panel.reloadData() };
+        }
     }
 }

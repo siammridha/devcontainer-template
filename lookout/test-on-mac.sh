@@ -937,6 +937,13 @@ files_hidden_off() {
 	[ -z "$(lk_find "$FW" AXButton files.file..git)" ] || files_toggle_hidden
 	files_row_gone file..git
 }
+# A retry can start with Quick Look still open from the try before; its title is the file's name.
+quick_look_closed() {
+	for _w in a.txt b.txt; do
+		! lk_windows | grep -qxF "$_w" || lk_close "$_w"
+	done
+	wait_until 5 "Quick Look from before to close" '! lk_windows | grep -qxF -e a.txt -e b.txt'
+}
 make_files_test() {
 	rm -rf "$FIX/files-test"
 	mkdir -p "$FIX/files-test/box" "$FIX/files-test/many" || return 1
@@ -1667,6 +1674,15 @@ case "$ONLY" in m3 | m4 | m5 | m6 | m6-budget | memory | host) ;; *)
 		check "Command-↑ on files-test/a.txt selects files-test" 'files_test_at open && files_down_to files-test/a.txt && lk -e "key code 126 using command down" >/dev/null && files_selected_is files-test'
 		check "typing re selects files-test/README.md" 'files_test_at open && lk -e "keystroke \"re\"" >/dev/null && files_selected_is files-test/README.md'
 		check "Command-A selects every row" 'files_test_at open && lk -e "keystroke \"a\" using command down" >/dev/null && files_all_selected'
+		if check "Space on files-test/a.txt opens Quick Look titled a.txt" 'quick_look_closed && files_test_at open && files_down_to files-test/a.txt && lk -e "key code 49" >/dev/null && lk_wait a.txt 5'; then
+			if check "↓ in Quick Look shows b.txt and selects files-test/b.txt" 'lk -e "key code 125" >/dev/null && wait_until 5 "the Quick Look title b.txt" "lk_windows | grep -qxF b.txt && ! lk_windows | grep -qxF a.txt" && files_selected_is files-test/b.txt'; then
+				check "Space again closes Quick Look" 'lk -e "key code 49" >/dev/null && wait_until 5 "Quick Look to close" "! lk_windows | grep -qxF b.txt"'
+			else
+				skip "Space closing Quick Look" "↓ moving Quick Look to b.txt"
+			fi
+		else
+			skip "↓ in Quick Look, and Space closing it" "Space opening Quick Look on a.txt"
+		fi
 		if check "files-test/big is made with 500 folders of 10 files" 'make_files_big && files_test_at open && files_row_shows folder.files-test/big 15' 60; then
 			# Shift-↓ puts the cursor on box, the row after big's last file, so the list scrolls that file into view.
 			if check "Option-→ on big and box shows big/d499/f9.txt within 5 s" 'files_test_at open && files_down_to files-test/big && lk -e "key code 125 using shift down" >/dev/null && files_selected_is "files-test/big files-test/box" && t0=$(date +%s) && lk -e "key code 124 using option down" >/dev/null && files_row_shows file.files-test/big/d499/f9.txt 5 && says "it showed in" "$(($(date +%s) - t0)) s"'; then

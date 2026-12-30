@@ -313,6 +313,7 @@ define_class!(
                 if sender.is_some_and(|table| table.clickedRow() == -1) {
                     self.select_one(None);
                     self.show_selected_view();
+                    self.quick_look_follow();
                 }
                 return;
             };
@@ -338,7 +339,8 @@ define_class!(
                     ivars.anchor.replace(Some(row.path.clone()));
                 }
                 ivars.selected_path.replace(Some(row.path));
-                return self.show_selected_view();
+                self.show_selected_view();
+                return self.quick_look_follow();
             }
             match row.kind {
                 TreeKind::Folder { .. } => {
@@ -359,6 +361,7 @@ define_class!(
                 }
             }
             self.show_selected_view();
+            self.quick_look_follow();
         }
 
         #[unsafe(method(newFile:))]
