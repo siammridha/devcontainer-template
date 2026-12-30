@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::config::AppPort;
 use crate::container::{Container, own_container, owner};
-use crate::sessions::{SHELL, Sessions};
+use crate::sessions::{SHELL, Session, Sessions};
 use crate::tasks::{Task, symbol};
 
 pub const NO_ABDUCO: (&str, &str) = (
@@ -44,6 +44,8 @@ pub struct Row {
     pub state: State,
     pub cmd: String,
     pub primary: Primary,
+    pub host: bool,
+    pub enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,13 +117,8 @@ pub fn terminal_body(
     tasks: &Result<Vec<Task>, String>,
     open: impl Fn(&str) -> bool,
 ) -> Body {
-    if !running {
-        return empty(
-            "Container stopped",
-            "Start it with the Start button on the toolbar to run tasks and terminals.",
-        );
-    }
-    let list = match sessions {
+    let list: &[Session] = match sessions {
+        _ if !running => &[],
         None => return empty("Loading…", ""),
         Some(Sessions::NoAbduco) => return empty(NO_ABDUCO.0, NO_ABDUCO.1),
         Some(Sessions::Failed(e)) => return empty("Could not read the terminals", e),
@@ -137,7 +134,7 @@ pub fn terminal_body(
         Ok(tasks) => Ok(tasks
             .iter()
             .map(|t| {
-                let session = list.iter().find(|s| s.name == t.name);
+                let session = list.iter().find(|s| s.name == t.name).filter(|_| !t.host);
                 let is_open = open(&t.name);
                 let state = match session {
                     None => State::Stopped,
@@ -156,6 +153,8 @@ pub fn terminal_body(
                     state,
                     cmd: t.cmd.clone(),
                     primary,
+                    host: t.host,
+                    enabled: running || t.host,
                 }
             })
             .collect()),
@@ -180,6 +179,8 @@ pub fn terminal_body(
                 } else {
                     Primary::Open
                 },
+                host: false,
+                enabled: true,
             }
         })
         .collect();
@@ -258,6 +259,7 @@ mod tests {
             name: name.into(),
             cmd: cmd.into(),
             icon: icon.into(),
+            host: false,
         }
     }
 
@@ -336,18 +338,71 @@ mod tests {
         assert!(others.iter().all(|r| !r.task));
     }
 
+    fn host_task(name: &str) -> Task {
+        Task {
+            host: true,
+            ..task(name, "ping", "terminal")
+        }
+    }
+
+    #[test]
+    fn host_rows_always_start_and_stay_enabled() {
+        let mut list = tasks();
+        list.push(host_task("ping"));
+        for running in [true, false] {
+            let body = terminal_body(
+                running,
+                Some(&live(&[
+                    ("claude", false),
+                    ("ping", false),
+                    ("shell-1", false),
+                ])),
+                &Ok(list.clone()),
+                |_| true,
+            );
+            let Body::Terminal { tasks, .. } = body else {
+                panic!("expected the terminal section")
+            };
+            let tasks = tasks.unwrap();
+            let ping = tasks.iter().find(|r| r.name == "ping").unwrap();
+            assert!(ping.host && ping.enabled);
+            assert_eq!((ping.state, ping.primary), (State::Stopped, Primary::Start));
+            assert!(
+                tasks
+                    .iter()
+                    .filter(|r| !r.host)
+                    .all(|r| r.enabled == running)
+            );
+        }
+    }
+
+    #[test]
+    fn stopped_container_keeps_rows_but_drops_terminals() {
+        let body = terminal_body(
+            false,
+            Some(&live(&[("claude", false), ("shell-1", false)])),
+            &Ok(tasks()),
+            |_| false,
+        );
+        let Body::Terminal { tasks, others } = body else {
+            panic!("expected the terminal section")
+        };
+        assert!(
+            tasks
+                .unwrap()
+                .iter()
+                .all(|r| !r.enabled && r.state == State::Stopped && r.primary == Primary::Start)
+        );
+        assert!(others.is_empty());
+    }
+
     #[test]
     fn terminal_empty_states() {
         let none = |_: &str| false;
-        assert_eq!(
-            title(terminal_body(
-                false,
-                Some(&live(&[("a", false)])),
-                &Ok(tasks()),
-                none
-            )),
-            "Container stopped"
-        );
+        assert!(matches!(
+            terminal_body(false, None, &Ok(tasks()), none),
+            Body::Terminal { .. }
+        ));
         assert_eq!(
             title(terminal_body(true, None, &Ok(tasks()), none)),
             "Loading…"

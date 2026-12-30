@@ -361,6 +361,8 @@ Parts with no user yet carry `#[allow(dead_code)]` naming the milestone that fir
 
 **Built.** As decided while building: V2 changes only the UI and its organization, with no new features. So the last lines under a running row and the "working" pill are left out (abduco keeps no output, and reading it would be a new feature). The Tasks and Other terminals lists are one section; the Kill buttons, `stopRow:` and `sessions::stop_cmd` are gone. The container-stopped empty state is the demo's: "Start it with the Start button on the toolbar to run tasks and terminals." The Edit tasks.toml button is always shown, as in the demo.
 
+**Host tasks (added after V2-M6).** A task with `host = true` in `tasks.toml` runs on the Mac, not in the container. Start sends `cd '<project>' && <cmd>` into a new window of the macOS Terminal app (`osascript`, Terminal's `do script`), so it keeps running after Lookout quits and Lookout does not track it: its row always shows Start, with a gray "Host" pill (id `terminal.task.<name>.host`). The first Start asks for permission to control Terminal. While the container is stopped, every task and terminal still shows; container rows and "+ New terminal" are grayed out and can't be pressed, and host rows and their toolbar buttons still work. This replaces the "Container stopped" empty state.
+
 ### V2-M7 · Files and Ports sections
 
 **Objective.** Glass controls in Files and Ports, and creating files and folders in place.

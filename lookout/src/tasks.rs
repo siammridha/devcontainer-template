@@ -7,6 +7,7 @@ pub struct Task {
     pub name: String,
     pub cmd: String,
     pub icon: String,
+    pub host: bool,
 }
 
 pub fn load(project: &Path) -> Result<Vec<Task>, String> {
@@ -36,10 +37,17 @@ pub fn parse(text: &str) -> Result<Vec<Task>, String> {
             }
             let field = |key| task.get(key).and_then(toml::Value::as_str);
             let cmd = field("cmd").ok_or(format!("task {name} has no cmd"))?;
+            let host = match task.get("host") {
+                None => false,
+                Some(value) => value
+                    .as_bool()
+                    .ok_or(format!("task {name}: host must be true or false"))?,
+            };
             Ok(Task {
                 name: name.clone(),
                 cmd: cmd.to_string(),
                 icon: field("icon").unwrap_or("terminal").to_string(),
+                host,
             })
         })
         .collect()
@@ -113,6 +121,24 @@ cmd = "make"
         );
         assert!(parse("[tasks.\"a b\"]\ncmd = \"x\"\n").is_err());
         assert!(parse("tasks = 3\n").is_err());
+    }
+
+    #[test]
+    fn host_defaults_to_false() {
+        assert!(!parse("[tasks.a]\ncmd = \"x\"\n").unwrap()[0].host);
+    }
+
+    #[test]
+    fn host_true_parses() {
+        assert!(parse("[tasks.a]\ncmd = \"x\"\nhost = true\n").unwrap()[0].host);
+    }
+
+    #[test]
+    fn host_must_be_bool() {
+        assert_eq!(
+            parse("[tasks.a]\ncmd = \"x\"\nhost = \"yes\"\n"),
+            Err("task a: host must be true or false".to_string())
+        );
     }
 
     #[test]

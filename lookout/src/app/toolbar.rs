@@ -35,6 +35,7 @@ pub struct TaskLook {
     pub name: String,
     pub symbol: &'static str,
     pub claude: bool,
+    pub host: bool,
     pub status: TaskStatus,
 }
 
@@ -117,7 +118,7 @@ impl Look {
                         Icon::Symbol(task.symbol)
                     },
                     color: task.claude.then_some(WHITE),
-                    ..plain(name, "", 20.0, self.running)
+                    ..plain(name, "", 20.0, self.running || task.host)
                 }
             }
             Item::NewTerminal => plain("New Terminal", "terminal.fill", 20.0, self.running),

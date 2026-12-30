@@ -22,8 +22,15 @@ const ROW: f64 = 52.0;
 const BUTTON_GAP: f64 = 6.0;
 const NOTE_INK: Rgba = Rgba(SOFT, 0.32);
 
-/// A bar button: title, SF Symbol, accessibility label, accessibility id and action.
-pub type Button = (&'static str, &'static str, &'static str, &'static str, Sel);
+/// A bar button: title, SF Symbol, accessibility label, accessibility id, action and enabled.
+pub type Button = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    Sel,
+    bool,
+);
 
 pub fn frame(
     mtm: MainThreadMarker,
@@ -64,7 +71,7 @@ pub fn build(
     note: Option<&str>,
     target: &AnyObject,
 ) -> Retained<NSView> {
-    let button = button.map(|(title, symbol, label, id, action)| {
+    let button = button.map(|(title, symbol, label, id, action, enabled)| {
         let spec = GlassButtonSpec {
             title: Some(title),
             icon: Some((Icon::Symbol(symbol), None, 20.0)),
@@ -72,7 +79,9 @@ pub fn build(
             id,
             label,
         };
-        glass_text_button(mtm, spec, action, 0, Some(target), 30.0)
+        let button = glass_text_button(mtm, spec, action, 0, Some(target), 30.0);
+        button.setEnabled(enabled);
+        button
     });
     let (root, top) = frame(mtm, title, button.as_deref().map(|b| b as &NSView));
     let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::ZERO);
@@ -292,6 +301,7 @@ struct RowParts<'a> {
     after_name: &'a [&'a NSView],
     trailing: &'a NSView,
     cmd: &'a str,
+    dimmed: bool,
 }
 
 fn list_row(mtm: MainThreadMarker, parts: RowParts, line_above: bool) -> Retained<ListRow> {
@@ -371,6 +381,12 @@ fn list_row(mtm: MainThreadMarker, parts: RowParts, line_above: bool) -> Retaine
     eq(&cmd.leadingAnchor(), &label.leadingAnchor(), 0.0);
     eq(&cmd.centerYAnchor(), &view.topAnchor(), 35.0);
     at_most(&cmd.trailingAnchor(), &trailing.leadingAnchor(), -12.0);
+    if parts.dimmed {
+        let own: [&NSView; 3] = [&tile, &label, &cmd];
+        for part in own.into_iter().chain(parts.after_name.iter().copied()) {
+            part.setAlphaValue(0.4);
+        }
+    }
     view
 }
 
@@ -413,6 +429,7 @@ fn terminal_row(
         Primary::Open | Primary::Show => sel!(openRow:),
     };
     let button = glass_text_button(mtm, spec, action, index as isize, Some(target), 30.0);
+    button.setEnabled(row.enabled);
     let dot = match row.state {
         State::Stopped => None,
         State::Exited => Some((RED, state)),
@@ -425,7 +442,10 @@ fn terminal_row(
         State::Exited => Some(PillKind::Exited),
     };
     let pill = kind.map(|kind| glass_pill(mtm, kind, state, &format!("{ax}.state")));
-    let after: Vec<&NSView> = pill.iter().map(|p| -> &NSView { p }).collect();
+    let mac = row
+        .host
+        .then(|| glass_pill(mtm, PillKind::Plain, "Host", &format!("{ax}.host")));
+    let after: Vec<&NSView> = mac.iter().chain(&pill).map(|p| -> &NSView { p }).collect();
     list_row(
         mtm,
         RowParts {
@@ -437,6 +457,7 @@ fn terminal_row(
             after_name: &after,
             trailing: &button,
             cmd: &row.cmd,
+            dimmed: !row.enabled,
         },
         line_above,
     )
@@ -510,6 +531,7 @@ fn port_row(
             after_name: &after,
             trailing: &group,
             cmd: &row.line,
+            dimmed: false,
         },
         line_above,
     )

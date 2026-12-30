@@ -27,6 +27,7 @@ use lookout::container::{
 };
 use lookout::git::{self, Repo};
 use lookout::history;
+use lookout::host;
 use lookout::lists::{
     Body, Ports, Row, State as RowState, is_claude, open_command, port_counts, ports_body,
     shown_command, terminal_body,
@@ -266,6 +267,9 @@ define_class!(
         fn start_row(&self, sender: Option<&NSControl>) {
             let Some(row) = self.row(sender) else { return };
             let path = &self.ivars().project.path;
+            if row.host {
+                return self.open_in_terminal(&row.name, &row.cmd);
+            }
             let cmd = if row.state == RowState::Exited {
                 sessions::restart_cmd(path, &row.name, &row.cmd)
             } else {
@@ -1134,7 +1138,8 @@ impl ProjectWindow {
                     name: t.name.clone(),
                     symbol: tasks::symbol(&t.icon),
                     claude: is_claude(&t.name, tasks),
-                    status: match live.iter().find(|s| s.name == t.name) {
+                    host: t.host,
+                    status: match live.iter().find(|s| s.name == t.name && !t.host) {
                         Some(s) if s.exited => TaskStatus::Exited,
                         Some(_) => TaskStatus::Running,
                         None => TaskStatus::Stopped,
@@ -1255,6 +1260,17 @@ impl ProjectWindow {
     // A stopped task starts and then opens; a running one opens or comes forward.
     fn press_task(&self, name: &str) {
         let ivars = self.ivars();
+        let host = {
+            let tasks = ivars.tasks.borrow();
+            let tasks = tasks.as_deref().unwrap_or_default();
+            tasks
+                .iter()
+                .find(|t| t.name == name && t.host)
+                .map(|t| t.cmd.clone())
+        };
+        if let Some(cmd) = host {
+            return self.open_in_terminal(name, &cmd);
+        }
         let session = match &*ivars.sessions.borrow() {
             Some(Sessions::List(list)) => list.iter().find(|s| s.name == name).cloned(),
             _ => None,
@@ -1354,6 +1370,24 @@ impl ProjectWindow {
         }
     }
 
+    fn open_in_terminal(&self, name: &str, cmd: &str) {
+        let open = host::open_cmd(&self.ivars().project.path, cmd);
+        let failed = format!("Couldn't start {name}");
+        let started = format!("Started {name} in Terminal");
+        in_background(
+            self,
+            self.mtm(),
+            move || (open.run(), failed, started),
+            |this, (out, failed, started): (Output, String, String)| {
+                if out.ok {
+                    this.toast(Tone::Ok, &started, "");
+                } else {
+                    this.toast(Tone::Error, &failed, &last_lines(&out.stderr, ERROR_LINES));
+                }
+            },
+        );
+    }
+
     /// `open` names a session to open once the command succeeds.
     fn run_session_cmd(&self, cmd: Result<Cmd, String>, name: &str, open: Option<String>) {
         let failed = format!("Couldn't start {name}");
@@ -1396,12 +1430,13 @@ impl ProjectWindow {
             }
             _ => {}
         }
-        let button = running.then_some((
+        let button = Some((
             "New terminal",
             "plus",
             "New terminal",
             "terminal.newTerminal",
             sel!(newTerminal:),
+            running,
         ));
         let body = terminal_body(running, sessions.as_ref(), &tasks, |name| {
             terminal_open(path, name)
