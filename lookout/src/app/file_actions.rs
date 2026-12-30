@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::path::Path;
 use std::time::Instant;
 
 use objc2::rc::Retained;
@@ -92,13 +93,36 @@ impl ProjectWindow {
     }
 
     fn applied(&self, step: &Step) {
-        let root = &self.ivars().project.path;
+        let ivars = self.ivars();
+        let root = &ivars.project.path;
+        let inside = |path: &Path| {
+            let rel = path.strip_prefix(root).ok()?.to_string_lossy().into_owned();
+            (!rel.is_empty()).then_some(rel)
+        };
         for done in &step.done {
-            if let Done::Moved { from, to } = done
-                && let (Ok(old), Ok(new)) = (from.strip_prefix(root), to.strip_prefix(root))
+            let arrived = match done {
+                Done::Moved { from, to } => {
+                    if let (Some(old), Some(new)) = (inside(from), inside(to)) {
+                        self.paths_moved(&old, &new);
+                    }
+                    to
+                }
+                Done::Made { path } => path,
+                Done::Unmade { .. } => continue,
+            };
+            if arrived.is_dir()
+                && let Some(folder) = inside(arrived)
             {
-                self.paths_moved(&old.to_string_lossy(), &new.to_string_lossy());
+                let mut folders = ivars.new_folders.borrow_mut();
+                if !folders.contains(&folder) {
+                    folders.push(folder);
+                }
             }
+        }
+        let gone = |path: &String| std::fs::symlink_metadata(root.join(path)).is_err();
+        ivars.selection.borrow_mut().retain(|p| !gone(p));
+        for slot in [&ivars.selected_path, &ivars.anchor] {
+            slot.borrow_mut().take_if(|p| gone(p));
         }
         self.show_selected_view();
         self.quick_look_follow();
