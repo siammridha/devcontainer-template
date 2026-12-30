@@ -380,7 +380,7 @@ define_class!(
                 self.show_selected_view();
                 return self.quick_look_follow();
             }
-            self.open_row(&row);
+            self.open_file_row(&row);
             self.select_one(Some(row.path));
             self.show_selected_view();
             self.quick_look_follow();
@@ -1920,7 +1920,7 @@ impl ProjectWindow {
                     None => Vec::new(),
                 };
                 for row in rows.iter().filter(|r| targets.contains(&r.path)) {
-                    self.open_row(row);
+                    self.open_file_row(row);
                 }
                 self.show_selected_view();
                 self.quick_look_follow();
@@ -1951,7 +1951,7 @@ impl ProjectWindow {
         }
     }
 
-    fn open_row(&self, row: &FileRow) {
+    fn open_file_row(&self, row: &FileRow) {
         let ivars = self.ivars();
         match &row.kind {
             TreeKind::Folder { .. } => {
