@@ -10,7 +10,10 @@ use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, define_class, msg_send, sel, DefinedClass, MainThreadOnly};
-use objc2_app_kit::{NSEvent, NSMenu, NSMenuItem, NSTextInputClient, NSView};
+use objc2_app_kit::{
+    NSAccessibilityPostNotification, NSAccessibilitySelectedTextChangedNotification, NSEvent,
+    NSMenu, NSMenuItem, NSTextInputClient, NSView,
+};
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSAttributedString, NSObjectProtocol, NSPoint, NSRange, NSRect,
     NSSize, NSString,
@@ -96,6 +99,12 @@ define_class!(
         #[unsafe(method_id(accessibilityValue))]
         fn accessibility_value(&self) -> Option<Retained<NSString>> {
             Some(NSString::from_str(&self.screen_text()))
+        }
+
+        #[unsafe(method_id(accessibilitySelectedText))]
+        fn accessibility_selected_text(&self) -> Option<Retained<NSString>> {
+            let text = self.ivars().terminal.lock().screen().get_selected_text();
+            Some(NSString::from_str(&text.unwrap_or_default()))
         }
 
         #[unsafe(method(viewDidMoveToWindow))]
@@ -346,6 +355,7 @@ define_class!(
                     }
                 }
             }
+            self.post_selection_changed();
         }
 
         #[unsafe(method(mouseDragged:))]
@@ -596,6 +606,7 @@ define_class!(
             drop(terminal);
 
             self.set_needs_display();
+            self.post_selection_changed();
         }
 
         #[unsafe(method(rightMouseDown:))]
@@ -983,6 +994,13 @@ impl TerminalView {
         if let Err(e) = terminal.write(data) {
             log::error!("Failed to write to PTY: {}", e);
         }
+    }
+
+    fn post_selection_changed(&self) {
+        let element: &AnyObject = self.as_ref();
+        unsafe {
+            NSAccessibilityPostNotification(element, NSAccessibilitySelectedTextChangedNotification)
+        };
     }
 
     fn set_needs_display(&self) {

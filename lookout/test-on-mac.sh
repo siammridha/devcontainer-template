@@ -1571,6 +1571,10 @@ win_rect() {
 term_text() {
 	lk -e "set all to entire contents of window \"$1\"" -e 'repeat with e in all' -e 'try' -e 'if role of e is "AXTextArea" then return value of e' -e 'end try' -e 'end repeat' -e 'return ""' | tr '\r' '\n'
 }
+# The text Speak Selection reads.
+term_selected() {
+	lk -e "set all to entire contents of window \"$1\"" -e 'repeat with e in all' -e 'try' -e 'if role of e is "AXTextArea" then return value of attribute "AXSelectedText" of e' -e 'end try' -e 'end repeat' -e 'return ""' | tr '\r' '\n'
+}
 # Some elements labeled "code line" have no text and are not rows.
 # A new window shows before its rows are filled in.
 code_rows() {
@@ -2011,8 +2015,10 @@ elif [ -z "$ONLY" ]; then
 		if check "typing in shell-1 works" 'lk_key "$SW" "echo lookout-\$((40+2))" && lk -e "key code 36" >/dev/null && wait_until 10 "the echo" "term_text \"\$SW\" | grep -q lookout-42"'; then
 			# keystroke can't type ESC or BEL, so the OSC 52 sequence is typed as base64.
 			check "an OSC 52 copy in shell-1 reaches the clipboard" 'printf none | pbcopy; seq=$(printf "\033]52;c;%s\007" "$(printf lookout-osc52 | base64)" | base64); lk_key "$SW" "echo $seq | base64 -d" && lk -e "key code 36" >/dev/null && wait_until 5 "lookout-osc52 on the clipboard" "[ \"\$(pbpaste)\" = lookout-osc52 ]"; says clipboard "$(pbpaste)"; [ "$(pbpaste)" = lookout-osc52 ]'
+			check "after Select All, shell-1's selected text for Speak Selection is what Copy copies" 'printf none | pbcopy; lk_key "$SW" a "command down" && lk_key "$SW" c "command down" && wait_until 5 "the copy" "[ \"\$(pbpaste)\" != none ]" && sel=$(term_selected "$SW") && says "selected text, clipboard" "$(printf %s "$sel" | tail -2 | tr "\n" "|") / $(pbpaste | tail -2 | tr "\n" "|")" && printf %s "$sel" | grep -q lookout-42 && [ "$sel" = "$(pbpaste)" ]'
 		else
 			skip "an OSC 52 copy in shell-1" "typing in shell-1"
+			skip "shell-1's selected text for Speak Selection" "typing in shell-1"
 		fi
 		check "the shell-1 row says \$SHELL -l and attached" 'lk_press "$FW" rail.terminal AXRadioButton && wait_has "$FW" "\$SHELL -l" 10 && wait_until 5 "$SH attached" "[ \"\$(row_state \"\$FW\" session \"\$SH\")\" = attached ]" || { says "windows, fixture window texts" "$(lk_windows | tr "\n" ";") / $(lk_elements "$FW" | cut -f2,3 | tr "\t\n" " |" | cut -c1-800)"; false; }'
 		check "Show on ticker brought its window to the front" 'lk_press "$FW" terminal.task.ticker.open; wait_until 5 "ticker in front" "[ \"\$(front_window)\" = \"\$TW\" ]"'
