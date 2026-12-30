@@ -20,7 +20,8 @@ use parking_lot::Mutex;
 use cterm_core::color::Rgb;
 use cterm_core::mouse::{self, MouseButton, MouseModifiers};
 use cterm_core::pty::PtyConfig;
-use cterm_core::screen::{ScreenConfig, SelectionMode};
+use cterm_core::screen::{ClipboardOperation, ScreenConfig, SelectionMode};
+use cterm_core::term::TerminalEvent;
 use cterm_core::Terminal;
 use cterm_ui::theme::Theme;
 
@@ -914,7 +915,15 @@ impl TerminalView {
                 // macOS reports EIO once the child side of the PTY has closed.
                 Err(_) => break,
             };
-            terminal.lock().process(&buf[..n]);
+            let events = terminal.lock().process(&buf[..n]);
+            for event in events {
+                // Only writes are honoured: an OSC 52 read would let any program read the clipboard.
+                if let TerminalEvent::ClipboardRequest(ClipboardOperation::Set { data, .. }) = event
+                {
+                    let text = String::from_utf8_lossy(&data).into_owned();
+                    Self::on_main(&state, view_ptr, move |_| clipboard::set_text(&text));
+                }
+            }
             if !state.needs_redraw.swap(true, Ordering::Relaxed) {
                 Self::on_main(&state, view_ptr, |view| view.set_needs_display());
             }
