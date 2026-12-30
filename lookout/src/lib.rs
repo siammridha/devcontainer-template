@@ -10,6 +10,7 @@ pub mod history;
 pub mod host;
 pub mod icons;
 pub mod lists;
+pub mod menus;
 pub mod projects;
 pub mod refresh;
 pub mod selection;
