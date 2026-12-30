@@ -143,12 +143,31 @@ fn plain(text: &str) -> Vec<Vec<Span>> {
     vec![Vec::new(); text.lines().count()]
 }
 
+fn fence_language(fence: &str) -> Option<&'static str> {
+    match fence.to_ascii_lowercase().as_str() {
+        "rust" => Some("rust"),
+        "python" => Some("python"),
+        "javascript" => Some("javascript"),
+        "typescript" => Some("typescript"),
+        "shell" | "console" => Some("bash"),
+        other => language(other),
+    }
+}
+
 /// One list of spans per line of `text`; byte ranges exclude the line ending.
 pub fn highlight(name: &str, text: &str) -> Vec<Vec<Span>> {
+    spans(language_of(name, text), text)
+}
+
+pub fn highlight_fence(fence: &str, text: &str) -> Vec<Vec<Span>> {
+    spans(fence_language(fence), text)
+}
+
+fn spans(lang: Option<&'static str>, text: &str) -> Vec<Vec<Span>> {
     if text.len() > PLAIN_ABOVE_BYTES {
         return plain(text);
     }
-    let Some(lang) = language_of(name, text) else {
+    let Some(lang) = lang else {
         return plain(text);
     };
     // Made per call and dropped on return: compiled grammars are not kept between files.
@@ -270,6 +289,25 @@ mod tests {
         );
         let docker = "FROM debian\n";
         assert!(!highlight("Dockerfile", docker)[0].is_empty());
+    }
+
+    #[test]
+    fn fence_names_pick_the_language_their_extension_does() {
+        let fences = [
+            ("rust", "a.rs", "fn main() {} // hi\n"),
+            ("Python", "a.py", "x = \"hi\"  # hi\n"),
+            ("javascript", "a.js", "const x = \"hi\";\n"),
+            ("typescript", "a.ts", "const x: number = 1;\n"),
+            ("shell", "a.sh", "echo \"hi\"\n"),
+            ("console", "a.sh", "echo \"hi\"\n"),
+            ("rs", "a.rs", "fn main() {}\n"),
+        ];
+        for (fence, file, text) in fences {
+            let spans = highlight_fence(fence, text);
+            assert!(!spans[0].is_empty(), "{fence}");
+            assert_eq!(spans, highlight(file, text), "{fence}");
+        }
+        assert_eq!(highlight_fence("zzz", "a\n"), [vec![]]);
     }
 
     #[test]

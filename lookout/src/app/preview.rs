@@ -364,7 +364,7 @@ impl Out<'_> {
                 self.quote(*quote);
                 let spans = lang
                     .as_deref()
-                    .map(|lang| syntax::highlight(&format!("code.{lang}"), text));
+                    .map(|lang| syntax::highlight_fence(lang, text));
                 let fill = NSTextBlock::new();
                 fill.setBackgroundColor(Some(&hex(FILL)));
                 fill.setWidth_type_forLayer(
