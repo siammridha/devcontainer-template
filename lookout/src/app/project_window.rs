@@ -1443,7 +1443,7 @@ impl ProjectWindow {
                 .iter()
                 .map(|t| TaskLook {
                     name: t.name.clone(),
-                    symbol: tasks::symbol(&t.icon),
+                    symbol: tasks::symbol(&t.icon).to_string(),
                     claude: is_claude(&t.name, tasks),
                     host: t.host,
                     status: match live.iter().find(|s| s.name == t.name && !t.host) {

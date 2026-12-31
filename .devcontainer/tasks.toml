@@ -1,4 +1,4 @@
-# icon: sparkle, server, cog, flask, check, database, globe, terminal
+# icon: sparkle, server, cog, flask, check, database, globe, terminal, or any SF Symbol name
 
 [tasks.claude]
 cmd  = "claude"

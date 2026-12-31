@@ -1006,6 +1006,14 @@ pub fn icon(symbol: &str, description: &str) -> Retained<NSImage> {
     .unwrap_or_default()
 }
 
+pub fn task_symbol(name: &str) -> &str {
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str(name),
+        None,
+    );
+    if image.is_some() { name } else { "terminal" }
+}
+
 #[derive(Clone, Copy)]
 pub enum Icon<'a> {
     Symbol(&'a str),
