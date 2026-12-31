@@ -18,6 +18,7 @@ pub mod selection;
 pub mod sessions;
 pub mod split;
 pub mod syntax;
+pub mod talk;
 pub mod tasks;
 pub mod toast;
 pub mod toolbar;

@@ -1582,6 +1582,10 @@ view_item_enabled() {
 	lk_front "$2"
 	lk -e 'set frontmost to true' -e 'click menu bar item "View" of menu bar 1' -e 'repeat until exists menu 1 of menu bar item "View" of menu bar 1' -e 'end repeat' -e "set e to enabled of menu item \"$1\" of menu 1 of menu bar item \"View\" of menu bar 1" -e 'key code 53' -e 'return e'
 }
+view_item_mark() {
+	lk_front "$2"
+	lk -e 'set frontmost to true' -e 'click menu bar item "View" of menu bar 1' -e 'repeat until exists menu 1 of menu bar item "View" of menu bar 1' -e 'end repeat' -e "set c to value of attribute \"AXMenuItemMarkChar\" of menu item \"$1\" of menu 1 of menu bar item \"View\" of menu bar 1" -e 'key code 53' -e 'if c is missing value then return ""' -e 'return c'
+}
 # The text Speak Selection reads.
 term_selected() {
 	lk -e "set all to entire contents of window \"$1\"" -e 'repeat with e in all' -e 'try' -e 'if role of e is "AXTextArea" then return value of attribute "AXSelectedText" of e' -e 'end try' -e 'end repeat' -e 'return ""' | tr '\r' '\n'
@@ -2016,6 +2020,11 @@ elif [ -z "$ONLY" ]; then
 	if check "Open on claude opened its terminal window" '{ [ -z "$(lk_find "$FW" AXButton terminal.task.claude.start)" ] || lk_press "$FW" terminal.task.claude.start; }; wait_until 10 "claude to run" "[ \"\$(row_state \"\$FW\" task claude)\" != stopped ]" && { [ -n "$(win_like "fixture: claude — ")" ] || lk_press "$FW" terminal.task.claude.open; } && wait_win_like "fixture: claude — " 15 && CW=$(win_like "fixture: claude — ") && keep CW'; then
 		check "Claude shows text in the window" 'wait_until 25 "Claude" "term_text \"\$CW\" | grep -qi claude"'
 		check "Claude runs with colors, not plain white text" 'hues=$(look_at hues "$(term_area "$CW")"); says hues "$hues"; [ -n "$hues" ]'
+		if check "View → Auto Talk is on with the claude window in front, without a check mark" 'e=$(view_item_enabled "Auto Talk" "$CW"); m=$(view_item_mark "Auto Talk" "$CW"); says "enabled, mark" "$e, ${m:-none}"; [ "$e" = true ] && [ -z "$m" ]'; then
+			check "Auto Talk gets a check mark when chosen and loses it when chosen again" 'lk_front "$CW" && lk_menu View "Auto Talk" && on=$(view_item_mark "Auto Talk" "$CW") && lk_menu View "Auto Talk" && off=$(view_item_mark "Auto Talk" "$CW"); says "mark after on, after off" "${on:-none}, ${off:-none}"; [ -n "$on" ] && [ -z "$off" ]'
+		else
+			skip "Auto Talk's check mark" "View → Auto Talk is on with the claude window in front"
+		fi
 		# shellcheck disable=SC2046
 		check "selected text in the Claude window copies with Command-C" 'copied_after drag $(term_area "$CW" | awk "{ print \$1 + 12, \$2 + 12, \$1 + \$3 - 12, \$2 + 60 }"); says "copied from Claude" "$(pbpaste | head -3)"; [ "$(pbpaste)" != none ] && [ -n "$(pbpaste | tr -d "[:space:]")" ]'
 		check "the claude session still runs after its window closed" 'lk_close "$CW"; wait_until 10 "the claude window to close" "[ -z \"\$(win_like \"fixture: claude — \")\" ]" && has_session claude'
@@ -2043,6 +2052,7 @@ elif [ -z "$ONLY" ]; then
 			check "after Select All, shell-1's selected text for Speak Selection is what Copy copies" 'printf none | pbcopy; lk_key "$SW" a "command down" && lk_key "$SW" c "command down" && wait_until 5 "the copy" "[ \"\$(pbpaste)\" != none ]" && sel=$(term_selected "$SW") && says "selected text, clipboard" "$(printf %s "$sel" | tail -2 | tr "\n" "|") / $(pbpaste | tail -2 | tr "\n" "|")" && printf %s "$sel" | grep -q lookout-42 && [ "$sel" = "$(pbpaste)" ]'
 			check "the View menu has Bigger ⌘+, Smaller ⌘−, Actual Size ⌘0" 'lk_front "$SW" && view=$(lk_menu_items View) && says "View menu" "$(printf "%s" "$view" | paste -sd ";" -)" && [ "$(printf "%s\n" "$view" | grep -A2 "^Bigger|" | paste -sd ";" -)" = "Bigger|+|0;Smaller|-|0;Actual Size|0|0" ]'
 			check "Bigger is on with shell-1 in front and off with the project window in front" 'on=$(view_item_enabled Bigger "$SW"); off=$(view_item_enabled Bigger "$FW"); says "Bigger with shell-1, with the project window" "$on, $off"; [ "$on" = true ] && [ "$off" = false ]'
+			check "Auto Talk is off with shell-1 or the project window in front" 's=$(view_item_enabled "Auto Talk" "$SW"); p=$(view_item_enabled "Auto Talk" "$FW"); says "Auto Talk with shell-1, with the project window" "$s, $p"; [ "$s" = false ] && [ "$p" = false ]'
 			if check "shell-1 reports its rows and columns with stty" 'SZ0=$(term_size "$SW" sz0) && keep SZ0 && says "rows x columns at 13 pt" "$SZ0" && [ -n "$SZ0" ]'; then
 				check "⌘+ makes shell-1's text bigger: fewer rows and columns" 'lk_key "$SW" "+" "command down" && s=$(term_size "$SW" sz1) && says "rows x columns" "$SZ0 → $s" && [ "${s%x*}" -lt "${SZ0%x*}" ] && [ "${s#*x}" -lt "${SZ0#*x}" ]'
 				check "⌘0 puts shell-1 back at 13 pt" 'lk_key "$SW" 0 "command down" && s=$(term_size "$SW" sz2) && says "rows x columns" "$s" && [ "$s" = "$SZ0" ]'
@@ -2054,7 +2064,7 @@ elif [ -z "$ONLY" ]; then
 		else
 			skip "an OSC 52 copy in shell-1" "typing in shell-1"
 			skip "shell-1's selected text for Speak Selection" "typing in shell-1"
-			skip "the View menu text size items and ⌘+, ⌘0, ⌘−, ⌘= in shell-1" "typing in shell-1"
+			skip "the View menu text size items, Auto Talk and ⌘+, ⌘0, ⌘−, ⌘= in shell-1" "typing in shell-1"
 		fi
 		check "the shell-1 row says \$SHELL -l and attached" 'lk_press "$FW" rail.terminal AXRadioButton && wait_has "$FW" "\$SHELL -l" 10 && wait_until 5 "$SH attached" "[ \"\$(row_state \"\$FW\" session \"\$SH\")\" = attached ]" || { says "windows, fixture window texts" "$(lk_windows | tr "\n" ";") / $(lk_elements "$FW" | cut -f2,3 | tr "\t\n" " |" | cut -c1-800)"; false; }'
 		check "Show on ticker brought its window to the front" 'lk_press "$FW" terminal.task.ticker.open; wait_until 5 "ticker in front" "[ \"\$(front_window)\" = \"\$TW\" ]"'

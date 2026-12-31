@@ -25,7 +25,7 @@ pub fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-fn exec(workspace: &Path, args: &[&str]) -> Cmd {
+pub(crate) fn exec(workspace: &Path, args: &[&str]) -> Cmd {
     let mut all = vec!["exec", "--workspace-folder"];
     let folder = workspace.to_string_lossy();
     all.push(&folder);

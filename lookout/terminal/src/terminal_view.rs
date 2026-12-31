@@ -36,6 +36,8 @@ const MIN_FONT_SIZE: f64 = 9.0;
 const MAX_FONT_SIZE: f64 = 32.0;
 const LINE_HEIGHT: f64 = 1.5;
 
+type TitleHook = Box<dyn Fn(&str)>;
+
 struct ViewState {
     needs_redraw: AtomicBool,
     view_invalid: AtomicBool,
@@ -62,6 +64,7 @@ pub struct TerminalViewIvars {
     auto_scroll_col: Cell<usize>,
     auto_scroll_timer: RefCell<Option<Retained<objc2_foundation::NSTimer>>>,
     marked_text: RefCell<String>,
+    on_title: RefCell<Option<TitleHook>>,
 }
 
 define_class!(
@@ -974,6 +977,7 @@ impl TerminalView {
             auto_scroll_col: Cell::new(0),
             auto_scroll_timer: RefCell::new(None),
             marked_text: RefCell::new(String::new()),
+            on_title: RefCell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
 
@@ -1001,11 +1005,20 @@ impl TerminalView {
             };
             let events = terminal.lock().process(&buf[..n]);
             for event in events {
-                // Only writes are honoured: an OSC 52 read would let any program read the clipboard.
-                if let TerminalEvent::ClipboardRequest(ClipboardOperation::Set { data, .. }) = event
-                {
-                    let text = String::from_utf8_lossy(&data).into_owned();
-                    Self::on_main(&state, view_ptr, move |_| clipboard::set_text(&text));
+                match event {
+                    // Only writes are honoured: an OSC 52 read would let any program read the clipboard.
+                    TerminalEvent::ClipboardRequest(ClipboardOperation::Set { data, .. }) => {
+                        let text = String::from_utf8_lossy(&data).into_owned();
+                        Self::on_main(&state, view_ptr, move |_| clipboard::set_text(&text));
+                    }
+                    TerminalEvent::TitleChanged(title) => {
+                        Self::on_main(&state, view_ptr, move |view| {
+                            if let Some(f) = &*view.ivars().on_title.borrow() {
+                                f(&title);
+                            }
+                        });
+                    }
+                    _ => {}
                 }
             }
             if !state.needs_redraw.swap(true, Ordering::Relaxed) {
@@ -1031,6 +1044,10 @@ impl TerminalView {
                 f(unsafe { &*(view_ptr as *const TerminalView) });
             }
         });
+    }
+
+    pub fn on_title_change(&self, f: impl Fn(&str) + 'static) {
+        self.ivars().on_title.replace(Some(Box::new(f)));
     }
 
     pub fn handle_resize(&self) {
