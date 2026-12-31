@@ -3,9 +3,11 @@ use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use block2::RcBlock;
+use dispatch2::MainThreadBound;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{
@@ -31,9 +33,9 @@ use objc2_uniform_type_identifiers::UTType;
 use lookout::arrange::{self, Frame};
 use lookout::config;
 use lookout::container::{
-    Cmd, Output, State, Toggle, add_stopped_ports, kiri_status_cmd, kiri_stopped, last_lines,
-    listening_cmd, parse_containers, parse_listening, parse_state, port_free, start_kiri_cmd,
-    start_stopped, state_cmd, stop_cmd, up,
+    Cmd, Follow, Output, State, Toggle, add_stopped_ports, kiri_status_cmd, kiri_stopped,
+    last_lines, listening_cmd, parse_containers, parse_listening, parse_state, port_free,
+    start_kiri_cmd, start_stopped, state_cmd, stop_cmd, up,
 };
 use lookout::file_nav::{self, Key};
 use lookout::file_ops::{self, Done, Step, Transfer, Verb};
@@ -47,7 +49,7 @@ use lookout::lists::{
 use lookout::menus::{self, ChangeCtx, Ctx, Item as MenuItem, Place};
 use lookout::projects::Project;
 use lookout::refresh::Throttle;
-use lookout::sessions::{self, Session, Sessions, next_shell_name};
+use lookout::sessions::{self, Listing, Session, Sessions, keep_order, next_shell_name};
 use lookout::tasks::{self, Task};
 use lookout::toolbar::Item;
 use lookout::tree::{self, FileRow, Kind as TreeKind, change_rows, tree_rows};
@@ -165,6 +167,14 @@ pub struct Ivars {
     rows: RefCell<Vec<Row>>,
     shown: RefCell<Option<(&'static str, Option<Button>, Body)>>,
     sessions: RefCell<Option<Sessions>>,
+    /// Reports session changes while a window of this project is in front.
+    session_watch: RefCell<Option<Follow>>,
+    // A watch that was turned off can still report; its number no longer matches then.
+    session_watch_number: Cell<u32>,
+    /// Set when the watch ended by itself, so refreshes don't start it again and again.
+    session_watch_ended: Cell<bool>,
+    /// The watch reported during a state read, so that read's session list is older.
+    sessions_newer: Cell<bool>,
     tasks: RefCell<Result<Vec<Task>, String>>,
     ports: RefCell<Option<Ports>>,
     state: RefCell<Option<State>>,
@@ -230,16 +240,13 @@ define_class!(
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _note: &NSNotification) {
             self.apply_toolbar();
-            self.refresh(false);
-            let ivars = self.ivars();
-            if ivars.stale.get() {
-                self.read_git();
-            }
+            super::front_window_changed(&self.ivars().project.path);
         }
 
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _note: &NSNotification) {
             self.apply_toolbar();
+            super::front_window_changed(&self.ivars().project.path);
         }
 
         #[unsafe(method(windowWillBeginSheet:))]
@@ -259,6 +266,7 @@ define_class!(
             ivars.closed.set(true);
             unsafe { ivars.undo.removeAllActionsWithTarget(self) };
             ivars.watcher.take();
+            ivars.session_watch.take();
             // A scheduled timer keeps its target alive until it fires.
             if let Some(timer) = ivars.quiet.take() {
                 timer.invalidate();
@@ -811,6 +819,10 @@ impl ProjectWindow {
             rows: RefCell::new(Vec::new()),
             shown: RefCell::new(None),
             sessions: RefCell::new(None),
+            session_watch: RefCell::new(None),
+            session_watch_number: Cell::new(0),
+            session_watch_ended: Cell::new(false),
+            sessions_newer: Cell::new(false),
             tasks: RefCell::new(tasks),
             ports: RefCell::new(None),
             state: RefCell::new(None),
@@ -924,6 +936,7 @@ impl ProjectWindow {
         drop(throttle);
         self.read_git();
         ivars.reading.set(true);
+        ivars.sessions_newer.set(false);
         let path = ivars.project.path.clone();
         // Binding a port to test it can make a container starting on that port fail.
         let probe_ports = !super::actions_running();
@@ -994,7 +1007,10 @@ impl ProjectWindow {
                     );
                 }
                 *ivars.state.borrow_mut() = Some(state);
-                *ivars.sessions.borrow_mut() = sessions;
+                let newer = ivars.sessions_newer.take();
+                if !(newer && matches!(sessions, Some(Sessions::List(_)))) {
+                    *ivars.sessions.borrow_mut() = sessions;
+                }
                 this.report_closed();
                 *ivars.tasks.borrow_mut() = tasks;
                 let mut ports = ports;
@@ -1006,8 +1022,109 @@ impl ProjectWindow {
                 this.apply_badges();
                 this.apply_footer();
                 this.show_selected_view();
+                this.watch_sessions();
             },
         );
+    }
+
+    pub fn front_window_changed(&self) {
+        let ivars = self.ivars();
+        if !super::project_in_front(&ivars.project.path) {
+            ivars.session_watch.take();
+            return;
+        }
+        ivars.session_watch_ended.set(false);
+        self.refresh(false);
+        if ivars.stale.get() {
+            self.read_changes();
+        }
+        self.watch_sessions();
+    }
+
+    fn watch_sessions(&self) {
+        let ivars = self.ivars();
+        if !matches!(*ivars.state.borrow(), Some(State::Running { .. })) {
+            ivars.session_watch.take();
+            ivars.session_watch_ended.set(false);
+            return;
+        }
+        if ivars.session_watch.borrow().is_some()
+            || ivars.session_watch_ended.get()
+            || ivars.closed.get()
+            || !super::project_in_front(&ivars.project.path)
+        {
+            return;
+        }
+        let number = ivars.session_watch_number.get() + 1;
+        ivars.session_watch_number.set(number);
+        let window = Arc::new(MainThreadBound::new(Weak::from(self), self.mtm()));
+        let ended = window.clone();
+        let mut listing = Listing::default();
+        let on_line = move |line: &str| {
+            if let Some(list) = listing.add(line) {
+                let window = window.clone();
+                super::later(move || {
+                    Self::if_watching(&window, number, |this| this.sessions_changed(list));
+                });
+            }
+        };
+        let on_end = move || {
+            super::later(move || {
+                Self::if_watching(&ended, number, |this| {
+                    let ivars = this.ivars();
+                    ivars.session_watch.take();
+                    ivars.session_watch_ended.set(true);
+                    // It also ends when the container stops.
+                    this.refresh(true);
+                });
+            });
+        };
+        // Without a watch the sessions are still read on each refresh.
+        let watch = sessions::watch_cmd(&ivars.project.path).follow(on_line, on_end);
+        ivars.session_watch.replace(watch.ok());
+    }
+
+    fn if_watching(window: &MainThreadBound<Weak<Self>>, number: u32, f: impl FnOnce(&Self)) {
+        let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
+        if let Some(this) = window.get(mtm).load() {
+            let ivars = this.ivars();
+            if ivars.session_watch.borrow().is_some() && ivars.session_watch_number.get() == number
+            {
+                f(&this);
+            }
+        }
+    }
+
+    fn sessions_changed(&self, list: Vec<Session>) {
+        let ivars = self.ivars();
+        ivars.sessions_newer.set(ivars.reading.get());
+        let list = match &*ivars.sessions.borrow() {
+            Some(Sessions::List(shown)) => keep_order(list, shown),
+            _ => list,
+        };
+        let list = Some(Sessions::List(list));
+        if *ivars.sessions.borrow() == list {
+            return;
+        }
+        ivars.sessions.replace(list);
+        self.apply_badges();
+        self.apply_toolbar();
+        self.show_selected_view();
+    }
+
+    fn read_changes(&self) {
+        let ivars = self.ivars();
+        ivars.stale.set(false);
+        let tasks = tasks::load(&ivars.project.path);
+        if *ivars.tasks.borrow() != tasks {
+            *ivars.tasks.borrow_mut() = tasks;
+            self.apply_toolbar();
+            self.show_selected_view();
+        }
+        let not_repo = matches!(*ivars.repo.borrow(), Some(None));
+        if !not_repo || ivars.project.path.join(".git").exists() {
+            self.read_git();
+        }
     }
 
     pub(super) fn read_git(&self) {
@@ -1110,12 +1227,8 @@ impl ProjectWindow {
         let ivars = self.ivars();
         let git_dir = ivars.watched_git_dir.borrow().clone().flatten();
         file_windows_changed(&ivars.project.path, git_dir);
-        let not_repo = matches!(*ivars.repo.borrow(), Some(None));
-        if not_repo && !ivars.project.path.join(".git").exists() {
-            return;
-        }
-        if ivars.window.isKeyWindow() {
-            self.read_git();
+        if super::project_in_front(&ivars.project.path) {
+            self.read_changes();
         } else {
             ivars.stale.set(true);
         }
@@ -1266,6 +1379,7 @@ impl ProjectWindow {
                 let (_, done, failed) = action_words(doing);
                 let ivars = this.ivars();
                 ivars.doing.set(None);
+                ivars.session_watch_ended.set(false);
                 if out.ok {
                     ivars.toaster.finish(key, Tone::Ok, done, "");
                 } else {

@@ -93,10 +93,16 @@ define_class!(
             super::windows_changed(&self.ivars().key.0);
         }
 
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, _note: &NSNotification) {
+            super::front_window_changed(&self.ivars().key.0);
+        }
+
         // The key goes to the window in front, so this one would never hear it stop.
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _note: &NSNotification) {
             self.stop_listening();
+            super::front_window_changed(&self.ivars().key.0);
         }
 
         #[unsafe(method(windowWillClose:))]

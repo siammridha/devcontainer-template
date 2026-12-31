@@ -531,8 +531,9 @@ stop_fixb() {
 	docker ps -q --filter "label=devcontainer.local_folder=$FIXB" | xargs docker stop >/dev/null 2>&1
 	[ -z "$(docker ps -q --filter "label=devcontainer.local_folder=$FIXB")" ]
 }
+# While a window of a project is in front, one child waits for session changes; it is not counted.
 lookout_children() {
-	ps -ax -o ppid= | awk -v p="$1" '$1 == p' | wc -l | tr -d ' '
+	ps -ax -o ppid=,command= | awk -v p="$1" '$1 == p && !/ inotifyd /' | wc -l | tr -d ' '
 }
 ports_log() {
 	echo "containers ($1):" >>"$RESULTS"
@@ -1495,8 +1496,8 @@ idle_ready() {
 	lk_windows | grep "^fixture: ticker" | while IFS= read -r w; do lk_close "$w"; done
 	wait_until 5 "the ticker window to close" "! lk_windows | grep -q \"^fixture: ticker\"" ||
 		{ says "windows open" "$(lk_windows | tr '\n' ';')"; return 1; }
-	# An open terminal window keeps its attach command running as a child, so only other children count.
-	wait_until 5 "the child processes to exit" "[ \"\$(ps -ax -o ppid=,command= | awk -v p=\"\$pid\" '\$1 == p && !/ abduco -A /' | wc -l | tr -d ' ')\" = 0 ]" ||
+	# An open terminal window keeps its attach command running as a child, and a project in front its session watch, so only other children count.
+	wait_until 5 "the child processes to exit" "[ \"\$(ps -ax -o ppid=,command= | awk -v p=\"\$pid\" '\$1 == p && !/ abduco -A / && !/ inotifyd /' | wc -l | tr -d ' ')\" = 0 ]" ||
 		{ says "Lookout's child processes (pid, command)" "$(ps -ax -o pid=,ppid=,command= | awk -v p="$pid" '$2 == p { $2 = ""; print }' | tr '\n' ';')"; return 1; }
 }
 # Without -c d, top shows idle wakeups since Lookout started, not over the last 10 s.
@@ -2075,6 +2076,16 @@ elif [ -z "$ONLY" ]; then
 			skip "the View menu text size items, Auto Talk and ⌘+, ⌘0, ⌘−, ⌘= in shell-1" "typing in shell-1"
 		fi
 		check "the shell-1 row says \$SHELL -l and attached" 'lk_press "$FW" rail.terminal AXRadioButton && wait_has "$FW" "\$SHELL -l" 10 && wait_until 5 "$SH attached" "[ \"\$(row_state \"\$FW\" session \"\$SH\")\" = attached ]" || { says "windows, fixture window texts" "$(lk_windows | tr "\n" ";") / $(lk_elements "$FW" | cut -f2,3 | tr "\t\n" " |" | cut -c1-800)"; false; }'
+		if check "with $SH in front, a session started in the container shows in the project window by itself" 'to_front "$SW" && devcontainer exec --workspace-folder "$FIX" abduco -n live-1 sleep 600 >/dev/null 2>&1; wait_until 5 "live-1, detached" "[ \"\$(row_state \"\$FW\" session live-1)\" = detached ]"; says "live-1 row, front window" "$(row_state "$FW" session live-1), $(front_window)"; [ "$(row_state "$FW" session live-1)" = detached ] && [ "$(front_window)" = "$SW" ]'; then
+			check "with $SH in front, the session's row goes away when it is ended" 'to_front "$SW" && devcontainer exec --workspace-folder "$FIX" pkill -f "^abduco -n live-1" >/dev/null 2>&1; wait_until 5 "live-1 to go" "[ -z \"\$(row_state \"\$FW\" session live-1)\" ]"'
+		else
+			skip "the session's row going away" "the live-1 row"
+		fi
+		if check "with $SH in front, a new file raises the Changes badge by itself" 'rm -f "$FIX/live.txt"; to_front "$SW" && b=$(changes_badge) && echo x >"$FIX/live.txt" && wait_until 15 "the Changes badge to go up" "[ \"\$(changes_badge)\" = $((${b:-0} + 1)) ]"; r=$?; says "Changes badge, front window" "${b:-none} → $(changes_badge), $(front_window)"; [ $r = 0 ] && [ "$(front_window)" = "$SW" ]'; then
+			check "the badge goes back when the file is removed" 'b=$(changes_badge); rm -f "$FIX/live.txt"; wait_until 15 "the Changes badge to go down" "[ \"\$(changes_badge)\" != \"$b\" ]"'
+		else
+			skip "the badge going back" "the badge to go up"
+		fi
 		check "Show on ticker brought its window to the front" 'lk_press "$FW" terminal.task.ticker.open; wait_until 5 "ticker in front" "[ \"\$(front_window)\" = \"\$TW\" ]"'
 		check "no second ticker window opened" '[ "$(lk_windows | grep -cxF "$TW")" = 1 ]'
 	else
@@ -2655,7 +2666,7 @@ if [ -z "$ONLY" ]; then
 		check "the $name session is gone" '! has_session $name'
 	done
 	pid=$(app_pid)
-	check "no child processes left, not even finished ones" '[ -z "$(ps -ax -o ppid= | awk -v p="$pid" "\$1 == p")" ]'
+	check "no child processes left, not even finished ones" '[ "$(lookout_children "$pid")" = 0 ]'
 fi
 
 if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ] || [ "$ONLY" = memory ]; then

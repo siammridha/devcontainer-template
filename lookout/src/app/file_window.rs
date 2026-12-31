@@ -812,6 +812,12 @@ define_class!(
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _note: &NSNotification) {
             self.check();
+            super::front_window_changed(&self.ivars().key.0);
+        }
+
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, _note: &NSNotification) {
+            super::front_window_changed(&self.ivars().key.0);
         }
 
         #[unsafe(method(windowWillClose:))]

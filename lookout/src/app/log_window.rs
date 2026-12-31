@@ -29,6 +29,16 @@ define_class!(
     unsafe impl NSObjectProtocol for LogWindow {}
 
     unsafe impl NSWindowDelegate for LogWindow {
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, _note: &NSNotification) {
+            super::front_window_changed(&self.ivars().project);
+        }
+
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, _note: &NSNotification) {
+            super::front_window_changed(&self.ivars().project);
+        }
+
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _note: &NSNotification) {
             let ivars = self.ivars();
@@ -92,6 +102,10 @@ impl LogWindow {
         body.layoutSubtreeIfNeeded();
         this.set_text(text);
         this
+    }
+
+    pub fn window(&self) -> &NSWindow {
+        &self.ivars().window
     }
 
     pub fn set_text(&self, text: &str) {
