@@ -1,37 +1,53 @@
 use std::path::Path;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::container::Cmd;
 use crate::markdown::{self, Block, Run};
 use crate::sessions;
 
-// Prints each new assistant line of the newest session file; the other lines carry whole tool results.
-// Killing devcontainer on the Mac leaves the script running in the container, so it ends when its input closes.
-const FOLLOW: &str = r#"
-exec 3<&0
-{ cat <&3; kill $$; } >/dev/null 2>&1 &
-d="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects"
-known=$(ls "$d"/*/*.jsonl 2>/dev/null); f=; n=0
-while :; do
-  g=$(ls -t "$d"/*/*.jsonl 2>/dev/null | head -n 1)
-  if [ -n "$g" ]; then
-    s=$(wc -c < "$g")
-    if [ "$g" != "$f" ]; then
-      f=$g
-      case "$known" in *"$g"*) n=$s ;; *) n=0; known="$known $g" ;; esac
-    fi
-    if [ "$s" -gt "$n" ] && [ -z "$(tail -c +$((n + 1)) "$f" | head -c $((s - n)) | tail -c 1)" ]; then
-      tail -c +$((n + 1)) "$f" | head -c $((s - n)) | grep '"type":"assistant"'
-      n=$s
-    fi
-  fi
-  echo || exit
-  sleep 1
-done"#;
+pub const NOT_READY: &str = "not ready";
 
-pub fn follow_cmd(workspace: &Path) -> Cmd {
-    sessions::exec(workspace, &["sh", "-c", FOLLOW])
+// Opening a pipe with `<>` never waits for a reader, so a dead one can't hold up Claude.
+const HOOK: &str =
+    r#"x=$(cat); for f in DIR/*; do [ -p "$f" ] && printf "%s\n" "$x" 1<> "$f"; done; true"#;
+
+// Killing devcontainer on the Mac leaves the script running in the container, so it ends when its input closes.
+// The empty lines end the first `cat` when nothing reads its output any more.
+const FOLLOW: &str = r#"
+[ -d "$1" ] || { echo "$2"; exit; }
+for f in "$1"/*; do kill -0 "${f##*/}" 2>/dev/null || rm -f "$f"; done
+f=$1/$$
+mkfifo "$f" || exit
+exec 3<&0 4<> "$f"
+cat <&4 3<&- & t=$!
+cat <&3 >/dev/null 2>&1 & c=$!
+while kill -0 $t && kill -0 $c; do echo >&4; sleep 1; done 2>/dev/null
+kill $t $c 2>/dev/null
+rm -f "$f""#;
+
+fn feed_dir(session: &str) -> String {
+    format!("/tmp/lookout-talk/{session}")
+}
+
+fn settings(dir: &str) -> String {
+    let hook = json!({ "type": "command", "command": HOOK.replace("DIR", dir) });
+    json!({ "hooks": { "MessageDisplay": [{ "hooks": [hook] }] } }).to_string()
+}
+
+/// The session's command, with `claude` passing on its text while it writes.
+pub fn session_cmd(session: &str, cmd: &str) -> String {
+    if cmd.split_whitespace().next() != Some("claude") {
+        return cmd.to_string();
+    }
+    let dir = feed_dir(session);
+    let settings = settings(&dir);
+    format!(r#"mkdir -p {dir}; claude() {{ command claude --settings '{settings}' "$@"; }}; {cmd}"#)
+}
+
+pub fn follow_cmd(workspace: &Path, session: &str) -> Cmd {
+    let dir = feed_dir(session);
+    sessions::exec(workspace, &["sh", "-c", FOLLOW, "sh", &dir, NOT_READY])
 }
 
 /// The row where Claude Code's prompt box starts: the line drawn above the last ❯.
@@ -44,19 +60,54 @@ pub fn prompt_top(screen: &str) -> Option<usize> {
     Some(prompt.0.saturating_sub(1))
 }
 
-pub fn message(line: &str) -> Option<String> {
-    let entry: Value = serde_json::from_str(line).ok()?;
-    if entry["type"] != "assistant" || entry["isSidechain"] == true {
-        return None;
+/// Collects the lines of the message being written and hands out its finished paragraphs.
+#[derive(Default)]
+pub struct Paragraphs {
+    message: String,
+    text: String,
+}
+
+impl Paragraphs {
+    pub fn add(&mut self, line: &str) -> Option<String> {
+        let entry: Value = serde_json::from_str(line).ok()?;
+        let (id, delta) = (entry["message_id"].as_str()?, entry["delta"].as_str()?);
+        if self.message != id {
+            self.message = id.to_string();
+            self.text.clear();
+        }
+        self.text.push_str(delta);
+        let end = if entry["final"] == true {
+            self.text.len()
+        } else {
+            finished(&self.text)
+        };
+        let done: String = self.text.drain(..end).collect();
+        // Without the trim an indented paragraph of a list would count as a code block.
+        Some(spoken(done.trim_start())).filter(|text| !text.is_empty())
     }
-    let text = entry["message"]["content"]
-        .as_array()?
-        .iter()
-        .filter(|part| part["type"] == "text")
-        .filter_map(|part| part["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    Some(spoken(&text)).filter(|text| !text.is_empty())
+}
+
+/// Where the last blank line outside a code block ends.
+fn finished(text: &str) -> usize {
+    let (mut end, mut at, mut fence) = (0, 0, None);
+    for line in text.split_inclusive('\n') {
+        at += line.len();
+        let line = line.trim();
+        match fence {
+            Some(mark) => {
+                if line.starts_with(mark) && line.trim_start_matches(['`', '~']).is_empty() {
+                    fence = None;
+                }
+            }
+            None if line.starts_with("```") || line.starts_with("~~~") => {
+                let rest = line.trim_start_matches(['`', '~']);
+                fence = Some(&line[..line.len() - rest.len()]);
+            }
+            None if line.is_empty() => end = at,
+            None => {}
+        }
+    }
+    end
 }
 
 pub fn spoken(reply: &str) -> String {
@@ -88,42 +139,37 @@ fn plain(runs: &[Run]) -> String {
 mod tests {
     use std::fs;
     use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
     use std::sync::mpsc::{Receiver, channel};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::*;
     use crate::container::Follow;
 
     const WAIT: Duration = Duration::from_secs(10);
 
-    fn entry(content: &str, sidechain: bool) -> String {
-        format!(
-            r#"{{"type":"assistant","isSidechain":{sidechain},"message":{{"role":"assistant","content":{content}}}}}"#
-        )
-    }
-
-    fn says(text: &str) -> String {
-        entry(&format!(r#"[{{"type":"text","text":"{text}"}}]"#), false)
+    fn batch(id: &str, delta: &str, last: bool) -> String {
+        json!({ "message_id": id, "delta": delta, "final": last }).to_string()
     }
 
     struct Watch {
-        _dir: tempfile::TempDir,
-        project: std::path::PathBuf,
+        dir: tempfile::TempDir,
         lines: Receiver<String>,
         ended: Receiver<()>,
         follow: Follow,
     }
 
     impl Watch {
-        fn new() -> Self {
+        fn new(path: &str) -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let project = dir.path().join("projects/p");
-            fs::create_dir_all(&project).unwrap();
-            fs::write(project.join("old.jsonl"), says("Old.") + "\n").unwrap();
-            let config = format!("CLAUDE_CONFIG_DIR={}", dir.path().display());
+            // No process has this number, so the file is a leftover.
+            fs::write(dir.path().join("99999999"), "old\n").unwrap();
+            let path = dir.path().join(path);
             let (send_line, lines) = channel();
             let (send_end, ended) = channel();
-            let follow = Cmd::new("env", &[&config, "sh", "-c", FOLLOW])
+            let args = ["-c", FOLLOW, "sh", path.to_str().unwrap(), NOT_READY];
+            let follow = Cmd::new("sh", &args)
                 .follow(
                     move |line| {
                         let _ = send_line.send(line.trim().to_string());
@@ -133,10 +179,8 @@ mod tests {
                     },
                 )
                 .unwrap();
-            assert_eq!(lines.recv_timeout(WAIT).unwrap(), "");
             Watch {
-                _dir: dir,
-                project,
+                dir,
                 lines,
                 ended,
                 follow,
@@ -151,6 +195,27 @@ mod tests {
                 }
             }
         }
+
+        fn files(&self) -> usize {
+            fs::read_dir(self.dir.path()).unwrap().count()
+        }
+    }
+
+    fn run_hook(dir: &Path, input: &str) {
+        let settings: Value = serde_json::from_str(&settings(dir.to_str().unwrap())).unwrap();
+        let hook = &settings["hooks"]["MessageDisplay"][0]["hooks"][0]["command"];
+        let mut child = Command::new("sh")
+            .args(["-c", hook.as_str().unwrap()])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
     }
 
     #[test]
@@ -163,57 +228,128 @@ mod tests {
     }
 
     #[test]
-    fn takes_the_text_of_a_message() {
+    fn gives_each_paragraph_once_it_is_finished() {
+        let mut talk = Paragraphs::default();
+        assert_eq!(talk.add(&batch("a", "One **bold**\n", false)), None);
         assert_eq!(
-            message(&says("Let me **check**.")),
-            Some("Let me check.".into())
+            talk.add(&batch("a", "line.\n\nTwo", false)),
+            Some("One bold line.".into())
         );
-        let two = r#"[{"type":"text","text":"One."},{"type":"text","text":"Two."}]"#;
-        assert_eq!(message(&entry(two, false)), Some("One.\nTwo.".into()));
+        assert_eq!(
+            talk.add(&batch("a", " more.", true)),
+            Some("Two more.".into())
+        );
+        assert_eq!(talk.add(&batch("b", "Next.\n", false)), None);
+        assert_eq!(talk.add(&batch("b", "", true)), Some("Next.".into()));
     }
 
     #[test]
-    fn skips_a_message_with_nothing_to_say() {
-        let quiet = [
-            entry(r#"[{"type":"thinking","thinking":"hmm"}]"#, false),
-            entry(r#"[{"type":"tool_use","name":"Bash"}]"#, false),
-            entry(r#"[{"type":"text","text":"```\nls\n```"}]"#, false),
-            entry(r#"[{"type":"text","text":"Agent."}]"#, true),
-            r#"{"type":"user","message":{"content":"Hi"}}"#.to_string(),
-            "not json".to_string(),
-            String::new(),
-        ];
-        for line in quiet {
-            assert_eq!(message(&line), None, "{line}");
-        }
+    fn a_blank_line_in_a_code_block_ends_nothing() {
+        let mut talk = Paragraphs::default();
+        let code = "````md\nfirst\n\n```\n\nsecond\n";
+        assert_eq!(talk.add(&batch("a", code, false)), None);
+        assert_eq!(talk.add(&batch("a", "````\n\n", false)), None);
+        assert_eq!(
+            talk.add(&batch("a", "After.\n\n", false)),
+            Some("After.".into())
+        );
     }
 
     #[test]
-    fn follows_only_new_messages() {
-        let watch = Watch::new();
-        let mut file = fs::OpenOptions::new()
-            .append(true)
-            .open(watch.project.join("old.jsonl"))
-            .unwrap();
-        writeln!(file, r#"{{"type":"user"}}"#).unwrap();
-        writeln!(file, "{}", says("First.")).unwrap();
-        writeln!(file, "{}", says("Second.")).unwrap();
-        assert_eq!(watch.next(), says("First."));
-        assert_eq!(watch.next(), says("Second."));
+    fn speaks_an_indented_paragraph_of_a_list() {
+        let mut talk = Paragraphs::default();
+        assert_eq!(
+            talk.add(&batch("a", "10. Ten\n\n", false)),
+            Some("Ten".into())
+        );
+        assert_eq!(
+            talk.add(&batch("a", "    More.\n\n", false)),
+            Some("More.".into())
+        );
     }
 
     #[test]
-    fn follows_a_new_session_file() {
-        let watch = Watch::new();
-        fs::write(watch.project.join("new.jsonl"), says("New.") + "\n").unwrap();
-        assert_eq!(watch.next(), says("New."));
+    fn drops_the_rest_of_a_message_that_was_stopped() {
+        let mut talk = Paragraphs::default();
+        assert_eq!(talk.add(&batch("a", "Cut\n", false)), None);
+        assert_eq!(talk.add(&batch("b", "New.", true)), Some("New.".into()));
+        assert_eq!(talk.add(""), None);
+        assert_eq!(talk.add("not json"), None);
     }
 
     #[test]
-    fn dropping_follow_ends_the_command() {
-        let watch = Watch::new();
-        drop(watch.follow);
+    fn follows_what_the_hook_passes_on() {
+        let watch = Watch::new("");
+        assert_eq!(watch.lines.recv_timeout(WAIT).unwrap(), "");
+        assert_eq!(watch.files(), 1);
+        let odd = batch("a", "It's \"50%\" \\n $HOME `x`\n\n", false);
+        run_hook(watch.dir.path(), &odd);
+        run_hook(watch.dir.path(), &batch("a", "End.", true));
+        assert_eq!(watch.next(), odd);
+        assert_eq!(watch.next(), batch("a", "End.", true));
+    }
+
+    #[test]
+    fn a_pipe_without_a_reader_does_not_hold_up_the_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("1");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let start = Instant::now();
+        run_hook(dir.path(), &batch("a", &"long ".repeat(200), true));
+        assert!(start.elapsed() < WAIT);
+        assert_eq!(fs::metadata(&pipe).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn the_hook_writes_nothing_while_no_one_follows() {
+        let dir = tempfile::tempdir().unwrap();
+        run_hook(dir.path(), &batch("a", "Hi.", true));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn dropping_follow_ends_the_command_and_removes_its_file() {
+        let watch = Watch::new("");
+        assert_eq!(watch.lines.recv_timeout(WAIT).unwrap(), "");
+        let Watch {
+            dir, ended, follow, ..
+        } = watch;
+        drop(follow);
+        ended.recv_timeout(WAIT).unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn says_when_the_session_has_no_hook() {
+        let watch = Watch::new("missing");
+        assert_eq!(watch.next(), NOT_READY);
         watch.ended.recv_timeout(WAIT).unwrap();
+    }
+
+    #[test]
+    fn only_claude_gets_the_hook() {
+        assert_eq!(session_cmd("web", "npm run dev"), "npm run dev");
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("claude");
+        fs::write(&fake, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let name = format!("test-{}", std::process::id());
+        let out = Command::new("sh")
+            .args(["-c", &session_cmd(&name, "claude --model 'a b'")])
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .output()
+            .unwrap();
+        fs::remove_dir(feed_dir(&name)).unwrap();
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            format!("--settings\n{}\n--model\na b\n", settings(&feed_dir(&name)))
+        );
     }
 
     #[test]

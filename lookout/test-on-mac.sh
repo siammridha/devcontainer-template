@@ -1586,9 +1586,9 @@ view_item_mark() {
 	lk_front "$2"
 	lk -e 'set frontmost to true' -e 'click menu bar item "View" of menu bar 1' -e 'repeat until exists menu 1 of menu bar item "View" of menu bar 1' -e 'end repeat' -e "set c to value of attribute \"AXMenuItemMarkChar\" of menu item \"$1\" of menu 1 of menu bar item \"View\" of menu bar 1" -e 'key code 53' -e 'if c is missing value then return ""' -e 'return c'
 }
-# The brackets keep this command from finding itself.
+# The message reader keeps a pipe there while it runs.
 auto_talk_reader() {
-	devcontainer exec --workspace-folder "$FIX" sh -c 'cat /proc/[0-9]*/cmdline 2>/dev/null | tr "\0" "\n" | grep -q "[g]rep .*type.*assistant" && echo running || echo none' 2>/dev/null
+	devcontainer exec --workspace-folder "$FIX" sh -c 'ls /tmp/lookout-talk/claude 2>/dev/null | grep -q . && echo running || echo none' 2>/dev/null
 }
 # The text Speak Selection reads.
 term_selected() {

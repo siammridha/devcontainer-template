@@ -19,6 +19,7 @@ pub mod sessions;
 pub mod split;
 pub mod syntax;
 pub mod talk;
+pub mod talk_key;
 pub mod tasks;
 pub mod toast;
 pub mod toolbar;

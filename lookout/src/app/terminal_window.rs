@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use dispatch2::MainThreadBound;
 use objc2::rc::{Retained, Weak};
@@ -15,7 +16,8 @@ use objc2_avf_audio::{AVSpeechBoundary, AVSpeechSynthesizer, AVSpeechUtterance};
 use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize, NSString};
 
 use lookout::container::{Cmd, Follow};
-use lookout::talk;
+use lookout::talk::{self, Paragraphs};
+use lookout::talk_key::{Action, DOUBLE_PRESS, TalkKey};
 use lookout_listen::{Event, Listener};
 use lookout_terminal::TerminalView;
 
@@ -36,6 +38,7 @@ pub struct Ivars {
     follow_number: Cell<u32>,
     voice: RefCell<Option<Retained<AVSpeechSynthesizer>>>,
     listener: RefCell<Option<Listener>>,
+    talk_key: RefCell<TalkKey>,
     unspoken: RefCell<Vec<String>>,
 }
 
@@ -61,6 +64,12 @@ define_class!(
             }
         }
 
+        #[unsafe(method(lookoutTalkKeyWaited))]
+        fn talk_key_waited(&self) {
+            let action = self.ivars().talk_key.borrow_mut().waited(Instant::now());
+            self.talk_key_action(action);
+        }
+
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
             if item.action() == Some(sel!(toggleAutoTalk:)) {
@@ -84,7 +93,7 @@ define_class!(
             super::windows_changed(&self.ivars().key.0);
         }
 
-        // The release of the key goes to the window in front, so this one would never hear of it.
+        // The key goes to the window in front, so this one would never hear it stop.
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _note: &NSNotification) {
             self.stop_listening();
@@ -159,6 +168,7 @@ impl TerminalWindow {
             follow_number: Cell::new(0),
             voice: RefCell::new(None),
             listener: RefCell::new(None),
+            talk_key: RefCell::default(),
             unspoken: RefCell::new(Vec::new()),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -169,11 +179,7 @@ impl TerminalWindow {
             let weak = Weak::from_retained(&this);
             view.on_right_option(move |down| {
                 if let Some(this) = weak.load() {
-                    if down {
-                        this.start_listening();
-                    } else {
-                        this.stop_listening();
-                    }
+                    this.talk_key(down);
                 }
             });
         }
@@ -186,9 +192,18 @@ impl TerminalWindow {
         ivars.follow_number.set(number);
         let window = Arc::new(MainThreadBound::new(Weak::from(self), self.mtm()));
         let ended = window.clone();
+        let mut paragraphs = Paragraphs::default();
         let on_line = move |line: &str| {
-            if let Some(text) = talk::message(line) {
-                let window = window.clone();
+            let window = window.clone();
+            if line.trim() == talk::NOT_READY {
+                super::later(move || {
+                    Self::if_following(&window, number, |this| {
+                        this.stop_auto_talk();
+                        let detail = "This Claude session was started before Auto Talk could follow it. Type /exit, start it again, then type /resume.";
+                        super::error_toast(this.mtm(), "Restart Claude to use Auto Talk", detail);
+                    });
+                });
+            } else if let Some(text) = paragraphs.add(line) {
                 super::later(move || Self::if_following(&window, number, |this| this.say(text)));
             }
         };
@@ -201,7 +216,7 @@ impl TerminalWindow {
                 });
             });
         };
-        match talk::follow_cmd(&ivars.key.0).follow(on_line, on_end) {
+        match talk::follow_cmd(&ivars.key.0, &ivars.key.1).follow(on_line, on_end) {
             Ok(follow) => {
                 ivars.follow.replace(Some(follow));
             }
@@ -250,11 +265,38 @@ impl TerminalWindow {
         }
     }
 
-    fn start_listening(&self) {
+    fn talk_key(&self, down: bool) {
         let ivars = self.ivars();
-        if ivars.follow.borrow().is_none() || ivars.listener.borrow().is_some() {
+        if ivars.follow.borrow().is_none() {
             return;
         }
+        let action = {
+            let mut key = ivars.talk_key.borrow_mut();
+            if down {
+                key.pressed(Instant::now())
+            } else {
+                key.released(Instant::now())
+            }
+        };
+        self.talk_key_action(action);
+    }
+
+    fn talk_key_action(&self, action: Action) {
+        match action {
+            Action::Start => self.start_listening(),
+            Action::Stop => self.stop_listening(),
+            Action::Wait => {
+                let delay = DOUBLE_PRESS.as_secs_f64();
+                let _: () = unsafe {
+                    msg_send![self, performSelector: sel!(lookoutTalkKeyWaited), withObject: None::<&AnyObject>, afterDelay: delay]
+                };
+            }
+            Action::Nothing => {}
+        }
+    }
+
+    fn start_listening(&self) {
+        let ivars = self.ivars();
         self.stop_talking();
         self.show_live("Getting ready…");
         let weak = Weak::from(self);
@@ -268,6 +310,7 @@ impl TerminalWindow {
 
     fn stop_listening(&self) {
         let ivars = self.ivars();
+        ivars.talk_key.take();
         if ivars.listener.take().is_some() {
             ivars.microphone.setHidden(true);
             for text in ivars.unspoken.take() {
@@ -310,6 +353,7 @@ impl TerminalWindow {
                 }
             }
             Event::Failed(why) => {
+                self.stop_listening();
                 super::error_toast(self.mtm(), "Couldn't turn speech into text", &why);
             }
         }

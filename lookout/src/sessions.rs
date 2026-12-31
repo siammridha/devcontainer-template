@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use crate::container::Cmd;
+use crate::talk::session_cmd;
 
 pub const SHELL: &str = r#"exec "${SHELL:-/bin/sh}" -l"#;
 
@@ -58,7 +59,7 @@ pub fn start_cmd(workspace: &Path, name: &str, cmd: &str) -> Result<Cmd, String>
     checked(name)?;
     Ok(in_terminal(
         workspace,
-        &["abduco", "-n", name, "sh", "-c", cmd],
+        &["abduco", "-n", name, "sh", "-c", &session_cmd(name, cmd)],
     ))
 }
 
@@ -66,7 +67,7 @@ pub fn attach_cmd(workspace: &Path, name: &str, cmd: &str) -> Result<Cmd, String
     checked(name)?;
     Ok(in_terminal(
         workspace,
-        &["abduco", "-A", name, "sh", "-c", cmd],
+        &["abduco", "-A", name, "sh", "-c", &session_cmd(name, cmd)],
     ))
 }
 
@@ -82,7 +83,15 @@ pub fn restart_cmd(workspace: &Path, name: &str, cmd: &str) -> Result<Cmd, Strin
     let pattern = server_pattern(name);
     Ok(in_terminal(
         workspace,
-        &["sh", "-c", RESTART, "sh", &pattern, name, cmd],
+        &[
+            "sh",
+            "-c",
+            RESTART,
+            "sh",
+            &pattern,
+            name,
+            &session_cmd(name, cmd),
+        ],
     ))
 }
 
@@ -183,7 +192,7 @@ mod tests {
                 "claude",
                 "sh",
                 "-c",
-                "claude"
+                &session_cmd("claude", "claude")
             ]
         );
         assert_eq!(

@@ -34,10 +34,12 @@ func finish(_ listener: UnsafeMutableRawPointer) {
 @MainActor
 final class Listener {
     private let send: (Int32, String) -> Void
-    private let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     private let sound = AsyncStream.makeStream(of: AVAudioPCMBuffer.self)
+    private var recording: [AVAudioPCMBuffer] = []
+    private var unread: AVAudioFrameCount = 0
     private var engine: AVAudioEngine?
-    private var live: Task<Void, Never>?
+    private var recorder: Task<Void, Never>?
+    private var reading: Task<Void, Never>?
     private var held = true
 
     init(send: @escaping (Int32, String) -> Void) {
@@ -53,19 +55,13 @@ final class Listener {
                 throw Failure("Turn on Lookout in System Settings > Privacy & Security > Speech Recognition.")
             }
             guard held else { return send(heard, "") }
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            engine = try record(to: recording, sound: sound.continuation) { [weak self] in
+            engine = try record(to: sound.continuation) { [weak self] in
                 self?.report(listening, "")
             }
-            live = Task { [weak self, stream = sound.stream] in
-                do {
-                    try await liveWords(in: stream) { self?.report(soFar, $0) }
-                } catch {
-                    self?.report(soFar, "No live words: \(error.localizedDescription)")
-                }
+            recorder = Task { [weak self, stream = sound.stream] in
+                for await buffer in stream { self?.add(buffer) }
             }
         } catch {
-            try? FileManager.default.removeItem(at: folder)
             send(failed, error.localizedDescription)
         }
     }
@@ -77,25 +73,41 @@ final class Listener {
         engine.stop()
         self.engine = nil
         sound.continuation.finish()
+        reading?.cancel()
         Task {
-            await live?.value
+            await recorder?.value
             let result: (Int32, String)
             do {
                 result = (heard, try await words(in: recording))
             } catch {
                 result = (failed, error.localizedDescription)
             }
-            try? FileManager.default.removeItem(at: folder)
             send(result.0, result.1)
+        }
+    }
+
+    private func add(_ buffer: AVAudioPCMBuffer) {
+        recording.append(buffer)
+        unread += buffer.frameLength
+        guard held, reading == nil, unread >= AVAudioFrameCount(soundFormat.sampleRate / 2) else { return }
+        unread = 0
+        reading = Task { [weak self, recording] in
+            do {
+                self?.report(soFar, try await words(in: recording))
+            } catch {
+                self?.report(soFar, "No live words: \(error.localizedDescription)")
+            }
+            self?.reading = nil
         }
     }
 
     private func report(_ kind: Int32, _ text: String) {
         if held { send(kind, text) }
     }
-
-    private var recording: URL { folder.appendingPathComponent("recording.caf") }
 }
+
+// The microphone's own format would take about ten times the memory.
+let soundFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
 
 func speechAllowed() async -> Bool {
     await withCheckedContinuation { done in
@@ -105,67 +117,59 @@ func speechAllowed() async -> Bool {
 
 // Not in the class: the tap runs on the audio thread, and a main-actor closure may not.
 func record(
-    to url: URL, sound: AsyncStream<AVAudioPCMBuffer>.Continuation, firstSound: @escaping @MainActor () -> Void
+    to stream: AsyncStream<AVAudioPCMBuffer>.Continuation, firstSound: @escaping @MainActor () -> Void
 ) throws -> AVAudioEngine {
     let engine = AVAudioEngine()
     let format = engine.inputNode.outputFormat(forBus: 0)
     guard format.sampleRate > 0 else { throw Failure("No microphone was found.") }
-    let file = try AVAudioFile(forWriting: url, settings: format.settings)
+    guard let converter = makeConverter(from: format, to: soundFormat) else {
+        throw Failure("The microphone's sound could not be converted.")
+    }
     var first = true
     engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
         if first {
             first = false
             DispatchQueue.main.async { firstSound() }
         }
-        try? file.write(from: buffer)
-        sound.yield(buffer)
+        guard let sound = try? converted(buffer, with: converter) else { return }
+        stream.yield(sound)
     }
     engine.prepare()
     try engine.start()
     return engine
 }
 
-func speechTranscriber(_ preset: SpeechTranscriber.Preset) async throws -> SpeechTranscriber {
+func speechTranscriber() async throws -> SpeechTranscriber {
     guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current) else {
         throw Failure("Apple's speech recognition does not support this Mac's language.")
     }
-    let transcriber = SpeechTranscriber(locale: locale, preset: preset)
+    let transcriber = SpeechTranscriber(locale: locale, preset: .transcription)
     if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
         try await request.downloadAndInstall()
     }
     return transcriber
 }
 
-func liveWords(in sound: AsyncStream<AVAudioPCMBuffer>, update: @escaping @MainActor (String) -> Void) async throws {
-    let transcriber = try await speechTranscriber(.progressiveTranscription)
+func feed(_ sound: [AVAudioPCMBuffer], to analyzer: SpeechAnalyzer, for transcriber: SpeechTranscriber) async throws {
     guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
         throw Failure("Apple's speech recognition gave no sound format.")
     }
-    let reading = Task {
-        var settled = ""
-        for try await result in transcriber.results {
-            let text = settled + String(result.text.characters)
-            if result.isFinal { settled = text + " " }
-            await update(oneSpaced(text))
-        }
-    }
     let input = AsyncStream.makeStream(of: AnalyzerInput.self)
-    let analyzer = SpeechAnalyzer(modules: [transcriber])
+    defer { input.continuation.finish() }
     try await analyzer.start(inputSequence: input.stream)
-    var converter: AVAudioConverter?
-    for await buffer in sound {
-        if converter == nil {
-            converter = AVAudioConverter(from: buffer.format, to: format)
-            // Otherwise the converter holds back sound to smooth the start.
-            converter?.primeMethod = .none
-        }
-        guard let converter else { throw Failure("The microphone's sound could not be converted.") }
+    guard let converter = makeConverter(from: soundFormat, to: format) else {
+        throw Failure("The microphone's sound could not be converted.")
+    }
+    for buffer in sound {
         input.continuation.yield(AnalyzerInput(buffer: try converted(buffer, with: converter)))
     }
-    input.continuation.finish()
-    // The final text comes from the whole recording, so what is left here is dropped.
-    reading.cancel()
-    await analyzer.cancelAndFinishNow()
+}
+
+func makeConverter(from: AVAudioFormat, to: AVAudioFormat) -> AVAudioConverter? {
+    let converter = AVAudioConverter(from: from, to: to)
+    // Otherwise the converter holds back sound to smooth the start.
+    converter?.primeMethod = .none
+    return converter
 }
 
 func converted(_ buffer: AVAudioPCMBuffer, with converter: AVAudioConverter) throws -> AVAudioPCMBuffer {
@@ -189,30 +193,16 @@ func oneSpaced(_ text: String) -> String {
     text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
 }
 
-func words(in recording: URL) async throws -> String {
-    guard try AVAudioFile(forReading: recording).length > 0 else { return "" }
-    let wav = recording.deletingPathExtension().appendingPathExtension("wav")
-    try convert(recording, to: wav)
-    let transcriber = try await speechTranscriber(.transcription)
-    let reading = Task {
-        var text = ""
-        for try await result in transcriber.results { text += String(result.text.characters) + " " }
-        return text
-    }
+func words(in recording: [AVAudioPCMBuffer]) async throws -> String {
+    guard !recording.isEmpty else { return "" }
+    let transcriber = try await speechTranscriber()
     let analyzer = SpeechAnalyzer(modules: [transcriber])
-    if let last = try await analyzer.analyzeSequence(from: AVAudioFile(forReading: wav)) {
-        try await analyzer.finalizeAndFinish(through: last)
-    } else {
-        await analyzer.cancelAndFinishNow()
+    return try await withTaskCancellationHandler {
+        async let text = transcriber.results.reduce(into: "") { $0 += String($1.text.characters) + " " }
+        try await feed(recording, to: analyzer, for: transcriber)
+        try await analyzer.finalizeAndFinishThroughEndOfInput()
+        return oneSpaced(try await text)
+    } onCancel: {
+        Task { await analyzer.cancelAndFinishNow() }
     }
-    return oneSpaced(try await reading.value)
-}
-
-func convert(_ recording: URL, to wav: URL) throws {
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/afconvert")
-    process.arguments = ["-f", "WAVE", "-d", "LEI16@16000", "-c", "1", recording.path, wav.path]
-    try process.run()
-    process.waitUntilExit()
-    guard process.terminationStatus == 0 else { throw Failure("The recording could not be read.") }
 }
