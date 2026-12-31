@@ -5,6 +5,7 @@ mod file_window;
 mod files_table;
 mod history_view;
 mod list_view;
+mod live_text;
 mod log_window;
 mod preview;
 mod project_window;
@@ -316,7 +317,7 @@ pub fn open_terminal(
     }
     let title = format!("{}: {session} — {command}", project.name());
     let size = NSSize::new(640.0, if claude { 460.0 } else { 430.0 });
-    match TerminalWindow::new(mtm, key.clone(), &title, size, attach) {
+    match TerminalWindow::new(mtm, key.clone(), &title, size, claude, attach) {
         Ok(w) => {
             STATE.with(|s| {
                 let mut windows = s.terminal_windows.borrow_mut();
@@ -656,6 +657,8 @@ fn main_menu(mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
                 ("Bigger", "+", Some(sel!(makeTextLarger:))),
                 ("Smaller", "-", Some(sel!(makeTextSmaller:))),
                 ("Actual Size", "0", Some(sel!(makeTextStandardSize:))),
+                ("", "", None),
+                ("Auto Talk", "", Some(sel!(toggleAutoTalk:))),
                 ("", "", None),
                 (
                     "Customize Toolbar…",

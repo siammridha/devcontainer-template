@@ -36,6 +36,12 @@ const MIN_FONT_SIZE: f64 = 9.0;
 const MAX_FONT_SIZE: f64 = 32.0;
 const LINE_HEIGHT: f64 = 1.5;
 
+const RIGHT_OPTION: u16 = 61;
+// AppKit has no name for this bit; without it, left and right Option look the same.
+const RIGHT_OPTION_DOWN: usize = 0x40;
+
+type KeyHook = Box<dyn Fn(bool)>;
+
 struct ViewState {
     needs_redraw: AtomicBool,
     view_invalid: AtomicBool,
@@ -62,6 +68,7 @@ pub struct TerminalViewIvars {
     auto_scroll_col: Cell<usize>,
     auto_scroll_timer: RefCell<Option<Retained<objc2_foundation::NSTimer>>>,
     marked_text: RefCell<String>,
+    on_right_option: RefCell<Option<KeyHook>>,
 }
 
 define_class!(
@@ -165,6 +172,15 @@ define_class!(
                 if !marked_text.is_empty() {
                     let cursor = &terminal.screen().cursor;
                     renderer.render_marked_text(&marked_text, cursor.row, cursor.col);
+                }
+            }
+        }
+
+        #[unsafe(method(flagsChanged:))]
+        fn flags_changed(&self, event: &NSEvent) {
+            if event.keyCode() == RIGHT_OPTION {
+                if let Some(f) = &*self.ivars().on_right_option.borrow() {
+                    f(event.modifierFlags().0 & RIGHT_OPTION_DOWN != 0);
                 }
             }
         }
@@ -974,6 +990,7 @@ impl TerminalView {
             auto_scroll_col: Cell::new(0),
             auto_scroll_timer: RefCell::new(None),
             marked_text: RefCell::new(String::new()),
+            on_right_option: RefCell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
 
@@ -1031,6 +1048,24 @@ impl TerminalView {
                 f(unsafe { &*(view_ptr as *const TerminalView) });
             }
         });
+    }
+
+    pub fn on_right_option(&self, f: impl Fn(bool) + 'static) {
+        self.ivars().on_right_option.replace(Some(Box::new(f)));
+    }
+
+    pub fn visible_text(&self) -> String {
+        self.screen_text().0
+    }
+
+    pub fn row_top(&self, row: usize) -> f64 {
+        row as f64 * self.ivars().cell_height.get()
+    }
+
+    pub fn type_text(&self, text: &str) {
+        self.ivars().terminal.lock().screen_mut().scroll_offset = 0;
+        self.write_to_pty(text.as_bytes());
+        self.set_needs_display();
     }
 
     pub fn handle_resize(&self) {

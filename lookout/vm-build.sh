@@ -23,6 +23,8 @@ set -eu
 cd "/Volumes/My Shared Files/dev_container_image/lookout"
 # Its own target dir: the container's Linux build must not share it.
 export CARGO_TARGET_DIR=~/lookout-target
+# With an older target the app looks for the Swift library in a folder it does not have.
+export MACOSX_DEPLOYMENT_TARGET=27.0
 # The grammars are C, which the container cannot compile for macOS, so Mac clippy runs here.
 cargo clippy --all-targets
 cargo build --release
@@ -47,6 +49,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>27.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Lookout listens while you talk to Claude with the right Option key.</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>Lookout turns what you say into text for Claude.</string>
   <!-- malloc gives freed pages back at once instead of keeping them for reuse -->
   <key>LSEnvironment</key><dict><key>MallocSpaceEfficient</key><string>1</string></dict>
 </dict>
