@@ -71,6 +71,60 @@ pub fn attach_cmd(workspace: &Path, name: &str, cmd: &str) -> Result<Cmd, String
     ))
 }
 
+// Only reads the session files: abduco connects to each one, which changes the files and would start this again.
+// The watch must end with its input, because killing devcontainer leaves it running in the container.
+const WATCH: &str = r#"
+command -v abduco >/dev/null && command -v inotifyd >/dev/null || exit
+dir=$HOME/.abduco
+mkdir -p -m 700 "$dir" && cd "$dir" || exit
+list() { ls -ld -- *"@$(uname -n)" 2>/dev/null; echo; }
+exec 3<&0
+sh -c 'echo $$; exec inotifyd - .:nde' | {
+	read -r pid
+	{ cat <&3; kill "$pid"; } >/dev/null 2>&1 &
+	list
+	while read -r _; do list; done
+}"#;
+
+/// Prints the session files when it starts and each time one changes; `Listing` reads them.
+pub fn watch_cmd(workspace: &Path) -> Cmd {
+    exec(workspace, &["sh", "-c", WATCH])
+}
+
+/// Collects the lines of `watch_cmd` and hands out each full list.
+#[derive(Default)]
+pub struct Listing(Vec<Session>);
+
+impl Listing {
+    pub fn add(&mut self, line: &str) -> Option<Vec<Session>> {
+        let line = line.trim();
+        if line.is_empty() {
+            return Some(std::mem::take(&mut self.0));
+        }
+        let (file, _) = line.rsplit_once('@')?;
+        let name = file.rsplit(' ').next()?;
+        if line.starts_with('s') && valid_name(name) {
+            self.0.push(Session {
+                name: name.to_string(),
+                // abduco marks an ended session by making its file executable for the group.
+                exited: line.as_bytes().get(6) == Some(&b'x'),
+            });
+        }
+        None
+    }
+}
+
+/// Sessions already shown keep their places; new ones come last.
+pub fn keep_order(mut new: Vec<Session>, shown: &[Session]) -> Vec<Session> {
+    new.sort_by_key(|s| {
+        shown
+            .iter()
+            .position(|old| old.name == s.name)
+            .unwrap_or(shown.len())
+    });
+    new
+}
+
 fn server_pattern(name: &str) -> String {
     format!("^abduco -[nA] {}( |$)", name.replace('.', r"\."))
 }
@@ -153,6 +207,80 @@ mod tests {
             name: name.into(),
             exited,
         }
+    }
+
+    #[test]
+    fn a_listing_ends_at_an_empty_line() {
+        let mut listing = Listing::default();
+        for line in [
+            "srwx------ 1 dev dev 0 Dec 31 00:03 claude@62de40ef81ec\n",
+            "srw---x--- 1 dev dev 0 Dec 31 00:44 shell-1@62de40ef81ec\n",
+            "-rw---x--- 1 dev dev 0 Dec 31 00:44 notes@62de40ef81ec\n",
+        ] {
+            assert_eq!(listing.add(line), None);
+        }
+        let list = vec![session("claude", false), session("shell-1", true)];
+        assert_eq!(listing.add("\n"), Some(list));
+        assert_eq!(listing.add("\n"), Some(Vec::new()));
+    }
+
+    #[test]
+    fn shown_sessions_keep_their_places() {
+        let [a, b, c] = ["a", "b", "c"].map(|name| session(name, false));
+        let ended = session("b", true);
+        assert_eq!(
+            keep_order(vec![a.clone(), c.clone(), ended.clone()], &[b, a.clone()]),
+            [ended, a, c]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_watch_follows_the_session_files_until_it_is_dropped() {
+        use std::fs::{Permissions, create_dir, remove_file, set_permissions};
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let wait = Duration::from_secs(10);
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".abduco");
+        create_dir(&dir).unwrap();
+        let host = Cmd::new("uname", &["-n"]).run().stdout;
+        let file = dir.join(format!("shell-1@{}", host.trim()));
+        let env = format!("HOME={}", home.path().display());
+        let (send_list, lists) = channel();
+        let (send_end, ended) = channel();
+        let mut listing = Listing::default();
+        let follow = Cmd::new("env", &[&env, "sh", "-c", WATCH])
+            .follow(
+                move |line| {
+                    if let Some(list) = listing.add(line) {
+                        let _ = send_list.send(list);
+                    }
+                },
+                move || {
+                    let _ = send_end.send(());
+                },
+            )
+            .unwrap();
+        let until = |want: &[Session]| while lists.recv_timeout(wait).unwrap() != want {};
+        until(&[]);
+        // The first list can come just before the watch starts, so the file is made again until it is seen.
+        let socket = loop {
+            let socket = UnixListener::bind(&file).unwrap();
+            if lists.recv_timeout(Duration::from_millis(500)).is_ok() {
+                break socket;
+            }
+            remove_file(&file).unwrap();
+        };
+        set_permissions(&file, Permissions::from_mode(0o610)).unwrap();
+        until(&[session("shell-1", true)]);
+        drop(socket);
+        remove_file(&file).unwrap();
+        until(&[]);
+        drop(follow);
+        ended.recv_timeout(wait).unwrap();
     }
 
     #[test]

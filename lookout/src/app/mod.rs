@@ -352,6 +352,7 @@ fn terminal_window_closed(mtm: MainThreadMarker, key: &Key) {
             w.terminal_closed(&key.1);
         }
         terminals_changed(&key.0);
+        front_window_changed(&key.0);
     });
 }
 
@@ -363,14 +364,22 @@ pub fn open_container_log(mtm: MainThreadMarker, project: &Path, name: &str, tex
     }
     let title = format!("Container log — {name}");
     let w = LogWindow::new(mtm, project.to_path_buf(), &title, text);
-    STATE.with(|s| s.log_windows.borrow_mut().insert(project.to_path_buf(), w.clone()));
+    STATE.with(|s| {
+        s.log_windows
+            .borrow_mut()
+            .insert(project.to_path_buf(), w.clone())
+    });
     w.show();
 }
 
 fn log_window_closed(mtm: MainThreadMarker, project: &Path) {
     let window = STATE.with(|s| s.log_windows.borrow_mut().remove(project));
     let window = MainThreadBound::new(window, mtm);
-    later(move || drop(window));
+    let path = project.to_path_buf();
+    later(move || {
+        drop(window);
+        front_window_changed(&path);
+    });
 }
 
 pub fn open_file(
@@ -430,6 +439,7 @@ fn file_window_closed(mtm: MainThreadMarker, key: &file_window::Key) {
     later(move || {
         drop(window);
         windows_changed(&path);
+        front_window_changed(&path);
     });
 }
 
@@ -470,6 +480,40 @@ pub fn windows_changed(path: &Path) {
     if let Some(w) = STATE.with(|s| s.project_windows.borrow().get(path).cloned()) {
         w.windows_changed();
     }
+}
+
+/// Whether the window in front is this project's own or one of its file, terminal or log windows.
+pub fn project_in_front(path: &Path) -> bool {
+    STATE.with(|s| {
+        let key = |w: &NSWindow| w.isKeyWindow();
+        s.project_windows
+            .borrow()
+            .get(path)
+            .is_some_and(|w| key(w.window()))
+            || s.log_windows
+                .borrow()
+                .get(path)
+                .is_some_and(|w| key(w.window()))
+            || s.file_windows
+                .borrow()
+                .iter()
+                .any(|(k, w)| k.0 == path && key(w.window()))
+            || s.terminal_windows
+                .borrow()
+                .iter()
+                .any(|(k, w)| k.0 == path && key(w.window()))
+    })
+}
+
+/// A window of this project came to the front or left it.
+pub fn front_window_changed(path: &Path) {
+    let path = path.to_path_buf();
+    // Between two windows of one project there is a moment when neither is in front.
+    later(move || {
+        if let Some(w) = STATE.with(|s| s.project_windows.borrow().get(&path).cloned()) {
+            w.front_window_changed();
+        }
+    });
 }
 
 /// This project's file and terminal windows that are not minimized, in a steady order.
