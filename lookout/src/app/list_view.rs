@@ -14,8 +14,8 @@ use lookout::lists::{Body, PortRow, Primary, Row, State, TaskRows};
 use super::style::{
     AMBER, ButtonStyle, DIM, GREEN, GlassButtonSpec, HOVER, INK, Icon, LINE, Panel, PillKind, RED,
     Rgba, SOFT, WHITE, WIN, add, at_most, eq, fill_width, glass_icon_button, glass_text_button,
-    hex, panel, pill as glass_pill, rounded, shrinks, size, status_dot, symbol_view, text,
-    track_hover,
+    hex, panel, pill as glass_pill, rounded, shrinks, size, status_dot, symbol_view, task_symbol,
+    text, track_hover,
 };
 
 const ROW: f64 = 52.0;
@@ -451,7 +451,7 @@ fn terminal_row(
         RowParts {
             ax: &ax,
             label: &format!("{name}, {state}"),
-            symbol: row.symbol,
+            symbol: task_symbol(&row.symbol),
             dot,
             name,
             after_name: &after,

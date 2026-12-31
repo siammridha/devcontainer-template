@@ -53,16 +53,14 @@ pub fn parse(text: &str) -> Result<Vec<Task>, String> {
         .collect()
 }
 
-pub fn symbol(icon: &str) -> &'static str {
+pub fn symbol(icon: &str) -> &str {
     match icon {
         "sparkle" => "sparkles",
         "server" => "server.rack",
         "cog" => "gearshape",
-        "flask" => "flask",
         "check" => "checkmark.circle",
         "database" => "cylinder",
-        "globe" => "globe",
-        _ => "terminal",
+        name => name,
     }
 }
 
@@ -151,6 +149,12 @@ cmd = "make"
         assert_eq!(symbol("database"), "cylinder");
         assert_eq!(symbol("globe"), "globe");
         assert_eq!(symbol("terminal"), "terminal");
-        assert_eq!(symbol("unknown"), "terminal");
+    }
+
+    #[test]
+    fn other_icons_are_used_as_sf_symbol_names() {
+        assert_eq!(symbol("play"), "play");
+        assert_eq!(symbol("hammer"), "hammer");
+        assert_eq!(symbol("play.fill"), "play.fill");
     }
 }

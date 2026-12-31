@@ -18,6 +18,7 @@ use lookout::toolbar::{GROUP, Item, Slot, allowed, default_layout, load, runs, s
 use super::project_window::ProjectWindow;
 use super::style::{
     ACC, GREEN, Icon, Panel, RED, WHITE, add, eq, fill, icon_image, panel, size, status_dot,
+    task_symbol,
 };
 
 const VIEW_ITEM: f64 = 36.0;
@@ -33,7 +34,7 @@ pub enum TaskStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskLook {
     pub name: String,
-    pub symbol: &'static str,
+    pub symbol: String,
     pub claude: bool,
     pub host: bool,
     pub status: TaskStatus,
@@ -56,17 +57,17 @@ pub struct Look {
     pub terminals: usize,
 }
 
-struct Entry {
+struct Entry<'a> {
     label: String,
     tip: String,
-    icon: Icon<'static>,
+    icon: Icon<'a>,
     color: Option<u32>,
     side: f64,
     enabled: bool,
 }
 
 impl Look {
-    fn entry(&self, item: &Item) -> Option<Entry> {
+    fn entry(&self, item: &Item) -> Option<Entry<'_>> {
         let plain = |label: &str, symbol: &'static str, side: f64, enabled: bool| Entry {
             label: label.to_string(),
             tip: label.to_string(),
@@ -115,7 +116,7 @@ impl Look {
                     icon: if task.claude {
                         Icon::Claude
                     } else {
-                        Icon::Symbol(task.symbol)
+                        Icon::Symbol(task_symbol(&task.symbol))
                     },
                     color: task.claude.then_some(WHITE),
                     ..plain(name, "", 20.0, self.running || task.host)

@@ -34,7 +34,7 @@ What it does:
 
 Sessions run in [abduco](https://github.com/martanne/abduco) inside the container, started with `TERM=xterm-256color` and `COLORTERM=truecolor` so programs draw color even when started in the background, so the container needs it (`RUN apk add abduco` on Alpine, `RUN apt-get install -y abduco` on Debian or Ubuntu). Without it, the Terminal view says so. Every session command runs through `devcontainer exec --workspace-folder <project>`, so it runs as the `remoteUser`.
 
-`tasks.toml` looks like this. `icon` is one of sparkle, server, cog, flask, check, database, globe or terminal (the default). `host = true` runs the task on the Mac in the Terminal app, from the project folder (default `false`).
+`tasks.toml` looks like this. `icon` is sparkle, server, cog, flask, check, database, globe, terminal (the default) or the name of any SF Symbol, such as `play`, `hammer` or `play.fill`; a name macOS does not have shows the terminal icon. `host = true` runs the task on the Mac in the Terminal app, from the project folder (default `false`).
 
 ```toml
 [tasks.server]

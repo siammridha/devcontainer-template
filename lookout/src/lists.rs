@@ -40,7 +40,7 @@ pub enum Primary {
 pub struct Row {
     pub name: String,
     pub task: bool,
-    pub symbol: &'static str,
+    pub symbol: String,
     pub state: State,
     pub cmd: String,
     pub primary: Primary,
@@ -95,7 +95,7 @@ pub fn is_claude(name: &str, tasks: &[Task]) -> bool {
     name == "claude" || shown_command(name, tasks).split_whitespace().next() == Some("claude")
 }
 
-fn session_symbol(name: &str, tasks: &[Task]) -> &'static str {
+fn session_symbol<'a>(name: &str, tasks: &'a [Task]) -> &'a str {
     match task(name, tasks) {
         Some(t) => symbol(&t.icon),
         None if name == "claude" => "sparkles",
@@ -149,7 +149,7 @@ pub fn terminal_body(
                 Row {
                     name: t.name.clone(),
                     task: true,
-                    symbol: symbol(&t.icon),
+                    symbol: symbol(&t.icon).to_string(),
                     state,
                     cmd: t.cmd.clone(),
                     primary,
@@ -167,7 +167,7 @@ pub fn terminal_body(
             Row {
                 name: s.name.clone(),
                 task: false,
-                symbol: session_symbol(&s.name, known),
+                symbol: session_symbol(&s.name, known).to_string(),
                 state: if s.exited {
                     State::Exited
                 } else {
@@ -453,6 +453,13 @@ mod tests {
         assert_eq!(session_symbol("claude", &[]), "sparkles");
         assert_eq!(session_symbol("shell-1", &[]), "terminal");
         assert_eq!(session_symbol("server", &tasks()), "server.rack");
+    }
+
+    #[test]
+    fn a_task_row_keeps_the_sf_symbol_its_task_names() {
+        let list = vec![task("build", "make", "hammer")];
+        let (rows, _) = terminal(&live(&[]), &Ok(list), &[]);
+        assert_eq!(rows.unwrap()[0].symbol, "hammer");
     }
 
     #[test]
