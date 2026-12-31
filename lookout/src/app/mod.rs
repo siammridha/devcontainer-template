@@ -5,6 +5,7 @@ mod file_window;
 mod files_table;
 mod history_view;
 mod list_view;
+mod live_text;
 mod log_window;
 mod preview;
 mod project_window;

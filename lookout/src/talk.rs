@@ -6,56 +6,57 @@ use crate::container::Cmd;
 use crate::markdown::{self, Block, Run};
 use crate::sessions;
 
-// Only assistant lines: the other lines carry whole tool results and can be megabytes.
-const LAST_REPLY: &str = r#"f=$(ls -t "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/*.jsonl 2>/dev/null | head -n 1); [ -n "$f" ] && grep '"type":"assistant"' "$f" | tail -n 20"#;
+// Prints each new assistant line of the newest session file; the other lines carry whole tool results.
+// Killing devcontainer on the Mac leaves the script running in the container, so it ends when its input closes.
+const FOLLOW: &str = r#"
+exec 3<&0
+{ cat <&3; kill $$; } >/dev/null 2>&1 &
+d="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects"
+known=$(ls "$d"/*/*.jsonl 2>/dev/null); f=; n=0
+while :; do
+  g=$(ls -t "$d"/*/*.jsonl 2>/dev/null | head -n 1)
+  if [ -n "$g" ]; then
+    s=$(wc -c < "$g")
+    if [ "$g" != "$f" ]; then
+      f=$g
+      case "$known" in *"$g"*) n=$s ;; *) n=0; known="$known $g" ;; esac
+    fi
+    if [ "$s" -gt "$n" ] && [ -z "$(tail -c +$((n + 1)) "$f" | head -c $((s - n)) | tail -c 1)" ]; then
+      tail -c +$((n + 1)) "$f" | head -c $((s - n)) | grep '"type":"assistant"'
+      n=$s
+    fi
+  fi
+  echo || exit
+  sleep 1
+done"#;
 
-// Claude Code shows a spinner at the start of the title while it works and ✳ once it waits for you.
-pub fn turn_ended(before: &str, after: &str) -> bool {
-    let idle = |title: &str| title.starts_with('✳');
-    !before.is_empty() && !idle(before) && idle(after)
+pub fn follow_cmd(workspace: &Path) -> Cmd {
+    sessions::exec(workspace, &["sh", "-c", FOLLOW])
 }
 
-pub fn last_reply_cmd(workspace: &Path) -> Cmd {
-    sessions::exec(workspace, &["sh", "-c", LAST_REPLY])
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Reply {
-    pub id: String,
-    pub text: String,
-}
-
-pub fn last_reply(stdout: &str) -> Option<Reply> {
-    let entries: Vec<Value> = stdout
+/// The row where Claude Code's prompt box starts: the line drawn above the last ❯.
+pub fn prompt_top(screen: &str) -> Option<usize> {
+    let prompt = screen
         .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .filter(|e: &Value| e["type"] == "assistant" && e["isSidechain"] != true)
-        .collect();
-    let id = entries
-        .iter()
-        .rev()
-        .find(|e| !texts(e).is_empty())
-        .and_then(|e| e["message"]["id"].as_str())?;
-    let text = entries
-        .iter()
-        .filter(|e| e["message"]["id"] == id)
-        .flat_map(texts)
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    Some(Reply {
-        id: id.to_string(),
-        text,
-    })
+        .enumerate()
+        .filter(|(_, line)| line.starts_with('❯'))
+        .last()?;
+    Some(prompt.0.saturating_sub(1))
 }
 
-fn texts(entry: &Value) -> Vec<&str> {
-    entry["message"]["content"]
-        .as_array()
-        .into_iter()
-        .flatten()
+pub fn message(line: &str) -> Option<String> {
+    let entry: Value = serde_json::from_str(line).ok()?;
+    if entry["type"] != "assistant" || entry["isSidechain"] == true {
+        return None;
+    }
+    let text = entry["message"]["content"]
+        .as_array()?
+        .iter()
         .filter(|part| part["type"] == "text")
         .filter_map(|part| part["text"].as_str())
-        .collect()
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    Some(spoken(&text)).filter(|text| !text.is_empty())
 }
 
 pub fn spoken(reply: &str) -> String {
@@ -85,69 +86,134 @@ fn plain(runs: &[Run]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::fs;
+    use std::io::Write;
+    use std::sync::mpsc::{Receiver, channel};
+    use std::time::Duration;
 
-    fn entry(id: &str, content: &str, sidechain: bool) -> String {
+    use super::*;
+    use crate::container::Follow;
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    fn entry(content: &str, sidechain: bool) -> String {
         format!(
-            r#"{{"type":"assistant","isSidechain":{sidechain},"message":{{"id":"{id}","role":"assistant","content":{content}}}}}"#
+            r#"{{"type":"assistant","isSidechain":{sidechain},"message":{{"role":"assistant","content":{content}}}}}"#
         )
     }
 
-    #[test]
-    fn a_turn_ends_when_the_spinner_becomes_the_star() {
-        assert!(turn_ended("⠂ Fix the bug", "✳ Fix the bug"));
-        assert!(!turn_ended("", "✳ Claude Code"));
-        assert!(!turn_ended("✳ Claude Code", "✳ Fix the bug"));
-        assert!(!turn_ended("✳ Fix the bug", "⠐ Fix the bug"));
-        assert!(!turn_ended("⠂ Fix the bug", "⠐ Fix the bug"));
+    fn says(text: &str) -> String {
+        entry(&format!(r#"[{{"type":"text","text":"{text}"}}]"#), false)
+    }
+
+    struct Watch {
+        _dir: tempfile::TempDir,
+        project: std::path::PathBuf,
+        lines: Receiver<String>,
+        ended: Receiver<()>,
+        follow: Follow,
+    }
+
+    impl Watch {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path().join("projects/p");
+            fs::create_dir_all(&project).unwrap();
+            fs::write(project.join("old.jsonl"), says("Old.") + "\n").unwrap();
+            let config = format!("CLAUDE_CONFIG_DIR={}", dir.path().display());
+            let (send_line, lines) = channel();
+            let (send_end, ended) = channel();
+            let follow = Cmd::new("env", &[&config, "sh", "-c", FOLLOW])
+                .follow(
+                    move |line| {
+                        let _ = send_line.send(line.trim().to_string());
+                    },
+                    move || {
+                        let _ = send_end.send(());
+                    },
+                )
+                .unwrap();
+            assert_eq!(lines.recv_timeout(WAIT).unwrap(), "");
+            Watch {
+                _dir: dir,
+                project,
+                lines,
+                ended,
+                follow,
+            }
+        }
+
+        fn next(&self) -> String {
+            loop {
+                let line = self.lines.recv_timeout(WAIT).unwrap();
+                if !line.is_empty() {
+                    return line;
+                }
+            }
+        }
     }
 
     #[test]
-    fn takes_the_text_of_the_last_reply() {
-        let out = [
-            entry("m1", r#"[{"type":"text","text":"Let me check."}]"#, false),
-            entry("m1", r#"[{"type":"tool_use","name":"Bash"}]"#, false),
-            entry("m2", r#"[{"type":"thinking","thinking":"hmm"}]"#, false),
-            entry("m2", r#"[{"type":"text","text":"Done."}]"#, false),
-        ]
-        .join("\n");
+    fn the_prompt_box_starts_above_the_last_arrow() {
+        let screen = "❯ Hi\n\n● Hello\n\n────\n❯\u{a0}Try this\n  more\n────\n  ⏸ manual";
+        assert_eq!(prompt_top(screen), Some(4));
+        assert_eq!(prompt_top("❯"), Some(0));
+        assert_eq!(prompt_top("  ❯ 1. Yes\n  2. No"), None);
+        assert_eq!(prompt_top(""), None);
+    }
+
+    #[test]
+    fn takes_the_text_of_a_message() {
         assert_eq!(
-            last_reply(&out),
-            Some(Reply {
-                id: "m2".into(),
-                text: "Done.".into()
-            })
+            message(&says("Let me **check**.")),
+            Some("Let me check.".into())
         );
+        let two = r#"[{"type":"text","text":"One."},{"type":"text","text":"Two."}]"#;
+        assert_eq!(message(&entry(two, false)), Some("One.\nTwo.".into()));
     }
 
     #[test]
-    fn skips_subagents_and_replies_without_text() {
-        let out = [
-            entry("m1", r#"[{"type":"text","text":"Main."}]"#, false),
-            entry("m2", r#"[{"type":"text","text":"Agent."}]"#, true),
-            entry("m3", r#"[{"type":"tool_use","name":"Read"}]"#, false),
-        ]
-        .join("\n");
-        assert_eq!(last_reply(&out).map(|r| r.text), Some("Main.".into()));
+    fn skips_a_message_with_nothing_to_say() {
+        let quiet = [
+            entry(r#"[{"type":"thinking","thinking":"hmm"}]"#, false),
+            entry(r#"[{"type":"tool_use","name":"Bash"}]"#, false),
+            entry(r#"[{"type":"text","text":"```\nls\n```"}]"#, false),
+            entry(r#"[{"type":"text","text":"Agent."}]"#, true),
+            r#"{"type":"user","message":{"content":"Hi"}}"#.to_string(),
+            "not json".to_string(),
+            String::new(),
+        ];
+        for line in quiet {
+            assert_eq!(message(&line), None, "{line}");
+        }
     }
 
     #[test]
-    fn joins_text_parts_of_one_reply() {
-        let out = entry(
-            "m1",
-            r#"[{"type":"text","text":"One."},{"type":"text","text":"Two."}]"#,
-            false,
-        );
-        assert_eq!(
-            last_reply(&out).map(|r| r.text),
-            Some("One.\n\nTwo.".into())
-        );
+    fn follows_only_new_messages() {
+        let watch = Watch::new();
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(watch.project.join("old.jsonl"))
+            .unwrap();
+        writeln!(file, r#"{{"type":"user"}}"#).unwrap();
+        writeln!(file, "{}", says("First.")).unwrap();
+        writeln!(file, "{}", says("Second.")).unwrap();
+        assert_eq!(watch.next(), says("First."));
+        assert_eq!(watch.next(), says("Second."));
     }
 
     #[test]
-    fn nothing_without_a_reply() {
-        assert_eq!(last_reply(""), None);
-        assert_eq!(last_reply("not json\n"), None);
+    fn follows_a_new_session_file() {
+        let watch = Watch::new();
+        fs::write(watch.project.join("new.jsonl"), says("New.") + "\n").unwrap();
+        assert_eq!(watch.next(), says("New."));
+    }
+
+    #[test]
+    fn dropping_follow_ends_the_command() {
+        let watch = Watch::new();
+        drop(watch.follow);
+        watch.ended.recv_timeout(WAIT).unwrap();
     }
 
     #[test]

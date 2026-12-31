@@ -1,6 +1,6 @@
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config;
@@ -62,6 +62,31 @@ impl Cmd {
         })
     }
 
+    pub fn follow(
+        &self,
+        mut on_line: impl FnMut(&str) + Send + 'static,
+        on_end: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Follow> {
+        let mut child = Command::new(&self.program)
+            .args(&self.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let input = child.stdin.take().expect("stdin is piped");
+        let mut output = BufReader::new(child.stdout.take().expect("stdout is piped"));
+        std::thread::spawn(move || {
+            let mut line = Vec::new();
+            while output.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                on_line(&String::from_utf8_lossy(&line));
+                line.clear();
+            }
+            let _ = child.wait();
+            on_end();
+        });
+        Ok(Follow { _input: input })
+    }
+
     fn not_run(&self, e: io::Error) -> Output {
         Output {
             ok: false,
@@ -69,6 +94,11 @@ impl Cmd {
             stderr: format!("{}: {e}", self.program),
         }
     }
+}
+
+/// Dropping it closes the command's input; a followed command ends itself then.
+pub struct Follow {
+    _input: ChildStdin,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

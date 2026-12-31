@@ -1586,6 +1586,10 @@ view_item_mark() {
 	lk_front "$2"
 	lk -e 'set frontmost to true' -e 'click menu bar item "View" of menu bar 1' -e 'repeat until exists menu 1 of menu bar item "View" of menu bar 1' -e 'end repeat' -e "set c to value of attribute \"AXMenuItemMarkChar\" of menu item \"$1\" of menu 1 of menu bar item \"View\" of menu bar 1" -e 'key code 53' -e 'if c is missing value then return ""' -e 'return c'
 }
+# The brackets keep this command from finding itself.
+auto_talk_reader() {
+	devcontainer exec --workspace-folder "$FIX" sh -c 'cat /proc/[0-9]*/cmdline 2>/dev/null | tr "\0" "\n" | grep -q "[g]rep .*type.*assistant" && echo running || echo none' 2>/dev/null
+}
 # The text Speak Selection reads.
 term_selected() {
 	lk -e "set all to entire contents of window \"$1\"" -e 'repeat with e in all' -e 'try' -e 'if role of e is "AXTextArea" then return value of attribute "AXSelectedText" of e' -e 'end try' -e 'end repeat' -e 'return ""' | tr '\r' '\n'
@@ -2021,9 +2025,13 @@ elif [ -z "$ONLY" ]; then
 		check "Claude shows text in the window" 'wait_until 25 "Claude" "term_text \"\$CW\" | grep -qi claude"'
 		check "Claude runs with colors, not plain white text" 'hues=$(look_at hues "$(term_area "$CW")"); says hues "$hues"; [ -n "$hues" ]'
 		if check "View → Auto Talk is on with the claude window in front, without a check mark" 'e=$(view_item_enabled "Auto Talk" "$CW"); m=$(view_item_mark "Auto Talk" "$CW"); says "enabled, mark" "$e, ${m:-none}"; [ "$e" = true ] && [ -z "$m" ]'; then
-			check "Auto Talk gets a check mark when chosen and loses it when chosen again" 'lk_front "$CW" && lk_menu View "Auto Talk" && on=$(view_item_mark "Auto Talk" "$CW") && lk_menu View "Auto Talk" && off=$(view_item_mark "Auto Talk" "$CW"); says "mark after on, after off" "${on:-none}, ${off:-none}"; [ -n "$on" ] && [ -z "$off" ]'
+			if check "Auto Talk gets a check mark when chosen, and its message reader runs in the container" 'lk_front "$CW" && lk_menu View "Auto Talk" && m=$(view_item_mark "Auto Talk" "$CW"); wait_until 10 "the message reader" "[ \"\$(auto_talk_reader)\" = running ]"; r=$(auto_talk_reader); says "mark, reader" "${m:-none}, $r"; [ -n "$m" ] && [ "$r" = running ]'; then
+				check "Auto Talk loses its check mark when chosen again, and its message reader ends" 'lk_front "$CW" && lk_menu View "Auto Talk" && m=$(view_item_mark "Auto Talk" "$CW"); wait_until 10 "the message reader to end" "[ \"\$(auto_talk_reader)\" = none ]"; r=$(auto_talk_reader); says "mark, reader" "${m:-none}, $r"; [ -z "$m" ] && [ "$r" = none ]'
+			else
+				skip "Auto Talk turned off, with its message reader" "Auto Talk gets a check mark when chosen"
+			fi
 		else
-			skip "Auto Talk's check mark" "View → Auto Talk is on with the claude window in front"
+			skip "Auto Talk's check mark and message reader" "View → Auto Talk is on with the claude window in front"
 		fi
 		# shellcheck disable=SC2046
 		check "selected text in the Claude window copies with Command-C" 'copied_after drag $(term_area "$CW" | awk "{ print \$1 + 12, \$2 + 12, \$1 + \$3 - 12, \$2 + 60 }"); says "copied from Claude" "$(pbpaste | head -3)"; [ "$(pbpaste)" != none ] && [ -n "$(pbpaste | tr -d "[:space:]")" ]'

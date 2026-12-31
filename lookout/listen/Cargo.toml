@@ -1,0 +1,10 @@
+[package]
+name = "lookout-listen"
+version = "0.1.0"
+edition = "2024"
+publish = false
+# Not build.rs: the Tart VM's shared folder kept answering that build.rs does not exist.
+build = "build-swift.rs"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"

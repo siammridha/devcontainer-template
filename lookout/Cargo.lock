@@ -699,6 +699,7 @@ dependencies = [
  "arborium",
  "block2",
  "dispatch2",
+ "lookout-listen",
  "lookout-terminal",
  "objc2",
  "objc2-app-kit",
@@ -712,6 +713,13 @@ dependencies = [
  "tempfile",
  "toml",
  "tree-sitter-md",
+]
+
+[[package]]
+name = "lookout-listen"
+version = "0.1.0"
+dependencies = [
+ "objc2",
 ]
 
 [[package]]
