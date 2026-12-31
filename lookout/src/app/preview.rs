@@ -19,7 +19,7 @@ use objc2_foundation::{
 use lookout::markdown::{Block, Mark, Run};
 use lookout::syntax;
 
-use super::file_window::code;
+use super::file_window::Sizes;
 use super::style::{ACC, CODE_BG, DIM, GRAY, INK, Rgba, WHITE, hex};
 
 const BODY: f64 = 13.0;
@@ -118,10 +118,11 @@ fn heading_range(text: &NSAttributedString, name: &str) -> Option<NSRange> {
     None
 }
 
-pub fn styled(blocks: &[Block], base: &Path) -> Retained<NSAttributedString> {
+pub fn styled(blocks: &[Block], base: &Path, sizes: &Sizes) -> Retained<NSAttributedString> {
     let mut out = Out {
         text: NSMutableAttributedString::new(),
         base,
+        sizes,
         quotes: Vec::new(),
     };
     for (i, block) in blocks.iter().enumerate() {
@@ -184,11 +185,11 @@ fn edge(block: &NSTextBlock, layer: NSTextBlockLayer, edge: NSRectEdge, width: f
     block.setWidth_type_forLayer_edge(width, NSTextBlockValueType::AbsoluteValueType, layer, edge);
 }
 
-fn line_under(width: f64, padding: f64) -> Retained<NSTextBlock> {
+fn line_under(width: f64, padding: f64, margin: f64) -> Retained<NSTextBlock> {
     let block = NSTextBlock::new();
     edge(&block, NSTextBlockLayer::Border, NSRectEdge::MaxY, width);
     edge(&block, NSTextBlockLayer::Padding, NSRectEdge::MaxY, padding);
-    edge(&block, NSTextBlockLayer::Margin, NSRectEdge::MaxY, SPACING);
+    edge(&block, NSTextBlockLayer::Margin, NSRectEdge::MaxY, margin);
     block.setBorderColor_forEdge(Some(&hex(RULE)), NSRectEdge::MaxY);
     block
 }
@@ -204,6 +205,7 @@ fn link_target(link: &str, base: &Path) -> String {
 struct Out<'a> {
     text: Retained<NSMutableAttributedString>,
     base: &'a Path,
+    sizes: &'a Sizes,
     quotes: Vec<Retained<NSTextBlock>>,
 }
 
@@ -212,12 +214,21 @@ impl Out<'_> {
         self.text.length()
     }
 
+    fn px(&self, value: f64) -> f64 {
+        value * self.sizes.scale()
+    }
+
     fn quote(&mut self, depth: usize) {
         self.quotes.truncate(depth);
         while self.quotes.len() < depth {
             let block = NSTextBlock::new();
             edge(&block, NSTextBlockLayer::Border, NSRectEdge::MinX, 3.0);
-            edge(&block, NSTextBlockLayer::Padding, NSRectEdge::MinX, 12.0);
+            edge(
+                &block,
+                NSTextBlockLayer::Padding,
+                NSRectEdge::MinX,
+                self.px(12.0),
+            );
             block.setBorderColor_forEdge(Some(&hex(QUOTE_BAR)), NSRectEdge::MinX);
             self.quotes.push(block);
         }
@@ -237,7 +248,7 @@ impl Out<'_> {
     fn run(&self, run: &Run, size: f64, bold: bool, color: Rgba) {
         let bold = bold || run.bold;
         let font = if run.code {
-            mono(size - 1.0, bold)
+            mono(size - self.px(1.0), bold)
         } else {
             font(size, bold, run.italic)
         };
@@ -313,12 +324,12 @@ impl Out<'_> {
                 let level = usize::from((*level).clamp(1, 6));
                 let underlined = level <= 2;
                 let blocks: Vec<_> = underlined
-                    .then(|| line_under(1.0, 6.0))
+                    .then(|| line_under(1.0, self.px(6.0), self.px(SPACING)))
                     .into_iter()
                     .collect();
-                let style = paragraph(&blocks, if underlined { 0.0 } else { SPACING });
-                style.setParagraphSpacingBefore(if start == 0 { 0.0 } else { 16.0 });
-                self.runs(runs, HEADINGS[level - 1], true, INK.into());
+                let style = paragraph(&blocks, if underlined { 0.0 } else { self.px(SPACING) });
+                style.setParagraphSpacingBefore(if start == 0 { 0.0 } else { self.px(16.0) });
+                self.runs(runs, self.px(HEADINGS[level - 1]), true, INK.into());
                 self.finish(start, &style);
                 let anchor = NSString::from_str(anchor);
                 let range = NSRange::new(start, self.len() - start);
@@ -329,8 +340,8 @@ impl Out<'_> {
             }
             Block::Paragraph { runs, quote } => {
                 self.quote(*quote);
-                let style = paragraph(&self.quotes, SPACING);
-                self.runs(runs, BODY, false, self.ink());
+                let style = paragraph(&self.quotes, self.px(SPACING));
+                self.runs(runs, self.px(BODY), false, self.ink());
                 self.finish(start, &style);
             }
             Block::Item {
@@ -341,11 +352,11 @@ impl Out<'_> {
             } => {
                 self.quote(*quote);
                 let more = matches!(next, Some(Block::Item { .. }));
-                let style = paragraph(&self.quotes, if more { 4.0 } else { SPACING });
-                style.setFirstLineHeadIndent(INDENT * *depth as f64);
-                style.setHeadIndent(INDENT * (*depth + 1) as f64);
+                let style = paragraph(&self.quotes, self.px(if more { 4.0 } else { SPACING }));
+                style.setFirstLineHeadIndent(self.px(INDENT) * *depth as f64);
+                style.setHeadIndent(self.px(INDENT) * (*depth + 1) as f64);
                 style.setTabStops(Some(&NSArray::new()));
-                style.setDefaultTabInterval(INDENT);
+                style.setDefaultTabInterval(self.px(INDENT));
                 let marker = match mark {
                     Mark::Bullet => "•".to_string(),
                     Mark::Number(n) => format!("{n}."),
@@ -354,10 +365,10 @@ impl Out<'_> {
                 };
                 self.plain(
                     &format!("{marker}\t"),
-                    &font(BODY, false, false),
+                    &font(self.px(BODY), false, false),
                     self.ink(),
                 );
-                self.runs(runs, BODY, false, self.ink());
+                self.runs(runs, self.px(BODY), false, self.ink());
                 self.finish(start, &style);
             }
             Block::Code { lang, text, quote } => {
@@ -368,18 +379,24 @@ impl Out<'_> {
                 let fill = NSTextBlock::new();
                 fill.setBackgroundColor(Some(&hex(FILL)));
                 fill.setWidth_type_forLayer(
-                    10.0,
+                    self.px(10.0),
                     NSTextBlockValueType::AbsoluteValueType,
                     NSTextBlockLayer::Padding,
                 );
-                edge(&fill, NSTextBlockLayer::Margin, NSRectEdge::MaxY, SPACING);
+                edge(
+                    &fill,
+                    NSTextBlockLayer::Margin,
+                    NSRectEdge::MaxY,
+                    self.px(SPACING),
+                );
                 let mut blocks = self.quotes.clone();
                 blocks.push(fill);
                 let style = paragraph(&blocks, 0.0);
-                let newline = mono(BODY - 1.0, false);
+                let newline = mono(self.px(BODY - 1.0), false);
                 for (i, line) in text.split('\n').enumerate() {
                     let line_spans = spans.as_ref().and_then(|s| s.get(i));
-                    self.text.appendAttributedString(&code(line, line_spans));
+                    self.text
+                        .appendAttributedString(&self.sizes.code(line, line_spans));
                     self.plain("\n", &newline, INK.into());
                 }
                 self.finish(start, &style);
@@ -390,16 +407,25 @@ impl Out<'_> {
             }
             Block::Rule => {
                 self.quote(0);
-                let rule = line_under(1.0, 0.0);
-                edge(&rule, NSTextBlockLayer::Margin, NSRectEdge::MinY, 6.0);
+                let rule = line_under(1.0, 0.0, self.px(SPACING));
+                edge(
+                    &rule,
+                    NSTextBlockLayer::Margin,
+                    NSRectEdge::MinY,
+                    self.px(6.0),
+                );
                 let style = paragraph(&[rule], 0.0);
                 self.plain("\n", &font(2.0, false, false), INK.into());
                 self.finish(start, &style);
             }
             Block::Html(text) => {
                 self.quote(0);
-                let style = paragraph(&[], SPACING);
-                self.plain(&format!("{text}\n"), &font(BODY, false, false), INK.into());
+                let style = paragraph(&[], self.px(SPACING));
+                self.plain(
+                    &format!("{text}\n"),
+                    &font(self.px(BODY), false, false),
+                    INK.into(),
+                );
                 self.finish(start, &style);
             }
         }
@@ -431,7 +457,7 @@ impl Out<'_> {
                     NSTextBlockLayer::Border,
                 );
                 cell.setWidth_type_forLayer(
-                    6.0,
+                    self.px(6.0),
                     NSTextBlockValueType::AbsoluteValueType,
                     NSTextBlockLayer::Padding,
                 );
@@ -440,13 +466,17 @@ impl Out<'_> {
                 let start = self.len();
                 self.runs(
                     cells.get(column).map(Vec::as_slice).unwrap_or_default(),
-                    BODY,
+                    self.px(BODY),
                     bold,
                     INK.into(),
                 );
                 self.finish(start, &style);
             }
         }
-        self.plain("\n", &font(SPACING / 2.0, false, false), INK.into());
+        self.plain(
+            "\n",
+            &font(self.px(SPACING / 2.0), false, false),
+            INK.into(),
+        );
     }
 }

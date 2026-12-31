@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::SystemTime;
 
 use objc2::rc::Retained;
@@ -9,16 +10,16 @@ use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSAttributedStringNSStringDrawing, NSBackingStoreType, NSBezierPath,
-    NSControl, NSControlTextEditingDelegate, NSCursor, NSEvent, NSEventMask, NSEventModifierFlags,
-    NSEventTrackingRunLoopMode, NSEventType, NSFocusRingType, NSFont, NSFontAttributeName,
-    NSFontManager, NSFontTraitMask, NSFontWeightBold, NSForegroundColorAttributeName,
-    NSGlassEffectView, NSGraphicsContext, NSLayoutConstraint, NSPasteboard, NSPasteboardTypeString,
-    NSResponder, NSScrollView, NSTableColumn, NSTableView, NSTableViewColumnAutoresizingStyle,
-    NSTableViewDataSource, NSTableViewDelegate, NSTableViewGridLineStyle,
-    NSTableViewSelectionHighlightStyle, NSTableViewStyle, NSTextAlignment, NSTextDelegate,
-    NSTextField, NSTextView, NSTextViewDelegate, NSView, NSViewFrameDidChangeNotification,
-    NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
+    NSAccessibility, NSApplication, NSAttributedStringNSStringDrawing, NSBackingStoreType,
+    NSBezierPath, NSControl, NSControlTextEditingDelegate, NSCursor, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSEventTrackingRunLoopMode, NSEventType, NSFocusRingType, NSFont,
+    NSFontAttributeName, NSFontManager, NSFontTraitMask, NSFontWeightBold,
+    NSForegroundColorAttributeName, NSGlassEffectView, NSGraphicsContext, NSLayoutConstraint,
+    NSPasteboard, NSPasteboardTypeString, NSResponder, NSScrollView, NSTableColumn, NSTableView,
+    NSTableViewColumnAutoresizingStyle, NSTableViewDataSource, NSTableViewDelegate,
+    NSTableViewGridLineStyle, NSTableViewSelectionHighlightStyle, NSTableViewStyle,
+    NSTextAlignment, NSTextDelegate, NSTextField, NSTextView, NSTextViewDelegate, NSView,
+    NSViewFrameDidChangeNotification, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSAttributedString, NSAttributedStringKey, NSDate, NSDictionary, NSMutableAttributedString,
@@ -54,10 +55,9 @@ pub enum View {
 pub type Key = (PathBuf, String, View);
 
 const POINT: f64 = 12.5;
+const MIN_POINT: f64 = 9.0;
+const MAX_POINT: f64 = 32.0;
 const ROW_HEIGHT: f64 = 20.0;
-const NUMBER: f64 = 3.4 * POINT;
-const FILE_NUMBER: f64 = 3.6 * POINT;
-const SIGN: f64 = 1.6 * POINT;
 const BAR: f64 = 4.0;
 const NUMBER_PAD: f64 = 8.0;
 const CODE_PAD: f64 = 20.0;
@@ -254,96 +254,121 @@ fn load(project: &Path, path: &str, view: &View, git_dir: Option<&Path>) -> Load
     }
 }
 
-thread_local! {
-    static FONTS: Vec<Retained<NSFont>> = {
-        let mtm = MainThreadMarker::new().expect("fonts are made on the main thread");
-        let regular = NSFont::monospacedSystemFontOfSize_weight(POINT, 0.0);
-        let bold = NSFont::monospacedSystemFontOfSize_weight(POINT, unsafe { NSFontWeightBold });
+pub(super) struct Sizes {
+    point: f64,
+    fonts: [Retained<NSFont>; 4],
+    char_width: f64,
+    row: f64,
+    text_top: f64,
+    number: f64,
+    file_number: f64,
+    sign: f64,
+}
+
+impl Sizes {
+    fn new(mtm: MainThreadMarker, point: f64) -> Self {
+        let regular = NSFont::monospacedSystemFontOfSize_weight(point, 0.0);
+        let bold = NSFont::monospacedSystemFontOfSize_weight(point, unsafe { NSFontWeightBold });
         let italic = |font: &NSFont| {
             NSFontManager::sharedFontManager(mtm)
                 .convertFont_toHaveTrait(font, NSFontTraitMask::ItalicFontMask)
         };
-        vec![italic(&regular), italic(&bold), regular, bold]
-    };
-}
-
-fn font(bold: bool, italic: bool) -> Retained<NSFont> {
-    FONTS.with(|fonts| fonts[usize::from(!italic) * 2 + usize::from(bold)].clone())
-}
-
-fn char_width() -> f64 {
-    thread_local! {
-        static WIDTH: f64 = styled("0", None, false, false).size().width;
-    }
-    WIDTH.with(|w| *w)
-}
-
-fn styled(
-    value: &str,
-    color: Option<u32>,
-    bold: bool,
-    italic: bool,
-) -> Retained<NSAttributedString> {
-    let font = font(bold, italic);
-    let color = hex(color.unwrap_or(INK));
-    let keys: [&NSAttributedStringKey; 2] =
-        unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
-    let values: [&AnyObject; 2] = [font.as_ref(), color.as_ref()];
-    let attributes = NSDictionary::from_slices(&keys, &values);
-    unsafe {
-        NSAttributedString::initWithString_attributes(
-            NSAttributedString::alloc(),
-            &NSString::from_str(value),
-            Some(&attributes),
-        )
-    }
-}
-
-pub(super) fn code(line: &str, spans: Option<&Vec<Span>>) -> Retained<NSAttributedString> {
-    let out = NSMutableAttributedString::new();
-    let mut column = 0;
-    let mut push = |piece: &str, span: Option<&Span>| {
-        let mut expanded = String::with_capacity(piece.len());
-        for c in piece.chars() {
-            if c == '\t' {
-                let spaces = TAB - column % TAB;
-                expanded.extend(std::iter::repeat_n(' ', spaces));
-                column += spaces;
-            } else {
-                expanded.push(c);
-                column += 1;
-            }
-        }
-        let (color, bold, italic) =
-            span.map_or((None, false, false), |s| (s.color, s.bold, s.italic));
-        out.appendAttributedString(&styled(&expanded, color, bold, italic));
-    };
-    let mut at = 0;
-    for span in spans.into_iter().flatten() {
-        let Some(piece) = line.get(span.range.clone()) else {
-            break;
+        let row = (ROW_HEIGHT * point / POINT).round();
+        let text_top = (row - (regular.ascender() - regular.descender() + regular.leading())) / 2.0;
+        let mut sizes = Self {
+            point,
+            fonts: [italic(&regular), italic(&bold), regular, bold],
+            char_width: 0.0,
+            row,
+            text_top,
+            number: 3.4 * point,
+            file_number: 3.6 * point,
+            sign: 1.6 * point,
         };
-        if span.range.start > at {
-            push(&line[at..span.range.start], None);
+        sizes.char_width = sizes.styled("0", None, false, false).size().width;
+        sizes
+    }
+
+    pub(super) fn scale(&self) -> f64 {
+        self.point / POINT
+    }
+
+    fn font(&self, bold: bool, italic: bool) -> &NSFont {
+        &self.fonts[usize::from(!italic) * 2 + usize::from(bold)]
+    }
+
+    fn styled(
+        &self,
+        value: &str,
+        color: Option<u32>,
+        bold: bool,
+        italic: bool,
+    ) -> Retained<NSAttributedString> {
+        let font = self.font(bold, italic);
+        let color = hex(color.unwrap_or(INK));
+        let keys: [&NSAttributedStringKey; 2] =
+            unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
+        let values: [&AnyObject; 2] = [font.as_ref(), color.as_ref()];
+        let attributes = NSDictionary::from_slices(&keys, &values);
+        unsafe {
+            NSAttributedString::initWithString_attributes(
+                NSAttributedString::alloc(),
+                &NSString::from_str(value),
+                Some(&attributes),
+            )
         }
-        push(piece, Some(span));
-        at = span.range.end;
     }
-    if at < line.len() {
-        push(&line[at..], None);
+
+    pub(super) fn code(
+        &self,
+        line: &str,
+        spans: Option<&Vec<Span>>,
+    ) -> Retained<NSAttributedString> {
+        let out = NSMutableAttributedString::new();
+        let mut column = 0;
+        let mut push = |piece: &str, span: Option<&Span>| {
+            let mut expanded = String::with_capacity(piece.len());
+            for c in piece.chars() {
+                if c == '\t' {
+                    let spaces = TAB - column % TAB;
+                    expanded.extend(std::iter::repeat_n(' ', spaces));
+                    column += spaces;
+                } else {
+                    expanded.push(c);
+                    column += 1;
+                }
+            }
+            let (color, bold, italic) =
+                span.map_or((None, false, false), |s| (s.color, s.bold, s.italic));
+            out.appendAttributedString(&self.styled(&expanded, color, bold, italic));
+        };
+        let mut at = 0;
+        for span in spans.into_iter().flatten() {
+            let Some(piece) = line.get(span.range.clone()) else {
+                break;
+            };
+            if span.range.start > at {
+                push(&line[at..span.range.start], None);
+            }
+            push(piece, Some(span));
+            at = span.range.end;
+        }
+        if at < line.len() {
+            push(&line[at..], None);
+        }
+        Retained::into_super(out)
     }
-    Retained::into_super(out)
-}
 
-fn number(n: Option<u32>) -> Option<Retained<NSAttributedString>> {
-    n.map(|n| styled(&n.to_string(), Some(LINE_NO), false, false))
-}
+    fn number_label(&self, n: Option<u32>) -> Option<Retained<NSAttributedString>> {
+        n.map(|n| self.styled(&n.to_string(), Some(LINE_NO), false, false))
+    }
 
-fn sign(kind: LineKind) -> Option<Retained<NSAttributedString>> {
-    match kind {
-        LineKind::Same => None,
-        LineKind::Add => Some(styled("+", Some(GREEN), false, false)),
-        LineKind::Del => Some(styled("−", Some(RED), false, false)),
+    fn sign_label(&self, kind: LineKind) -> Option<Retained<NSAttributedString>> {
+        match kind {
+            LineKind::Same => None,
+            LineKind::Add => Some(self.styled("+", Some(GREEN), false, false)),
+            LineKind::Del => Some(self.styled("−", Some(RED), false, false)),
+        }
     }
 }
 
@@ -370,32 +395,25 @@ enum RowData {
 
 pub struct RowIvars {
     data: RowData,
+    sizes: Rc<Sizes>,
     /// The row's top in the table, so hatching lines up from row to row.
     top: f64,
     selection: Cell<Option<(bool, usize, usize)>>,
 }
 
-fn text_top() -> f64 {
-    let font = font(false, false);
-    (ROW_HEIGHT - (font.ascender() - font.descender() + font.leading())) / 2.0
-}
-
-fn fill_rect(x: f64, width: f64, color: impl Into<Rgba>) {
+fn fill_rect(s: &Sizes, x: f64, width: f64, color: impl Into<Rgba>) {
     hex(color).setFill();
-    NSBezierPath::fillRect(NSRect::new(
-        NSPoint::new(x, 0.0),
-        NSSize::new(width, ROW_HEIGHT),
-    ));
+    NSBezierPath::fillRect(NSRect::new(NSPoint::new(x, 0.0), NSSize::new(width, s.row)));
 }
 
-fn right_aligned(value: &NSAttributedString, right: f64) {
+fn right_aligned(s: &Sizes, value: &NSAttributedString, right: f64) {
     let width = value.size().width;
-    value.drawAtPoint(NSPoint::new(right - NUMBER_PAD - width, text_top()));
+    value.drawAtPoint(NSPoint::new(right - NUMBER_PAD - width, s.text_top));
 }
 
-fn centered(value: &NSAttributedString, x: f64, width: f64) {
+fn centered(s: &Sizes, value: &NSAttributedString, x: f64, width: f64) {
     let w = value.size().width;
-    value.drawAtPoint(NSPoint::new(x + (width - w) / 2.0, text_top()));
+    value.drawAtPoint(NSPoint::new(x + (width - w) / 2.0, s.text_top));
 }
 
 fn line_fill(kind: LineKind) -> Option<Rgba> {
@@ -406,59 +424,61 @@ fn line_fill(kind: LineKind) -> Option<Rgba> {
     }
 }
 
-fn paint_selection(x: f64, (from, to): (usize, usize)) {
-    let cw = char_width();
-    fill_rect(x + from as f64 * cw, (to - from) as f64 * cw, CODE_SEL);
+fn paint_selection(s: &Sizes, x: f64, (from, to): (usize, usize)) {
+    let cw = s.char_width;
+    fill_rect(s, x + from as f64 * cw, (to - from) as f64 * cw, CODE_SEL);
 }
 
-fn hatch(x: f64, width: f64, top: f64) {
-    fill_rect(x, width, CODE_BG);
+fn hatch(s: &Sizes, x: f64, width: f64, top: f64) {
+    let row = s.row;
+    fill_rect(s, x, width, CODE_BG);
     NSGraphicsContext::saveGraphicsState_class();
-    NSBezierPath::clipRect(NSRect::new(
-        NSPoint::new(x, 0.0),
-        NSSize::new(width, ROW_HEIGHT),
-    ));
+    NSBezierPath::clipRect(NSRect::new(NSPoint::new(x, 0.0), NSSize::new(width, row)));
     hex(HATCH).setStroke();
     let path = NSBezierPath::bezierPath();
     path.setLineWidth(4.0);
     // Stripes 4 pt wide and 4 pt apart, at 45°, so the period along x is 8√2.
     let period = 8.0 * std::f64::consts::SQRT_2;
     let first = ((x + top) / period).floor() - 1.0;
-    let last = ((x + width + ROW_HEIGHT + top) / period).ceil() + 1.0;
+    let last = ((x + width + row + top) / period).ceil() + 1.0;
     let mut k = first;
     while k <= last {
         let start = k * period - top;
         path.moveToPoint(NSPoint::new(start, 0.0));
-        path.lineToPoint(NSPoint::new(start - ROW_HEIGHT, ROW_HEIGHT));
+        path.lineToPoint(NSPoint::new(start - row, row));
         k += 1.0;
     }
     path.stroke();
     NSGraphicsContext::restoreGraphicsState_class();
 }
 
-fn draw_half(half: Option<&Half>, x: f64, width: f64, top: f64, selection: Option<(usize, usize)>) {
+fn draw_half(
+    s: &Sizes,
+    half: Option<&Half>,
+    x: f64,
+    width: f64,
+    top: f64,
+    selection: Option<(usize, usize)>,
+) {
     let Some(half) = half else {
-        return hatch(x, width, top);
+        return hatch(s, x, width, top);
     };
     if let Some(color) = line_fill(half.kind) {
-        fill_rect(x, width, color);
+        fill_rect(s, x, width, color);
     }
     NSGraphicsContext::saveGraphicsState_class();
-    NSBezierPath::clipRect(NSRect::new(
-        NSPoint::new(x, 0.0),
-        NSSize::new(width, ROW_HEIGHT),
-    ));
+    NSBezierPath::clipRect(NSRect::new(NSPoint::new(x, 0.0), NSSize::new(width, s.row)));
     if let Some(span) = selection {
-        paint_selection(x + NUMBER + SIGN, span);
+        paint_selection(s, x + s.number + s.sign, span);
     }
     if let Some(n) = &half.number {
-        right_aligned(n, x + NUMBER);
+        right_aligned(s, n, x + s.number);
     }
-    if let Some(s) = sign(half.kind) {
-        centered(&s, x + NUMBER, SIGN);
+    if let Some(mark) = s.sign_label(half.kind) {
+        centered(s, &mark, x + s.number, s.sign);
     }
     half.code
-        .drawAtPoint(NSPoint::new(x + NUMBER + SIGN, text_top()));
+        .drawAtPoint(NSPoint::new(x + s.number + s.sign, s.text_top));
     NSGraphicsContext::restoreGraphicsState_class();
 }
 
@@ -479,6 +499,7 @@ define_class!(
         fn draw_rect(&self, _dirty: NSRect) {
             let width = self.bounds().size.width;
             let ivars = self.ivars();
+            let s = &*ivars.sizes;
             let selection = ivars.selection.get();
             let on = |right: bool| {
                 selection.and_then(|(r, from, to)| (r == right).then_some((from, to)))
@@ -486,42 +507,42 @@ define_class!(
             match &ivars.data {
                 RowData::Inline { kind, old, new, code } => {
                     if let Some(color) = line_fill(*kind) {
-                        fill_rect(0.0, width, color);
+                        fill_rect(s, 0.0, width, color);
                     }
                     if let Some(n) = old {
-                        right_aligned(n, NUMBER);
+                        right_aligned(s, n, s.number);
                     }
                     if let Some(n) = new {
-                        right_aligned(n, 2.0 * NUMBER);
+                        right_aligned(s, n, 2.0 * s.number);
                     }
-                    if let Some(s) = sign(*kind) {
-                        centered(&s, 2.0 * NUMBER, SIGN);
+                    if let Some(mark) = s.sign_label(*kind) {
+                        centered(s, &mark, 2.0 * s.number, s.sign);
                     }
                     if let Some(span) = on(false) {
-                        paint_selection(2.0 * NUMBER + SIGN, span);
+                        paint_selection(s, 2.0 * s.number + s.sign, span);
                     }
-                    code.drawAtPoint(NSPoint::new(2.0 * NUMBER + SIGN, text_top()));
+                    code.drawAtPoint(NSPoint::new(2.0 * s.number + s.sign, s.text_top));
                 }
                 RowData::Split(left, right) => {
                     let half = half_width(width);
-                    draw_half(left.as_ref(), 0.0, half, ivars.top, on(false));
-                    fill_rect(half, 1.0, LINE);
+                    draw_half(s, left.as_ref(), 0.0, half, ivars.top, on(false));
+                    fill_rect(s, half, 1.0, LINE);
                     let rest = width - half - 1.0;
-                    draw_half(right.as_ref(), half + 1.0, rest, ivars.top, on(true));
+                    draw_half(s, right.as_ref(), half + 1.0, rest, ivars.top, on(true));
                 }
                 RowData::File { mark, number, code } => {
                     match mark {
-                        Mark::Added => fill_rect(0.0, BAR, GREEN),
-                        Mark::Changed => fill_rect(0.0, BAR, ACC),
+                        Mark::Added => fill_rect(s, 0.0, BAR, GREEN),
+                        Mark::Changed => fill_rect(s, 0.0, BAR, ACC),
                         Mark::None => {}
                     }
                     if let Some(n) = number {
-                        right_aligned(n, BAR + FILE_NUMBER);
+                        right_aligned(s, n, BAR + s.file_number);
                     }
                     if let Some(span) = on(false) {
-                        paint_selection(BAR + FILE_NUMBER, span);
+                        paint_selection(s, BAR + s.file_number, span);
                     }
-                    code.drawAtPoint(NSPoint::new(BAR + FILE_NUMBER, text_top()));
+                    code.drawAtPoint(NSPoint::new(BAR + s.file_number, s.text_top));
                 }
             }
         }
@@ -587,11 +608,13 @@ fn half_width(width: f64) -> f64 {
 fn code_row(
     mtm: MainThreadMarker,
     data: RowData,
+    sizes: Rc<Sizes>,
     top: f64,
     selection: Option<(bool, usize, usize)>,
 ) -> Retained<CodeRow> {
     let this = CodeRow::alloc(mtm).set_ivars(RowIvars {
         data,
+        sizes,
         top,
         selection: Cell::new(selection),
     });
@@ -621,11 +644,12 @@ define_class!(
         // As VS Code's scrollBeyondLastLine; a scroll view bottom inset made only the top row clickable.
         #[unsafe(method(setFrameSize:))]
         fn set_frame_size(&self, size: NSSize) {
-            let rows = self.numberOfRows() as f64 * ROW_HEIGHT;
+            let row = self.rowHeight();
+            let rows = self.numberOfRows() as f64 * row;
             let visible = self
                 .enclosingScrollView()
                 .map_or(0.0, |s| s.contentSize().height);
-            let height = size.height.max(rows + (visible - ROW_HEIGHT).max(0.0));
+            let height = size.height.max(rows + (visible - row).max(0.0));
             let size = NSSize::new(size.width, height);
             let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
         }
@@ -711,8 +735,37 @@ impl CodeTable {
     }
 }
 
+define_class!(
+    #[unsafe(super(NSScrollView, NSView, NSResponder))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LookoutCodeScroll"]
+    struct CodeScroll;
+
+    impl CodeScroll {
+        // The View menu's Bigger item holds ⌘+, so ⌘= (the same key without Shift) is caught here.
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            let flags = event.modifierFlags() & NSEventModifierFlags::DeviceIndependentFlagsMask;
+            let key = event.charactersIgnoringModifiers().map(|c| c.to_string());
+            if flags == NSEventModifierFlags::Command && key.as_deref() == Some("=") {
+                let app = NSApplication::sharedApplication(self.mtm());
+                unsafe { app.sendAction_to_from(sel!(makeTextLarger:), None, Some(self)) }
+            } else {
+                unsafe { msg_send![super(self), performKeyEquivalent: event] }
+            }
+        }
+    }
+);
+
+impl CodeScroll {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        unsafe { msg_send![Self::alloc(mtm), initWithFrame: NSRect::ZERO] }
+    }
+}
+
 pub struct Ivars {
     key: Key,
+    sizes: RefCell<Rc<Sizes>>,
     git_dir: RefCell<Option<PathBuf>>,
     window: Retained<NSWindow>,
     scroll: Retained<NSScrollView>,
@@ -809,6 +862,21 @@ define_class!(
             self.size_column();
             self.size_bottom();
         }
+
+        #[unsafe(method(makeTextLarger:))]
+        fn make_text_larger(&self, _sender: Option<&AnyObject>) {
+            self.set_point(self.text_point() + 1.0);
+        }
+
+        #[unsafe(method(makeTextSmaller:))]
+        fn make_text_smaller(&self, _sender: Option<&AnyObject>) {
+            self.set_point(self.text_point() - 1.0);
+        }
+
+        #[unsafe(method(makeTextStandardSize:))]
+        fn make_text_standard_size(&self, _sender: Option<&AnyObject>) {
+            self.set_point(POINT);
+        }
     }
 
     unsafe impl NSTableViewDataSource for FileWindow {
@@ -841,8 +909,9 @@ define_class!(
             let row = usize::try_from(index).ok();
             row.and_then(|row| {
                 let data = self.row_data(row)?;
-                let top = index as f64 * ROW_HEIGHT;
-                let view = code_row(self.mtm(), data, top, self.row_selection(row));
+                let sizes = self.ivars().sizes.borrow().clone();
+                let top = index as f64 * sizes.row;
+                let view = code_row(self.mtm(), data, sizes, top, self.row_selection(row));
                 Some(Retained::into_super(view))
             })
         }
@@ -987,7 +1056,7 @@ impl FileWindow {
         fill_width(&line, &root);
         height_of(&line, 1.0);
 
-        let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::ZERO);
+        let scroll = Retained::into_super(CodeScroll::new(mtm));
         scroll.setBackgroundColor(&hex(CODE_BG));
         scroll.setDrawsBackground(true);
         scroll.setHasVerticalScroller(true);
@@ -1013,7 +1082,8 @@ impl FileWindow {
         table.setColumnAutoresizingStyle(NSTableViewColumnAutoresizingStyle::NoColumnAutoresizing);
         table.setHeaderView(None);
         table.setStyle(NSTableViewStyle::Plain);
-        table.setRowHeight(ROW_HEIGHT);
+        let sizes = Rc::new(Sizes::new(mtm, POINT));
+        table.setRowHeight(sizes.row);
         table.setIntercellSpacing(NSSize::new(0.0, 0.0));
         table.setBackgroundColor(&hex(CODE_BG));
         table.setGridStyleMask(NSTableViewGridLineStyle::GridNone);
@@ -1046,6 +1116,7 @@ impl FileWindow {
         };
         let this = Self::alloc(mtm).set_ivars(Ivars {
             key,
+            sizes: RefCell::new(sizes),
             git_dir: RefCell::new(git_dir),
             window,
             scroll,
@@ -1203,11 +1274,8 @@ impl FileWindow {
             Body::Empty(title, detail) => Some((*title, detail.clone())),
             _ => None,
         };
-        let mut body = loaded.body;
-        if let Body::Preview(text) = &mut body {
-            self.show_preview(&std::mem::take(text));
-        }
-        ivars.body.replace(body);
+        ivars.body.replace(loaded.body);
+        self.show_preview();
         ivars.selection.set(None);
         ivars.empty.setHidden(empty.is_none());
         ivars.scroll.setHidden(empty.is_some());
@@ -1244,13 +1312,41 @@ impl FileWindow {
         table.setFrameSize(table.frame().size);
     }
 
+    fn text_point(&self) -> f64 {
+        self.ivars().sizes.borrow().point
+    }
+
+    fn set_point(&self, point: f64) {
+        let point = point.clamp(MIN_POINT, MAX_POINT);
+        if point == self.text_point() {
+            return;
+        }
+        let ivars = self.ivars();
+        ivars.sizes.replace(Rc::new(Sizes::new(self.mtm(), point)));
+        if ivars.preview.is_some() {
+            return self.show_preview();
+        }
+        let clip = ivars.scroll.contentView();
+        let first_row = (clip.bounds().origin.y / ivars.table.rowHeight()).round();
+        let row = ivars.sizes.borrow().row;
+        ivars.table.setRowHeight(row);
+        self.size_column();
+        ivars.table.reloadData();
+        self.size_bottom();
+        clip.scrollToPoint(NSPoint::new(clip.bounds().origin.x, first_row * row));
+        ivars.scroll.reflectScrolledClipView(&clip);
+    }
+
     fn size_column(&self) {
         let ivars = self.ivars();
+        let s = ivars.sizes.borrow();
         let chars = match &*ivars.body.borrow() {
             Body::Diff { width, .. } if !ivars.split.get() => {
-                2.0 * NUMBER + SIGN + *width as f64 * char_width() + CODE_PAD
+                2.0 * s.number + s.sign + *width as f64 * s.char_width + CODE_PAD
             }
-            Body::File { width, .. } => BAR + FILE_NUMBER + *width as f64 * char_width() + CODE_PAD,
+            Body::File { width, .. } => {
+                BAR + s.file_number + *width as f64 * s.char_width + CODE_PAD
+            }
             _ => 0.0,
         };
         let visible = ivars.scroll.contentView().bounds().size.width;
@@ -1262,11 +1358,12 @@ impl FileWindow {
 
     fn code_x(&self, right: bool) -> f64 {
         let ivars = self.ivars();
+        let s = ivars.sizes.borrow();
         match &*ivars.body.borrow() {
-            Body::File { .. } => BAR + FILE_NUMBER,
-            _ if !ivars.split.get() => 2.0 * NUMBER + SIGN,
-            _ if right => half_width(ivars.table.bounds().size.width) + 1.0 + NUMBER + SIGN,
-            _ => NUMBER + SIGN,
+            Body::File { .. } => BAR + s.file_number,
+            _ if !ivars.split.get() => 2.0 * s.number + s.sign,
+            _ if right => half_width(ivars.table.bounds().size.width) + 1.0 + s.number + s.sign,
+            _ => s.number + s.sign,
         }
     }
 
@@ -1306,7 +1403,7 @@ impl FileWindow {
         if rows == 0 || point.y < 0.0 {
             return Pos { row: 0, col: 0 };
         }
-        let row = (point.y / ROW_HEIGHT) as usize;
+        let row = (point.y / self.ivars().table.rowHeight()) as usize;
         if row >= rows {
             let row = rows - 1;
             return Pos {
@@ -1315,7 +1412,9 @@ impl FileWindow {
             };
         }
         let x = point.x - self.code_x(self.ivars().right.get());
-        let col = (x / char_width()).round().max(0.0) as usize;
+        let col = (x / self.ivars().sizes.borrow().char_width)
+            .round()
+            .max(0.0) as usize;
         let line = self.row_line(row).flatten().unwrap_or_default();
         Pos {
             row,
@@ -1422,6 +1521,7 @@ impl FileWindow {
 
     fn row_data(&self, index: usize) -> Option<RowData> {
         let ivars = self.ivars();
+        let s = ivars.sizes.borrow();
         let body = ivars.body.borrow();
         Some(match &*body {
             Body::Diff {
@@ -1440,8 +1540,8 @@ impl FileWindow {
                     let half = |line: &Option<Line>, new: bool| {
                         line.as_ref().map(|l| Half {
                             kind: l.kind,
-                            number: number(if new { l.new_no } else { l.old_no }),
-                            code: code(&l.text, spans(l)),
+                            number: s.number_label(if new { l.new_no } else { l.old_no }),
+                            code: s.code(&l.text, spans(l)),
                         })
                     };
                     RowData::Split(half(left, false), half(right, true))
@@ -1449,9 +1549,9 @@ impl FileWindow {
                     let line = lines.get(index)?;
                     RowData::Inline {
                         kind: line.kind,
-                        old: number(line.old_no),
-                        new: number(line.new_no),
-                        code: code(&line.text, spans(line)),
+                        old: s.number_label(line.old_no),
+                        new: s.number_label(line.new_no),
+                        code: s.code(&line.text, spans(line)),
                     }
                 }
             }
@@ -1462,22 +1562,25 @@ impl FileWindow {
                 ..
             } => RowData::File {
                 mark: marks.get(index).copied().unwrap_or(Mark::None),
-                number: number(Some(index as u32 + 1)),
-                code: code(lines.get(index)?, spans.get(index)),
+                number: s.number_label(Some(index as u32 + 1)),
+                code: s.code(lines.get(index)?, spans.get(index)),
             },
             Body::Loading | Body::Empty(..) | Body::Preview(_) => return None,
         })
     }
 
-    fn show_preview(&self, text: &str) {
+    fn show_preview(&self) {
         let ivars = self.ivars();
         let Some(view) = &ivars.preview else {
+            return;
+        };
+        let Body::Preview(text) = &*ivars.body.borrow() else {
             return;
         };
         let (project, path, _) = &ivars.key;
         let file = project.join(path);
         let dir = file.parent().unwrap_or(project.as_path());
-        let styled = preview::styled(&markdown::blocks(text), dir);
+        let styled = preview::styled(&markdown::blocks(text), dir, &ivars.sizes.borrow());
         if let Some(storage) = unsafe { view.textStorage() } {
             storage.setAttributedString(&styled);
         }

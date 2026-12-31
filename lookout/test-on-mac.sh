@@ -415,6 +415,8 @@ m4_diff_windows() {
 	if check "devcontainer.json opened in a file window" 'lk_windows | grep -qxF "$DW" || { lk_press "$FW" rail.files AXRadioButton && { [ -n "$(lk_find "$FW" AXButton files.file..devcontainer/devcontainer.json)" ] || lk_press "$FW" files.folder..devcontainer; } && lk_press "$FW" files.file..devcontainer/devcontainer.json; }; lk_wait "$DW" 10'; then
 		check "it has no change bars" '[ -z "$(code_rows "$DW" | grep -v "^  ")" ]'
 		check "in devcontainer.json, keys are blue and strings green" 'row_colors "$DW" "\"name\": \"lookout-gate-fixture\"" 7cb4ff a5d68a'
+		SZW=$DW
+		text_size_checks "devcontainer.json file window"
 		check "the pointer is an I-beam over the code" 'rows=$(code_rects "$DW"); read_rect "$(echo "$rows" | sed -n 2p)"; x_mid=$((RX + 140)) y2=$((RY + RH / 2)); y4=$(echo "$rows" | sed -n 4p | awk "{ print int(\$2 + \$4 / 2) }"); keep x_mid y2 y4; move_to "$x_mid" "$y2" && wait_until 3 "the I-beam" "cursor_is IBeamCursor"'
 		# The drag and copy are inside the check, so a retry does them again; the click first clears a selection a drag could start inside.
 		# Row 3 is read after the copy: right after the window becomes key its rows can be read again.
@@ -1595,6 +1597,20 @@ code_rows() {
 code_rects() {
 	lk_elements "$1" | awk -F'\t' '$3 == "code line" && $2 != "missing value" { print $5, $4, $5, $6, $7 }' | sort -n | cut -d" " -f2-
 }
+row_height() {
+	code_rects "$1" | head -1 | cut -d" " -f4
+}
+# ⌘+, ⌘0, ⌘− and ⌘= in the file or diff window named in SZW, read from its row height; $1 names it in the results.
+text_size_checks() {
+	if check "the $1's rows are 20 pt tall at the first text size" 'h=$(row_height "$SZW"); says "row height" "${h:-none}"; [ "$h" = 20 ]'; then
+		check "⌘+ makes the $1's text bigger: taller rows" 'lk_key "$SZW" "+" "command down"; wait_until 5 "taller rows" "[ \"\$(row_height \"\$SZW\")\" -gt 20 ]"; h=$(row_height "$SZW"); says "row height" "$h"; [ "$h" -gt 20 ]'
+		check "⌘0 puts the $1's rows back at 20 pt" 'lk_key "$SZW" 0 "command down"; wait_until 5 "20 pt rows" "[ \"\$(row_height \"\$SZW\")\" = 20 ]"; h=$(row_height "$SZW"); says "row height" "$h"; [ "$h" = 20 ]'
+		check "⌘− makes the $1's text smaller: shorter rows" 'lk_key "$SZW" "-" "command down"; wait_until 5 "shorter rows" "[ \"\$(row_height \"\$SZW\")\" -lt 20 ]"; h=$(row_height "$SZW"); says "row height" "$h"; [ "$h" -lt 20 ]'
+		check "⌘= makes the $1's text bigger, back to 20 pt" 'lk_key "$SZW" "=" "command down"; wait_until 5 "20 pt rows" "[ \"\$(row_height \"\$SZW\")\" = 20 ]"; h=$(row_height "$SZW"); says "row height" "$h"; [ "$h" = 20 ]'
+	else
+		skip "⌘+, ⌘0, ⌘− and ⌘= in the $1" "the $1's rows are 20 pt tall at the first text size"
+	fi
+}
 # Inside "$(…)", the Mac's /bin/sh (bash 3.2) broke this awk program's quoting, so it lives here.
 # The copy keeps the file's tabs, but a row's text shows its indent another way.
 trim_start() {
@@ -2467,6 +2483,8 @@ case "$ONLY" in m3 | m5 | m6 | m6-budget | host | files | menus | log) ;; *)
 		check "the empty left side is hatched with diagonal stripes" 'r=$(code_rects "$MW" | tail -1 | awk "{ print \$1 + 80, \$2, \$3 / 2 - 100, \$4 }"); stripes=$(look_at stripes "$r"); says stripes "$stripes"; [ "${stripes:-0}" -ge 6 ]'
 		check "a thin line is between the two sides" 'rows=$(code_rows "$MW"); all=$(printf "%s\n" "$rows" | grep -c .); with=$(printf "%s\n" "$rows" | grep -c " │ "); says "rows, rows with the line" "$all, $with"; [ "$all" -gt 0 ] && [ "$with" = "$all" ]'
 		check "the marker diff is back on Inline" 'lk_press "$MW" diff.inline AXRadioButton && wait_until 5 "Inline" "[ \"\$(lk_value \"\$MW\" AXRadioButton diff.inline)\" = 1 ]"'
+		SZW=$MW
+		text_size_checks "marker diff window"
 	else
 		skip "the marker diff window" "clicking marker opened it"
 	fi
