@@ -78,6 +78,9 @@ RUN cd "$CLAUDE_CONFIG_DIR" \
 
 USER root
 
+# In the system config because git can't save to ~/.gitconfig, a mounted file.
+RUN git config --system credential.https://github.com.helper '!gh auth git-credential'
+
 # Dev container settings every project shares; VS Code merges them under each
 # project's devcontainer.json, and the project's values win. Gotchas:
 # - CARGO_TARGET_DIR: parallel cargo builds on the virtiofs-mounted workspace
