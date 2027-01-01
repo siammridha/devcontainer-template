@@ -129,7 +129,19 @@ fn server_pattern(name: &str) -> String {
     format!("^abduco -[nA] {}( |$)", name.replace('.', r"\."))
 }
 
-const RESTART: &str = r#"pkill -f "$1"; i=0; while pgrep -f "$1" >/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; pgrep -f "$1" >/dev/null && { pkill -9 -f "$1"; sleep 0.2; }; exec abduco -n "$2" sh -c "$3""#;
+macro_rules! stop {
+    () => {
+        r#"pkill -f "$1"; i=0; while pgrep -f "$1" >/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; pgrep -f "$1" >/dev/null && { pkill -9 -f "$1"; sleep 0.2; }; "#
+    };
+}
+const STOP: &str = concat!(stop!(), r#"! pgrep -f "$1" >/dev/null"#);
+const RESTART: &str = concat!(stop!(), r#"exec abduco -n "$2" sh -c "$3""#);
+
+pub fn stop_cmd(workspace: &Path, name: &str) -> Result<Cmd, String> {
+    checked(name)?;
+    let pattern = server_pattern(name);
+    Ok(exec(workspace, &["sh", "-c", STOP, "sh", &pattern]))
+}
 
 // An exited session's server keeps its name until it is stopped, so a new one can't start before then.
 pub fn restart_cmd(workspace: &Path, name: &str, cmd: &str) -> Result<Cmd, String> {
@@ -338,6 +350,34 @@ mod tests {
                 "echo checked"
             ]
         );
+        assert_eq!(
+            argv(&stop_cmd(ws(), "check").unwrap())[4..],
+            ["sh", "-c", STOP, "sh", "^abduco -[nA] check( |$)"]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stopping_a_session_ends_its_program() {
+        use std::io::Read;
+        use std::os::unix::net::UnixListener;
+        use std::time::Duration;
+
+        let home = tempfile::tempdir().unwrap();
+        let env = format!("HOME={}", home.path().display());
+        let name = format!("stop-test-{}", std::process::id());
+        let path = home.path().join("alive");
+        let alive = UnixListener::bind(&path).unwrap();
+        let cmd = format!("exec nc local:{}", path.display());
+        let started = Cmd::new("env", &[&env, "abduco", "-n", &name, "sh", "-c", &cmd]).run();
+        assert!(started.ok, "{}", started.stderr);
+        let (mut program, _) = alive.accept().unwrap();
+        let stopped = Cmd::new("sh", &["-c", STOP, "sh", &server_pattern(&name)]).run();
+        assert!(stopped.ok, "{}", stopped.stderr);
+        program
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        assert_eq!(program.read(&mut [0]).unwrap(), 0);
     }
 
     #[test]
@@ -346,6 +386,7 @@ mod tests {
             assert!(start_cmd(ws(), bad, "true").is_err(), "{bad:?}");
             assert!(attach_cmd(ws(), bad, "true").is_err(), "{bad:?}");
             assert!(restart_cmd(ws(), bad, "true").is_err(), "{bad:?}");
+            assert!(stop_cmd(ws(), bad).is_err(), "{bad:?}");
         }
         assert!(valid_name("task.server-2_b"));
     }

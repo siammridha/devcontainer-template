@@ -12,6 +12,7 @@ pub mod icons;
 pub mod lists;
 pub mod markdown;
 pub mod menus;
+pub mod ports;
 pub mod projects;
 pub mod refresh;
 pub mod selection;

@@ -302,6 +302,15 @@ pub fn project_window_closed(path: &Path) {
     });
 }
 
+/// The other project that opened this port on the Mac for a server in its container.
+pub fn port_opened_by(path: &Path, port: u16) -> Option<String> {
+    STATE.with(|s| {
+        let windows = s.project_windows.borrow();
+        let mut others = windows.iter().filter(|(other, _)| *other != path);
+        others.find_map(|(_, w)| w.name_if_opened(port))
+    })
+}
+
 pub fn open_terminal(
     mtm: MainThreadMarker,
     project: &Project,

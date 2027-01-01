@@ -531,9 +531,9 @@ stop_fixb() {
 	docker ps -q --filter "label=devcontainer.local_folder=$FIXB" | xargs docker stop >/dev/null 2>&1
 	[ -z "$(docker ps -q --filter "label=devcontainer.local_folder=$FIXB")" ]
 }
-# While a window of a project is in front, one child waits for session changes; it is not counted.
+# While a window of a project is in front, one child waits for session changes, and while its container runs, one waits for its servers; they are not counted.
 lookout_children() {
-	ps -ax -o ppid=,command= | awk -v p="$1" '$1 == p && !/ inotifyd /' | wc -l | tr -d ' '
+	ps -ax -o ppid=,command= | awk -v p="$1" '$1 == p && !/ inotifyd / && !/ exec -i -u /' | wc -l | tr -d ' '
 }
 ports_log() {
 	echo "containers ($1):" >>"$RESULTS"
@@ -544,6 +544,20 @@ ports_log() {
 fix_host() {
 	docker ps -aq --filter "label=devcontainer.local_folder=$FIX" | head -1 |
 		xargs docker inspect --format '{{range $p, $b := .HostConfig.PortBindings}}{{range $b}}{{.HostPort}} {{end}}{{end}}' 2>/dev/null | tr -d ' '
+}
+fixture_id() {
+	docker ps -q --filter "label=devcontainer.local_folder=$FIX" | head -1
+}
+in_fixture() {
+	docker exec -d -u vscode "$(fixture_id)" "$@"
+}
+end_server() {
+	docker exec "$(fixture_id)" pkill -f "http.server $1" 2>/dev/null
+	wait_until 5 "the server on $1 to end" "! docker exec \"\$(fixture_id)\" pgrep -f \"http.server $1\" >/dev/null"
+}
+hold_port() {
+	nc -z 127.0.0.1 18182 || { nc -kl 127.0.0.1 18182 >/dev/null 2>&1 & }
+	wait_until 5 "port 18182 to be held" "nc -z 127.0.0.1 18182"
 }
 # The status dot's value: reading, running, stopped, or the action in progress (starting, stopping).
 container_status() {
@@ -1496,8 +1510,8 @@ idle_ready() {
 	lk_windows | grep "^fixture: ticker" | while IFS= read -r w; do lk_close "$w"; done
 	wait_until 5 "the ticker window to close" "! lk_windows | grep -q \"^fixture: ticker\"" ||
 		{ says "windows open" "$(lk_windows | tr '\n' ';')"; return 1; }
-	# An open terminal window keeps its attach command running as a child, and a project in front its session watch, so only other children count.
-	wait_until 5 "the child processes to exit" "[ \"\$(ps -ax -o ppid=,command= | awk -v p=\"\$pid\" '\$1 == p && !/ abduco -A / && !/ inotifyd /' | wc -l | tr -d ' ')\" = 0 ]" ||
+	# An open terminal window keeps its attach command running as a child, and a project its session and server watches, so only other children count.
+	wait_until 5 "the child processes to exit" "[ \"\$(ps -ax -o ppid=,command= | awk -v p=\"\$pid\" '\$1 == p && !/ abduco -A / && !/ inotifyd / && !/ exec -i -u /' | wc -l | tr -d ' ')\" = 0 ]" ||
 		{ says "Lookout's child processes (pid, command)" "$(ps -ax -o pid=,ppid=,command= | awk -v p="$pid" '$2 == p { $2 = ""; print }' | tr '\n' ';')"; return 1; }
 }
 # Without -c d, top shows idle wakeups since Lookout started, not over the last 10 s.
@@ -2755,6 +2769,33 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ] || [ "$ONLY" = 
 		check "the rail's Ports is named Ports: 1 of 1 listening" 'l=$(lk_label "$FW" AXRadioButton rail.ports); says label "$l"; [ "$l" = "Ports: 1 of 1 listening" ]'
 	else
 		skip "listening, Copy URL, Open in browser and the rail" "the fixture container on port 18080 and fixture listening on 18080"
+	fi
+
+	echo "== M6 Servers without an appPort"
+	if $FIX_UP && check "a server started outside appPort shows as localhost:18181, listening" 'in_fixture python3 -m http.server 18181 --bind 127.0.0.1 && lk_press "$FW" rail.ports AXRadioButton && wait_until 10 "localhost:18181" "[ \"\$(lk_label \"\$FW\" AXGroup ports.18181)\" = \"localhost:18181, listening\" ]"'; then
+		check "the line under it says Started in the container" 'lk_has "$FW" "Started in the container"'
+		check "localhost:18181 on the Mac shows the server in the container" 'curl -fsS -m 10 http://localhost:18181/ | grep -q "Directory listing for"'
+		check "the server on the appPort has only its own row" '[ "$(lk_find "$FW" AXGroup ports.18080 | wc -l | tr -d " ")" = 1 ] && [ -z "$(lk_find "$FW" AXGroup ports.8080)" ]'
+		check "the row and the Mac port went away when the server stopped" 'end_server 18181; wait_until 10 "the row to go" "[ -z \"\$(lk_find \"\$FW\" AXGroup ports.18181)\" ]" && ! nc -z localhost 18181'
+	else
+		skip "servers without an appPort" "the fixture container running and a server's row"
+	fi
+	if $FIX_UP && check "an app on the Mac holds port 18182" 'hold_port'; then
+		if check "a server that wants it gets localhost:18183" 'in_fixture python3 -m http.server 18182 && wait_until 10 "localhost:18183" "[ \"\$(lk_label \"\$FW\" AXGroup ports.18183)\" = \"localhost:18183, listening\" ]"'; then
+			check "the line under it says 18182 is taken by another app" 'lk_has "$FW" "18182 is taken by another app"'
+			check "localhost:18183 on the Mac shows the server in the container" 'curl -fsS -m 10 http://localhost:18183/ | grep -q "Directory listing for"'
+		else
+			skip "the server on the next free port" "the localhost:18183 row"
+		fi
+		if check "that server ended" 'end_server 18182; wait_until 10 "the row to go" "[ -z \"\$(lk_find \"\$FW\" AXGroup ports.18183)\" ]"' &&
+			check "a task that wants it is stopped, with the reason" 'in_fixture abduco -n check sh -c "python3 -m http.server 18182" && wait_has "$FW" "Port 18182 is already used by another app" 15 && lk_has "$FW" "The task check was stopped."'; then
+			check "the task's server is gone from the container" '! docker exec "$(fixture_id)" pgrep -f "http.server 18182" >/dev/null'
+		else
+			skip "the stopped task's server is gone" "the task was stopped"
+		fi
+		check "the app on the Mac let go of port 18182" 'end_server 18182; pkill -f "^nc -kl 127.0.0.1 18182"; wait_until 5 "port 18182 to be free" "! nc -z localhost 18182"'
+	else
+		skip "servers on a taken port" "the fixture container running and port 18182 held on the Mac"
 	fi
 
 	echo "== M6 Port taken on Start"
