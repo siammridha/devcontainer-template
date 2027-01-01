@@ -4,23 +4,6 @@
 cmd  = "claude"
 icon = "sparkle"
 
-[tasks.server]
-cmd  = "python3 -m http.server 8080"
-icon = "server"
-
-[tasks.ticker]
-cmd  = "while true; do date; sleep 5; done"
-icon = "cog"
-
-[tasks.check]
-cmd  = "echo checked; sleep 3"
-icon = "check"
-
-[tasks.mac]
-cmd  = "while true; do echo ping; sleep 5; done"
-icon = "cog"
-host = true
-
 [tasks.vm-build]
 cmd  = "lookout/vm-build.sh"
 icon = "cog"
