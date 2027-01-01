@@ -26,7 +26,7 @@ add project-only tools there.
 
 The container expects these in your Mac's shell profile:
 
-- `GH_TOKEN` – used by `gh` inside the container.
+- `GH_TOKEN` – used by `gh` inside the container, and by `git` for GitHub.
 - `CLAUDE_CODE_OAUTH_TOKEN` – a long-lived token from `claude setup-token`.
 
 It also mounts these from your Mac, so they must exist:
