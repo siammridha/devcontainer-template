@@ -156,7 +156,7 @@ V2 is built in the milestones below, in order. Testing is done once, in V2-M10, 
 **Rules for every milestone.**
 
 - **Ownership and borrowing.** Data is owned by the code that uses it and dropped as soon as that code is done. No large data in a `static`, `OnceLock`, global or cache unless it is small and truly reused. Each view owns its own state (rows, selection, drag state, timers) and drops it when the view is left or the window closes. Pass borrows (`&T`, `&mut T`) down instead of cloning, and clone only small values (names, ids). Each milestone lists what it must own and drop.
-- **Idle budget.** The v1 resource budget still holds: 0.0% idle CPU, no wakeups, no timers while idle. Animations run only after a click or key press and stop when done. A toast's timer exists only while the toast is shown.
+- **Idle budget.** The v1 resource budget still holds: 0.0% idle CPU, no wakeups, no timers while idle on the Mac; the watch for servers runs in the container. Animations run only after a click or key press and stop when done. A toast's timer exists only while the toast is shown.
 - **Accessibility.** Every control has a role, a label, a stable id (the demo's `data-ax-id`) and a press action, so System Events can find and press it by name. Hidden-but-present things (the hidden window title, the container status text) stay readable.
 - **Tests.** All tests are written and run in V2-M10. Each check there is a step in `lookout/test-on-mac.sh`, run with AppleScript and real state, with no blind waits. Look checks use `test-look.py` pixels where they can; anything a script can't judge is listed for you to check against the demo and the spike.
 - **Builds.** `cargo nextest run` for the Rust tests, `vm-build.sh` for the Mac build. Builds use every CPU.
@@ -373,7 +373,7 @@ Parts with no user yet carry `#[allow(dead_code)]` naming the milestone that fir
 
 - **Files bar.** Title "Files"; on the right a glass icon group: New file (`doc.badge.plus`), New folder (`folder.badge.plus`), Collapse folders (`minus.square`).
 - **Tree** (`.tree`). File and folder rows; a new item's name is a rename field in its row.
-- **Ports rows.** The `.sr` row from V2-M6 with the globe tile and a green dot while listening; `localhost:<port>`; the remap note `→ :<port> in container`; the pill "listening" or "not listening"; Copy URL and Open in browser as one glass icon group (`doc.on.doc`, `arrow.up.right.square`). The note: "When another open project already uses the same port, Lookout maps this one to the next free port on your Mac."
+- **Ports rows.** The `.sr` row from V2-M6 with the globe tile and a green dot while listening; `localhost:<port>`; the remap note `→ :<port> in container`; the pill "listening" or "not listening"; Copy URL and Open in browser as one glass icon group (`doc.on.doc`, `arrow.up.right.square`). The note: "When another open project already uses the same port, Lookout maps this one to the next free port on your Mac." Servers without an `appPort` get the same row.
 
 **Interaction.** New file and New folder: as in section 1 (selected folder, "untitled" names, rename at once; Enter or click away keeps it, Escape keeps the first name). Collapse folders closes all folders.
 

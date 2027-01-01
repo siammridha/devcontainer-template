@@ -34,8 +34,8 @@ use lookout::arrange::{self, Frame};
 use lookout::config;
 use lookout::container::{
     Cmd, Follow, Output, State, Toggle, add_stopped_ports, kiri_status_cmd, kiri_stopped,
-    last_lines, listening_cmd, parse_containers, parse_listening, parse_state, port_free,
-    start_kiri_cmd, start_stopped, state_cmd, stop_cmd, up,
+    last_lines, listening_cmd, own_container, owner, parse_containers, parse_listening,
+    parse_state, port_free, start_kiri_cmd, start_stopped, state_cmd, stop_cmd, up,
 };
 use lookout::file_nav::{self, Key};
 use lookout::file_ops::{self, Done, Step, Transfer, Verb};
@@ -47,6 +47,7 @@ use lookout::lists::{
     shown_command, terminal_body,
 };
 use lookout::menus::{self, ChangeCtx, Ctx, Item as MenuItem, Place};
+use lookout::ports::{self, Forwards, Listener, Refused};
 use lookout::projects::Project;
 use lookout::refresh::Throttle;
 use lookout::sessions::{self, Listing, Session, Sessions, keep_order, next_shell_name};
@@ -177,6 +178,13 @@ pub struct Ivars {
     sessions_newer: Cell<bool>,
     tasks: RefCell<Result<Vec<Task>, String>>,
     ports: RefCell<Option<Ports>>,
+    /// The ports open on the Mac for servers in the container.
+    forwards: RefCell<Forwards>,
+    /// Reports the servers in the container while it runs and this window is open.
+    port_watch: RefCell<Option<Follow>>,
+    /// The container the port watch is for, set before the watch has started.
+    port_watch_container: RefCell<Option<String>>,
+    port_watch_number: Cell<u32>,
     state: RefCell<Option<State>>,
     doing: Cell<Option<&'static str>>,
     reading: Cell<bool>,
@@ -267,6 +275,7 @@ define_class!(
             unsafe { ivars.undo.removeAllActionsWithTarget(self) };
             ivars.watcher.take();
             ivars.session_watch.take();
+            self.close_ports();
             // A scheduled timer keeps its target alive until it fires.
             if let Some(timer) = ivars.quiet.take() {
                 timer.invalidate();
@@ -311,8 +320,7 @@ define_class!(
         #[unsafe(method(openURL:))]
         fn open_url(&self, sender: Option<&NSControl>) {
             let Some(host) = sender.map(|s| s.tag()) else { return };
-            let ivars = self.ivars();
-            let listening = match ports_body(ivars.ports.borrow().as_ref(), &ivars.project.path) {
+            let listening = match self.ports_body() {
                 Body::Ports(rows) => rows.iter().any(|r| r.host as isize == host && r.listening),
                 _ => false,
             };
@@ -825,6 +833,10 @@ impl ProjectWindow {
             sessions_newer: Cell::new(false),
             tasks: RefCell::new(tasks),
             ports: RefCell::new(None),
+            forwards: RefCell::new(Forwards::default()),
+            port_watch: RefCell::new(None),
+            port_watch_container: RefCell::new(None),
+            port_watch_number: Cell::new(0),
             state: RefCell::new(None),
             doing: Cell::new(None),
             reading: Cell::new(false),
@@ -1018,6 +1030,7 @@ impl ProjectWindow {
                     ports.busy = ivars.ports.borrow().as_ref().and_then(|p| p.busy.clone());
                 }
                 *ivars.ports.borrow_mut() = Some(ports);
+                this.watch_ports();
                 this.apply_state();
                 this.apply_badges();
                 this.apply_footer();
@@ -1110,6 +1123,158 @@ impl ProjectWindow {
         self.apply_badges();
         self.apply_toolbar();
         self.show_selected_view();
+    }
+
+    fn watch_ports(&self) {
+        let ivars = self.ivars();
+        let id = match &*ivars.state.borrow() {
+            Some(State::Running { id }) if !ivars.closed.get() => Some(id.clone()),
+            _ => None,
+        };
+        if *ivars.port_watch_container.borrow() == id {
+            return;
+        }
+        self.close_ports();
+        let Some(id) = id else { return };
+        ivars.port_watch_container.replace(Some(id.clone()));
+        let number = ivars.port_watch_number.get();
+        let window = Arc::new(MainThreadBound::new(Weak::from(self), self.mtm()));
+        let ended = window.clone();
+        let mut listing = ports::Listing::default();
+        let on_line = move |line: &str| {
+            if let Some(list) = listing.add(line) {
+                let window = window.clone();
+                super::later(move || {
+                    Self::if_watching_ports(&window, number, |this| this.servers_changed(&list));
+                });
+            }
+        };
+        let on_end = move || {
+            super::later(move || {
+                Self::if_watching_ports(&ended, number, |this| {
+                    let listed = this.ivars().forwards.borrow().listed();
+                    this.close_ports();
+                    this.apply_port_badges();
+                    this.show_selected_view();
+                    // A watch that never worked is not started again at once, or it would loop.
+                    if listed {
+                        this.refresh(true);
+                    }
+                });
+            });
+        };
+        in_background(
+            self,
+            self.mtm(),
+            move || {
+                let user = ports::parse_user(&ports::user_cmd(&id).run().stdout);
+                let watch = ports::watch_cmd(&id, &user).follow(on_line, on_end);
+                (number, watch.ok())
+            },
+            |this, (number, watch)| {
+                let ivars = this.ivars();
+                if ivars.port_watch_number.get() == number {
+                    ivars.port_watch.replace(watch);
+                }
+            },
+        );
+    }
+
+    fn if_watching_ports(window: &MainThreadBound<Weak<Self>>, number: u32, f: impl FnOnce(&Self)) {
+        let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
+        if let Some(this) = window.get(mtm).load()
+            && this.ivars().port_watch_number.get() == number
+        {
+            f(&this);
+        }
+    }
+
+    fn close_ports(&self) {
+        let ivars = self.ivars();
+        ivars
+            .port_watch_number
+            .set(ivars.port_watch_number.get() + 1);
+        ivars.port_watch_container.take();
+        ivars.port_watch.take();
+        ivars.forwards.take();
+    }
+
+    fn servers_changed(&self, servers: &[Listener]) {
+        let ivars = self.ivars();
+        let Some(id) = ivars.port_watch_container.borrow().clone() else {
+            return;
+        };
+        let path = &ivars.project.path;
+        let refused = {
+            let ports = ivars.ports.borrow();
+            let containers = ports.as_ref().map_or(&[][..], |p| &p.containers);
+            let published = own_container(containers, path).map_or(&[][..], |c| &c.ports);
+            let servers: Vec<Listener> = servers
+                .iter()
+                .filter(|s| published.iter().all(|&(_, inside)| inside != s.port))
+                .cloned()
+                .collect();
+            let tasks = ivars.tasks.borrow();
+            let tasks = tasks.as_deref().unwrap_or_default();
+            let rows = ivars.forwards.borrow().rows();
+            ivars.forwards.borrow_mut().update(
+                &servers,
+                |name| tasks.iter().any(|t| t.name == name && !t.host),
+                |port| {
+                    if rows.iter().any(|r| r.host == port) {
+                        return ivars.project.name();
+                    }
+                    super::port_opened_by(path, port)
+                        .or_else(|| owner(containers, path, port))
+                        .unwrap_or_else(|| "another app".to_string())
+                },
+                |server| ports::connect_cmd(&id, server),
+            )
+        };
+        self.apply_port_badges();
+        self.show_selected_view();
+        for task in refused {
+            self.stop_refused(task);
+        }
+    }
+
+    fn stop_refused(&self, refused: Refused) {
+        let Refused { task, port, by } = refused;
+        let title = format!("Port {port} is already used by {by}");
+        let stop = match sessions::stop_cmd(&self.ivars().project.path, &task) {
+            Ok(stop) => stop,
+            Err(e) => return self.toast(Tone::Error, &title, &e),
+        };
+        in_background(
+            self,
+            self.mtm(),
+            move || (stop.run(), title, task),
+            |this, (out, title, task)| {
+                let detail = if out.ok {
+                    format!("The task {task} was stopped.")
+                } else {
+                    let why = last_lines(&out.stderr, ERROR_LINES);
+                    format!("Couldn't stop the task {task}. {why}")
+                };
+                this.toast(Tone::Error, &title, &detail);
+                this.refresh(true);
+            },
+        );
+    }
+
+    /// This project's name, if it opened this port on the Mac.
+    pub fn name_if_opened(&self, port: u16) -> Option<String> {
+        let ivars = self.ivars();
+        let rows = ivars.forwards.borrow().rows();
+        rows.iter()
+            .any(|r| r.host == port)
+            .then(|| ivars.project.name())
+    }
+
+    fn ports_body(&self) -> Body {
+        let ivars = self.ivars();
+        let live = ivars.forwards.borrow().rows();
+        ports_body(ivars.ports.borrow().as_ref(), live, &ivars.project.path)
     }
 
     fn read_changes(&self) {
@@ -1253,8 +1418,7 @@ impl ProjectWindow {
 
     fn apply_port_badges(&self) {
         let ivars = self.ivars();
-        let body = ports_body(ivars.ports.borrow().as_ref(), &ivars.project.path);
-        let counts = port_counts(&body).filter(|&(_, total)| total > 0);
+        let counts = port_counts(&self.ports_body()).filter(|&(_, total)| total > 0);
         let item = &ivars.rail_views[PORTS];
         if let Some(badge) = &item.badge {
             if counts.is_some_and(|(listening, _)| listening > 0) {
@@ -1367,6 +1531,10 @@ impl ProjectWindow {
         }
         ivars.doing.set(Some(doing));
         super::action_started();
+        // An open port would count as taken, and a rebuild would move the project off it.
+        self.close_ports();
+        self.apply_port_badges();
+        self.show_selected_view();
         let key = ivars.toaster.working(action_words(doing).0);
         self.apply_state();
         let work = move || (work(), doing, key);
@@ -1732,8 +1900,7 @@ impl ProjectWindow {
             FILES => return self.show_files(),
             CHANGES => return self.show_changes_view(),
             PORTS => {
-                let body = ports_body(ivars.ports.borrow().as_ref(), path);
-                return self.show_list("Ports", None, body);
+                return self.show_list("Ports", None, self.ports_body());
             }
             _ => {}
         }

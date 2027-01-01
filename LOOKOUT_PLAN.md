@@ -23,10 +23,10 @@ These five rules bind every design and code decision; a feature that breaks one 
 
 | Principle | Rule in practice | How we check it |
 | --- | --- | --- |
-| Resource efficiency | No timers, polling, auto-updates or background fetches in Lookout. File events are received only while a project window is open, and work runs only when a file changes or you act. | Idle CPU 0.0% and 0 timer wakeups with a project window open but unfocused (Instruments, `powermetrics`). |
+| Resource efficiency | No timers, polling, auto-updates or background fetches in Lookout. One exception, in the container: a script looks for new servers once a second while the project window is open. File events are received only while a project window is open, and work runs only when a file changes or you act. | Idle CPU 0.0% and 0 timer wakeups with a project window open but unfocused (Instruments, `powermetrics`). |
 | Minimal UI | Every element answers a question the user asks: what changed, what is running, what does this file say. No animations or notifications; the only badges are the counts on the sidebar views. | Each UI element in the review list names the question it answers; any without one is removed. |
 | Process lifecycle | A window owns only Lookout's own work: closing it ends its reads and frees its memory. Commands you start in the container (Claude, tasks, shells) run in abduco sessions and keep running until you stop them or stop the container. | After closing a window, `ps` on the host shows no Lookout child process, and `abduco` in the container still lists every session. |
-| On-demand monitoring | Local file changes arrive through macOS file events while the project window is open. Remote state, sessions and ports are read when a window opens, regains focus, or on Refresh (⌘R). | No `git` or `docker` process runs unless a file changed or you acted (process log during a 10-minute idle test with no edits). |
+| On-demand monitoring | Local file changes arrive through macOS file events while the project window is open. Servers in the container are reported by one `docker exec` that stays open while the project window is open and the container runs. Other remote state is read when a window opens, regains focus, or on Refresh (⌘R). | Apart from the session and server watches, no `git` or `docker` process runs unless a file changed or you acted (process log during a 10-minute idle test with no edits). |
 | Idle by default | With no Lookout windows open the app quits; nothing of Lookout remains in memory. The container and its sessions are the only things left running. | Activity Monitor shows no Lookout process after the last window closes. |
 
 ## Changes from the v1 demo
@@ -59,7 +59,7 @@ v1 covers the six jobs from the original brief, plus project switching; everythi
 5. **Files and Changes views**: file tree with change markers; changed files compared with HEAD.
 6. **File and diff windows**: one window per file; syntax highlighting; inline or side-by-side diff.
 7. **History view**: commit graph across branches; commit details; Pull, Push and Fetch on click.
-8. **Ports view**: ports from `appPort`, remapped when another open project already uses one; listening state checked on refresh.
+8. **Ports view**: ports from `appPort`, remapped when another open project already uses one, with the listening state checked on refresh; and any other TCP server in the container, which Lookout opens on the same Mac port by itself.
 
 **Not in v1**
 
@@ -108,7 +108,7 @@ flowchart TB
     Box -. "bind mount" .-> REPO
 ```
 
-Only the dev container and its sessions keep running between your actions; every arrow from Lookout fires on a click, a window opening or regaining focus, ⌘R, or a file change while the project window is open.
+Only the dev container, its sessions and the watches for sessions and servers keep running between your actions; every other arrow from Lookout fires on a click, a window opening or regaining focus, ⌘R, or a file change while the project window is open.
 
 **Stack:** Rust with `objc2` AppKit bindings (native windows, outline and table views, text views); `git`, the official [Dev Containers CLI](https://github.com/devcontainers/cli) (`devcontainer`, which runs on Node.js) and the `docker` CLI that ships inside [Kiri](https://github.com/libracoder/kiri), all called as processes. Containers run on Kiri, a lightweight Rust container runtime: its bundled `docker` (linked at `~/.kiri/bin/docker`) reaches Kiri through `~/.kiri/run/docker.sock`, and `kiri engine status --json` reports whether Kiri itself is running. Node.js is installed only for the Dev Containers CLI; nothing else is installed. tree-sitter grammars and queries from `arborium` for highlighting, built per file and dropped after (first `syntect`, changed in M4 for memory); `similar` for line diffs; `cterm-core` and `cterm-ui` (MIT) for the terminal engine, with cterm's AppKit terminal view copied and trimmed, as proved in `spikes/terminal-view`.
 
@@ -118,6 +118,8 @@ Only the dev container and its sessions keep running between your actions; every
 | --- | --- | --- |
 | Open the Projects window | nothing | nothing |
 | Open a project window | one read: `git status`, container state, the `abduco` session list, ports; file events for the project folder | nothing |
+| The container runs while its project window is open | one `docker exec` that reports the servers in the container | it ends with the container or the window |
+| A server starts in the container | its port on the Mac, and one `docker exec … nc` per connection | both end with the server; a task whose port is taken on the Mac is stopped |
 | A file changes while a project window is open | one `git status` about 0.5 s after the burst of edits ends; a hidden window only marks itself out of date | nothing |
 | Focus a window or press ⌘R | the same reads, once (skipped if the last ran under 5 s ago) | nothing |
 | Open a file or diff window | one `git show` or `git diff` read | nothing |
@@ -298,7 +300,7 @@ A review of [`LOOKOUT_DEMO.html`](LOOKOUT_DEMO.html) on Dec 6 2026 found these p
 
 **M6 · Ports and release** (built)
 
-- **Ports view** rows (`.sr`, the M2 row): the globe tile with a green dot while listening; `localhost:<port>` 14 pt bold; when remapped, `→ :<port> in container` 11 pt SF Mono amber; the tag `listening` (green) or `not listening` (gray); under it 12 pt SF Mono dim `appPort <port>` or `<port> is taken by <project>`. Right: **Copy URL** and **Open in browser** buttons in the Stop button style with the `doc.on.doc` and `arrow.up.right.square` symbols. Under the list the dim note: "Ports come from `appPort` in devcontainer.json. When another open project already publishes the same port, Lookout maps this one to the next free port on your Mac." Empty state "No ports" / "Add appPort to devcontainer.json."
+- **Ports view** rows (`.sr`, the M2 row): the globe tile with a green dot while listening; `localhost:<port>` 14 pt bold; when remapped, `→ :<port> in container` 11 pt SF Mono amber; the tag `listening` (green) or `not listening` (gray); under it 12 pt SF Mono dim `appPort <port>` or `<port> is taken by <project>`. Right: **Copy URL** and **Open in browser** buttons in the Stop button style with the `doc.on.doc` and `arrow.up.right.square` symbols. Under the list the dim note: "Ports come from `appPort` in devcontainer.json. When another open project already publishes the same port, Lookout maps this one to the next free port on your Mac." Empty state "No ports" / "Start a server in the container to see its port here." Servers without an `appPort` have the same row, with "Started by <session>" or "Started in the container" under it.
 - **Ports badge**: in the sidebar (`.pc`) `<listening>/<total>` in 11 pt semibold SF Mono, padding 1×6 pt, radius 8, `#3a3a3e` with dim text, or green at 22% with green text when any port listens. On the rail the listening count, green with white text, or badge gray at 0. Rail tooltip "Ports: x of y listening".
 - **Menu bar** as in the demo: the Lookout menu gets About Lookout and Projects… (⇧⌘0); a File menu with Open Project… (⌘O) and Projects… (⇧⌘0); the Window menu keeps Projects (⇧⌘0, today ⌘0) and lists each open window with its project's color dot.
 - **Ports buttons**: Open in browser opens `http://localhost:<port>` in the default browser; Copy URL puts it on the clipboard.

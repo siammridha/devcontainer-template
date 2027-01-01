@@ -190,15 +190,22 @@ pub fn terminal_body(
     }
 }
 
-pub fn ports_body(ports: Option<&Ports>, workspace: &Path) -> Body {
-    let Some(ports) = ports else {
-        return empty("Reading ports…", "");
+/// `live` has the servers Lookout opened a port for by itself.
+pub fn ports_body(ports: Option<&Ports>, live: Vec<PortRow>, workspace: &Path) -> Body {
+    let app = ports.map(|p| p.app.as_deref());
+    let (Some(ports), Some(Ok(app))) = (ports, app) else {
+        return match app {
+            _ if !live.is_empty() => Body::Ports(live),
+            Some(Err(e)) => empty("Could not read devcontainer.json", e),
+            _ => empty("Reading ports…", ""),
+        };
     };
-    let app = match &ports.app {
-        Err(e) => return empty("Could not read devcontainer.json", e),
-        Ok(app) if app.is_empty() => return empty("No ports", "Add appPort to devcontainer.json."),
-        Ok(app) => app,
-    };
+    if app.is_empty() && live.is_empty() {
+        return empty(
+            "No ports",
+            "Start a server in the container to see its port here.",
+        );
+    }
     let ours = own_container(&ports.containers, workspace);
     let running = ours.is_some_and(Container::live);
     let bound = ours.map(|c| c.ports.as_slice()).unwrap_or_default();
@@ -209,6 +216,7 @@ pub fn ports_body(ports: Option<&Ports>, workspace: &Path) -> Body {
         .collect();
     let rows = app
         .iter()
+        .filter(|port| live.iter().all(|l| l.container != port.container))
         .map(|port| {
             let host = if bound.contains(&(port.host, port.container)) {
                 port.host
@@ -239,8 +247,8 @@ pub fn ports_body(ports: Option<&Ports>, workspace: &Path) -> Body {
                 line,
             }
         })
-        .collect();
-    Body::Ports(rows)
+        .collect::<Vec<_>>();
+    Body::Ports(rows.into_iter().chain(live).collect())
 }
 
 pub fn port_counts(body: &Body) -> Option<(usize, usize)> {
@@ -493,7 +501,7 @@ mod tests {
             listening: listening.to_vec(),
             busy: Some(busy.to_vec()),
         };
-        ports_body(Some(&data), Path::new("/p/app"))
+        ports_body(Some(&data), Vec::new(), Path::new("/p/app"))
     }
 
     fn app_port(host: u16, container: u16) -> AppPort {
@@ -517,12 +525,15 @@ mod tests {
     #[test]
     fn ports_empty_states() {
         assert_eq!(
-            ports_body(None, Path::new("/p/app")),
+            ports_body(None, Vec::new(), Path::new("/p/app")),
             empty("Reading ports…", "")
         );
         assert_eq!(
             ports(Ok(vec![]), "", &[]),
-            empty("No ports", "Add appPort to devcontainer.json.")
+            empty(
+                "No ports",
+                "Start a server in the container to see its port here."
+            )
         );
         assert_eq!(
             ports(Err("bad".into()), "", &[]),
@@ -618,7 +629,7 @@ mod tests {
             busy: None,
         };
         assert_eq!(
-            ports_body(Some(&data), Path::new("/p/app")),
+            ports_body(Some(&data), Vec::new(), Path::new("/p/app")),
             Body::Ports(vec![port_row(
                 18080,
                 8080,
@@ -657,6 +668,42 @@ mod tests {
                 port_row(3000, 80, false, false, "appPort 3000:80"),
                 port_row(3001, 80, false, false, "appPort 3001:80"),
             ])
+        );
+    }
+
+    #[test]
+    fn servers_without_an_app_port_are_listed_after_the_app_ports() {
+        let live = || vec![port_row(3000, 3000, false, true, "Started by web")];
+        let show = |app, docker| {
+            let data = Ports {
+                app,
+                containers: crate::container::parse_containers(docker),
+                listening: vec![3000],
+                busy: None,
+            };
+            ports_body(Some(&data), live(), Path::new("/p/app"))
+        };
+        let running = "a\trunning\t/p/app\t0.0.0.0:18080->8080/tcp\n";
+        let app_row = port_row(18080, 8080, false, false, "appPort 18080:8080");
+        let mut both = vec![app_row];
+        both.extend(live());
+        assert_eq!(
+            show(Ok(vec![app_port(18080, 8080)]), running),
+            Body::Ports(both.clone())
+        );
+        // An appPort added after the container was made isn't published yet.
+        assert_eq!(
+            show(
+                Ok(vec![app_port(18080, 8080), app_port(3000, 3000)]),
+                running
+            ),
+            Body::Ports(both)
+        );
+        assert_eq!(show(Ok(vec![]), running), Body::Ports(live()));
+        assert_eq!(show(Err("bad".into()), running), Body::Ports(live()));
+        assert_eq!(
+            ports_body(None, live(), Path::new("/p/app")),
+            Body::Ports(live())
         );
     }
 

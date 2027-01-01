@@ -44,7 +44,8 @@ set the same thing, the project wins.
 
 A project's `devcontainer.json` holds only `name`, `build`, `runArgs`
 (these can't go in a label) and that project's own extras, such as
-`"appPort": "3000:3000"`.
+`"appPort": "3000:3000"`. Lookout opens the ports of TCP servers by itself, so
+`appPort` is needed only for UDP or to reach a server from another device.
 
 To change a shared setting for every project: edit the label, release a new
 image (below), then pull it and rebuild each project's container.
