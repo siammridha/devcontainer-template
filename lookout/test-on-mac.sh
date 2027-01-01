@@ -615,10 +615,18 @@ menu_is() {
 	printf '%s menu:\n%s\n' "$1" "$got" | sed 's/^/  /' >>"$RESULTS"
 	return 1
 }
+in_keychain() {
+	security find-generic-password -s "Lookout environment" -a "$1" >/dev/null 2>&1
+}
+# Types a name and a value in the Settings window and presses Return: add_variable NAME VALUE.
+add_variable() {
+	lk_front Settings
+	lk -e 'tell window "Settings"' -e 'repeat with e in (entire contents as list)' -e 'try' -e 'if value of attribute "AXIdentifier" of e is "settings.name" then set value of attribute "AXFocused" of e to true' -e 'end try' -e 'end repeat' -e 'end tell' -e 'keystroke "a" using command down' -e "keystroke \"$1\"" -e 'key code 48' -e 'keystroke "a" using command down' -e "keystroke \"$2\"" -e 'key code 36' >/dev/null
+}
 make_portp() {
 	rm -rf "$PORTP"
 	mkdir -p "$PORTP/.devcontainer" || return 1
-	printf '{ "image": "alpine", "appPort": ["18090:8080"] }\n' >"$PORTP/.devcontainer/devcontainer.json"
+	printf '{ "image": "mcr.microsoft.com/devcontainers/base:alpine", "onCreateCommand": "test -s /usr/local/share/ca-certificates/lookout-proxy.crt && printenv NODE_EXTRA_CA_CERTS >/tmp/certificate-first || true", "appPort": ["18090:8080"], "containerEnv": { "LOOKOUT_TEST": "${localEnv:LOOKOUT_TEST}", "LOOKOUT_PLAIN": "${localEnv:LOOKOUT_PLAIN}" } }\n' >"$PORTP/.devcontainer/devcontainer.json"
 	echo "Its container is kept when stopped, so Start restarts it." >"$PORTP/README.md"
 	# A hook blocks commits on main, so the temp repos use their own branch.
 	git -C "$PORTP" init -q -b lookout-test &&
@@ -755,7 +763,11 @@ lk_menu() {
 # Open Project… with a folder already in the list only opens its window, so this opens any project.
 lk_open_project() {
 	lk_menu File "Open Project…"
-	wait_until 10 "the Open panel" "lk_windows | grep -qx Open" || { echo "no Open panel after File > Open Project…" >>"$RESULTS"; return 1; }
+	open_panel_pick "$1"
+}
+# Picks a file or folder in the Open panel that the step before brought up.
+open_panel_pick() {
+	wait_until 10 "the Open panel" "lk_windows | grep -qx Open" || { echo "no Open panel to pick $1 in" >>"$RESULTS"; return 1; }
 	lk -e 'set frontmost to true' -e 'keystroke "g" using {command down, shift down}' >/dev/null
 	wait_until 10 "the Go to folder sheet" "[ \"\$(lk -e 'exists sheet 1 of window \"Open\"')\" = true ]" || { open_failed "no Go to folder sheet after Shift-Cmd-G"; return 1; }
 	# Typing the path key by key drops letters, so the field's value is set and read back.
@@ -2798,11 +2810,59 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ] || [ "$ONLY" = 
 		skip "servers on a taken port" "the fixture container running and port 18182 held on the Mac"
 	fi
 
+	echo "== Settings: environment variables"
+	check "no LOOKOUT_TEST is left in the Keychain from before" 'security delete-generic-password -s "Lookout environment" -a LOOKOUT_TEST >/dev/null 2>&1; ! in_keychain LOOKOUT_TEST'
+	VAR_ADDED=false
+	PLAIN_ADDED=false
+	if check "Lookout > Settings… opened the Settings window" '{ lk_windows | grep -qx Settings || lk_menu Lookout "Settings…"; } && lk_wait Settings 5'; then
+		check "a name with a dash is refused with a message" 'add_variable LOOKOUT-TEST x && wait_has Settings "A name uses only letters, digits and _, and does not start with a digit." 5'
+		if check "adding LOOKOUT_PLAIN without Secret shows its name and value" 'add_variable LOOKOUT_PLAIN plain-value && wait_until 5 "the LOOKOUT_PLAIN row" "lk_find Settings AXButton settings.remove.LOOKOUT_PLAIN | grep -q ." && lk_has Settings plain-value'; then
+			PLAIN_ADDED=true
+			check "LOOKOUT_PLAIN is not in the Keychain" '! in_keychain LOOKOUT_PLAIN'
+		else
+			skip "LOOKOUT_PLAIN outside the Keychain, in a container and its removal" "the LOOKOUT_PLAIN row"
+		fi
+		if check "adding LOOKOUT_TEST with Secret on shows its row, empties both fields and turns Secret off" '{ [ "$(lk_value Settings AXCheckBox settings.secret)" = 1 ] || lk_press Settings settings.secret AXCheckBox; } && wait_until 5 "Secret to be on" "[ \"\$(lk_value Settings AXCheckBox settings.secret)\" = 1 ]" && add_variable LOOKOUT_TEST "a b\$c" && wait_until 5 "the LOOKOUT_TEST row" "lk_find Settings AXButton settings.remove.LOOKOUT_TEST | grep -q ." && [ -z "$(lk_value Settings AXTextField settings.name)" ] && [ -z "$(lk_value Settings AXTextField settings.value)" ] && [ "$(lk_value Settings AXCheckBox settings.secret)" = 0 ]'; then
+			VAR_ADDED=true
+			check "LOOKOUT_TEST is in the Keychain" 'in_keychain LOOKOUT_TEST'
+			check "its value is not shown, and not in Lookout's settings file" '! lk_has Settings "a b\$c" && v=$(defaults read local.lookout.Lookout EnvironmentVariables) && ! echo "$v" | grep -qF "a b\$c"'
+		else
+			skip "LOOKOUT_TEST in the Keychain, its hidden value, in a container and its removal" "the LOOKOUT_TEST row"
+		fi
+	else
+		skip "adding, using and removing LOOKOUT_PLAIN and LOOKOUT_TEST" "the Settings window"
+	fi
+
+	echo "== Settings: proxy certificate"
+	CERTS=$(mktemp -d)
+	CERT_SET=false
+	if check "a test certificate is made" 'openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=lookout-test-proxy" -keyout "$CERTS/key.pem" -out "$CERTS/proxy.crt" 2>/dev/null && cat "$CERTS/key.pem" "$CERTS/proxy.crt" >"$CERTS/both.pem"' &&
+		check "the Settings window is open for the certificate" '{ lk_windows | grep -qx Settings || lk_menu Lookout "Settings…"; } && lk_wait Settings 5'; then
+		check "a file with a private key is refused with a message" 'lk_press Settings settings.certificate.choose; open_panel_pick "$CERTS/both.pem" && wait_has Settings "This file has a private key in it. Choose the file with only the certificate." 5'
+		if check "choosing the certificate shows its path" 'lk_press Settings settings.certificate.choose; open_panel_pick "$CERTS/proxy.crt" && wait_has Settings "$CERTS/proxy.crt" 5'; then
+			CERT_SET=true
+		else
+			skip "the certificate in a container and its removal" "the certificate chosen in Settings"
+		fi
+	else
+		skip "choosing, installing and removing the proxy certificate" "a test certificate and the Settings window"
+	fi
+
 	echo "== M6 Port taken on Start"
 	PW="Lookout — lookout-port"
 	check "the lookout-port project is made" 'make_portp'
 	if check "the lookout-port window opened" '{ lk_windows | grep -qxF "$PW" || lk_open_project "$PORTP"; } && lk_wait "$PW"'; then
 		if check "lookout-port started" 'start_container "$PW" && running "$PW"'; then
+			if $CERT_SET; then
+				check "the certificate is in the container's trusted list" 'docker exec "$(docker ps -q --filter "label=devcontainer.local_folder=$PORTP" | head -1)" cat /etc/ssl/certs/ca-certificates.crt | grep -qF "$(sed -n 2p "$CERTS/proxy.crt")"'
+				check "it was there, with NODE_EXTRA_CA_CERTS, before the project's onCreateCommand" 'docker exec "$(docker ps -q --filter "label=devcontainer.local_folder=$PORTP" | head -1)" grep -qx /usr/local/share/ca-certificates/lookout-proxy.crt /tmp/certificate-first'
+			fi
+			if $PLAIN_ADDED; then
+				check "the container has LOOKOUT_PLAIN from Settings" 'v=$(docker exec "$(docker ps -q --filter "label=devcontainer.local_folder=$PORTP" | head -1)" printenv LOOKOUT_PLAIN); says LOOKOUT_PLAIN "$v"; [ "$v" = plain-value ]'
+			fi
+			if $VAR_ADDED; then
+				check "the container has LOOKOUT_TEST from Settings" 'v=$(docker exec "$(docker ps -q --filter "label=devcontainer.local_folder=$PORTP" | head -1)" printenv LOOKOUT_TEST); says LOOKOUT_TEST "$v"; [ "$v" = "a b\$c" ]'
+			fi
 			check "lookout-port stopped" '{ [ "$(container_status "$PW")" = stopped ] || lk_press "$PW" Stop; } && wait_until 25 "stopped" "[ \"\$(container_status \"\$PW\")\" = stopped ]"'
 			if check "another container holds port 18090" 'ports_log "lookout-port stopped"; [ -n "$(docker ps -q --filter name=lookout-port-holder)" ] || docker run -d --rm --name lookout-port-holder -p 18090:80 alpine sleep 900 >/dev/null; [ -n "$(docker ps -q --filter name=lookout-port-holder)" ]'; then
 				check "Lookout says Port 18090 is taken by another app. Rebuild to move this project to a free port." '{ lk_has "$PW" "is taken by" || lk_press "$PW" Start; }; wait_until 25 "the port taken message" "lk_has \"\$PW\" \"Port 18090 is taken by another app. Rebuild to move this project to a free port.\"" || { lk_dump "$PW"; false; }'
@@ -2822,8 +2882,20 @@ if [ -z "$ONLY" ] || [ "$ONLY" = m6 ] || [ "$ONLY" = m6-budget ] || [ "$ONLY" = 
 		check "removed lookout-port from the Projects window" 'remove_project lookout-port'
 	check "the lookout-port container and folder are removed" 'docker ps -aq --filter "label=devcontainer.local_folder=$PORTP" | xargs docker rm -f >/dev/null 2>&1; rm -rf "$PORTP"; [ ! -e "$PORTP" ]'
 
+	if $CERT_SET; then
+		check "Remove took the proxy certificate out of Settings" '{ lk_windows | grep -qx Settings || lk_menu Lookout "Settings…"; } && lk_wait Settings 5 && { ! lk_has Settings "$CERTS/proxy.crt" || lk_press Settings settings.certificate.remove; } && wait_until 5 "the certificate path to go" "! lk_has Settings \"\$CERTS/proxy.crt\"" && ! defaults read local.lookout.Lookout ProxyCertificate >/dev/null 2>&1'
+	fi
+	rm -rf "$CERTS"
+	if $PLAIN_ADDED; then
+		check "Remove LOOKOUT_PLAIN took away its row" '{ lk_windows | grep -qx Settings || lk_menu Lookout "Settings…"; } && lk_wait Settings 5 && { [ -z "$(lk_find Settings AXButton settings.remove.LOOKOUT_PLAIN)" ] || lk_press Settings settings.remove.LOOKOUT_PLAIN; } && wait_until 5 "the LOOKOUT_PLAIN row to go" "[ -z \"\$(lk_find Settings AXButton settings.remove.LOOKOUT_PLAIN)\" ]"'
+	fi
+	if $VAR_ADDED; then
+		check "Remove LOOKOUT_TEST took away its row and its Keychain item" '{ lk_windows | grep -qx Settings || lk_menu Lookout "Settings…"; } && lk_wait Settings 5 && { [ -z "$(lk_find Settings AXButton settings.remove.LOOKOUT_TEST)" ] || lk_press Settings settings.remove.LOOKOUT_TEST; } && wait_until 5 "the LOOKOUT_TEST row to go" "[ -z \"\$(lk_find Settings AXButton settings.remove.LOOKOUT_TEST)\" ]" && ! in_keychain LOOKOUT_TEST'
+	fi
+	check "the Settings window closed" '{ ! lk_windows | grep -qx Settings || lk_close Settings; }; wait_until 5 "the Settings window to close" "! lk_windows | grep -qx Settings"'
+
 	echo "== M6 Menus"
-	check "Lookout menu: About Lookout, a line, Change Project List Location…, a line, Quit Lookout ⌘Q" 'menu_is Lookout "$(printf "About Lookout||\n-||\nChange Project List Location…||\n-||\nQuit Lookout|q|0")"'
+	check "Lookout menu: About Lookout, a line, Settings… ⌘,, Change Project List Location…, a line, Quit Lookout ⌘Q" 'menu_is Lookout "$(printf "About Lookout||\n-||\nSettings…|,|0\nChange Project List Location…||\n-||\nQuit Lookout|q|0")"'
 	check "File menu: Open Project… ⌘O, Projects… ⇧⌘0, a line, Duplicate ⌘D, Move to Trash ⌘⌫" 'menu_is File "$(printf "Open Project…|o|0\nProjects…|0|1\n-||\nDuplicate|d|0\nMove to Trash|\b|0")"'
 	check "About Lookout opened a window with the Lookout name" 'lk_menu Lookout "About Lookout"; wait_until 5 "the About window" "lk -e \"return value of every static text of window 1\" | grep -q Lookout"'
 	# Command-W closes the front window, so it is pressed only while the front one is not a project, Projects, file or terminal window.

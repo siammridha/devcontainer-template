@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use crate::certificate;
 use crate::container::Cmd;
 use crate::talk::session_cmd;
 
@@ -36,7 +37,9 @@ pub(crate) fn exec(workspace: &Path, args: &[&str]) -> Cmd {
 
 // Background exec has no TTY, so without these a session's programs think they can't draw color.
 fn in_terminal(workspace: &Path, args: &[&str]) -> Cmd {
+    let node = certificate::node_env();
     let mut all = vec!["env", "TERM=xterm-256color", "COLORTERM=truecolor"];
+    all.extend(node.as_deref());
     all.extend_from_slice(args);
     exec(workspace, &all)
 }
@@ -212,6 +215,22 @@ mod tests {
         std::iter::once(cmd.program.as_str())
             .chain(cmd.args.iter().map(String::as_str))
             .collect()
+    }
+
+    #[test]
+    fn terminals_and_tasks_tell_node_about_the_certificate() {
+        certificate::set(Some("/p/proxy.crt".into()));
+        let node = "NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/lookout-proxy.crt";
+        for cmd in [
+            start_cmd(ws(), "a", "true"),
+            attach_cmd(ws(), "a", "sh"),
+            restart_cmd(ws(), "a", "true"),
+        ] {
+            let cmd = cmd.unwrap();
+            let args = argv(&cmd);
+            assert_eq!(args[4], "env");
+            assert!(args[5..8].contains(&node), "{args:?}");
+        }
     }
 
     fn session(name: &str, exited: bool) -> Session {

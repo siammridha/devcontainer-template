@@ -18,6 +18,7 @@ use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize, NSString};
 use lookout::container::{Cmd, Follow};
 use lookout::talk::{self, Paragraphs};
 use lookout::talk_key::{Action, DOUBLE_PRESS, TalkKey};
+use lookout::variables::passed_to;
 use lookout_listen::{Event, Listener};
 use lookout_terminal::TerminalView;
 
@@ -126,7 +127,8 @@ impl TerminalWindow {
         claude: bool,
         attach: Cmd,
     ) -> Result<Retained<Self>, String> {
-        let view = TerminalView::spawn(mtm, attach.program, attach.args)?;
+        let env = passed_to(&attach.program);
+        let view = TerminalView::spawn(mtm, attach.program, attach.args, env)?;
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), size);
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
