@@ -958,6 +958,7 @@ impl TerminalView {
         mtm: MainThreadMarker,
         program: String,
         args: Vec<String>,
+        env: Vec<(String, String)>,
     ) -> Result<Retained<Self>, String> {
         let renderer = CGRenderer::new(mtm, FONT_SIZE, LINE_HEIGHT, &theme(), false);
         let (cell_width, cell_height) = renderer.cell_size();
@@ -965,6 +966,7 @@ impl TerminalView {
         let pty_config = PtyConfig {
             shell: Some(program),
             args,
+            env,
             ..PtyConfig::default()
         };
         let mut terminal = Terminal::with_shell(80, 24, ScreenConfig::default(), &pty_config)

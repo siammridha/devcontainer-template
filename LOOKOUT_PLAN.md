@@ -60,6 +60,7 @@ v1 covers the six jobs from the original brief, plus project switching; everythi
 6. **File and diff windows**: one window per file; syntax highlighting; inline or side-by-side diff.
 7. **History view**: commit graph across branches; commit details; Pull, Push and Fetch on click.
 8. **Ports view**: ports from `appPort`, remapped when another open project already uses one, with the listening state checked on refresh; and any other TCP server in the container, which Lookout opens on the same Mac port by itself.
+9. **Settings window**: environment variables for every project, used in `devcontainer.json` as `${localEnv:NAME}`, with the values of those marked Secret in the macOS Keychain. It also has one proxy certificate, which Lookout installs in every container when it starts.
 
 **Not in v1**
 

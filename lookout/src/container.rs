@@ -3,7 +3,8 @@ use std::path::Path;
 use std::process::{ChildStdin, Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::config;
+use crate::variables::passed_to;
+use crate::{certificate, config};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cmd {
@@ -25,12 +26,14 @@ impl Cmd {
         }
     }
 
+    pub(crate) fn command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        command.args(&self.args).envs(passed_to(&self.program));
+        command
+    }
+
     pub fn run(&self) -> Output {
-        match Command::new(&self.program)
-            .args(&self.args)
-            .stdin(Stdio::null())
-            .output()
-        {
+        match self.command().stdin(Stdio::null()).output() {
             Ok(out) => Output {
                 ok: out.status.success(),
                 stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -47,8 +50,8 @@ impl Cmd {
     fn merged(&self) -> io::Result<Output> {
         let (mut reader, writer) = io::pipe()?;
         // The Command must be a temporary: while it lives it holds the writers and the read never ends.
-        let mut child = Command::new(&self.program)
-            .args(&self.args)
+        let mut child = self
+            .command()
             .stdin(Stdio::null())
             .stdout(writer.try_clone()?)
             .stderr(writer)
@@ -67,8 +70,8 @@ impl Cmd {
         mut on_line: impl FnMut(&str) + Send + 'static,
         on_end: impl FnOnce() + Send + 'static,
     ) -> io::Result<Follow> {
-        let mut child = Command::new(&self.program)
-            .args(&self.args)
+        let mut child = self
+            .command()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -365,6 +368,51 @@ pub fn rebuild_cmd(workspace: &Path) -> Cmd {
     )
 }
 
+fn without_project_commands(up: &Cmd) -> Cmd {
+    let mut cmd = up.clone();
+    cmd.args.push("--skip-post-create".to_string());
+    cmd
+}
+
+fn project_commands(up: &Cmd) -> Cmd {
+    let mut cmd = up.clone();
+    cmd.args.retain(|arg| arg != "--remove-existing-container");
+    if let Some(node) = certificate::node_env() {
+        cmd.args.extend(["--remote-env".to_string(), node]);
+    }
+    cmd
+}
+
+fn run_up(workspace: &Path, up: &Cmd) -> Output {
+    let Some(file) = certificate::file() else {
+        return up.run_merged();
+    };
+    let failed = |stdout, e: &str| Output {
+        ok: false,
+        stdout,
+        stderr: format!("The proxy certificate was not installed.\n{e}"),
+    };
+    let certificate = match certificate::read(&file) {
+        Ok(certificate) => certificate,
+        Err(e) => return failed(String::new(), &e),
+    };
+    // The project's own commands may download through the proxy, so they run after the install.
+    let started = without_project_commands(up).run_merged();
+    if !started.ok {
+        return started;
+    }
+    let listed = state_cmd().run();
+    let containers = parse_containers(&listed.stdout);
+    let Some(container) = own_container(&containers, workspace) else {
+        return failed(started.stdout, "The container was not found.");
+    };
+    let installed = certificate::install_cmd(&container.id, &certificate).run();
+    if !installed.ok {
+        return failed(started.stdout, &installed.stderr);
+    }
+    project_commands(up).run_merged()
+}
+
 pub fn up(workspace: &Path, rebuild: bool) -> Output {
     let mut cmd = if rebuild {
         rebuild_cmd(workspace)
@@ -372,7 +420,7 @@ pub fn up(workspace: &Path, rebuild: bool) -> Output {
         start_cmd(workspace)
     };
     let Some(json) = remapped_config(workspace) else {
-        return cmd.run_merged();
+        return run_up(workspace, &cmd);
     };
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -392,7 +440,7 @@ pub fn up(workspace: &Path, rebuild: bool) -> Output {
         "--override-config".to_string(),
         file.to_string_lossy().into_owned(),
     ]);
-    let out = cmd.run_merged();
+    let out = run_up(workspace, &cmd);
     let _ = std::fs::remove_file(&file);
     out
 }
@@ -414,7 +462,7 @@ fn remapped_config(workspace: &Path) -> Option<String> {
 }
 
 pub fn start_stopped(workspace: &Path) -> Output {
-    let mut out = start_cmd(workspace).run_merged();
+    let mut out = run_up(workspace, &start_cmd(workspace));
     if out.ok {
         return out;
     }
@@ -800,6 +848,49 @@ mod tests {
         assert_eq!(start_cmd(ws).program, "devcontainer");
         assert_eq!(stop_cmd("abc"), Cmd::new("docker", &["stop", "abc"]));
         assert_eq!(start_kiri_cmd(), Cmd::new("kiri", &["start"]));
+    }
+
+    #[test]
+    fn the_certificate_goes_in_before_the_projects_own_commands() {
+        certificate::set(Some("/p/proxy.crt".into()));
+        let rebuild = rebuild_cmd(Path::new("/p/app"));
+        let up = ["up", "--workspace-folder", "/p/app"];
+        assert_eq!(
+            without_project_commands(&rebuild).args,
+            [
+                &up[..],
+                &["--remove-existing-container", "--skip-post-create"]
+            ]
+            .concat()
+        );
+        let node = "NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/lookout-proxy.crt";
+        assert_eq!(
+            project_commands(&rebuild).args,
+            [&up[..], &["--remote-env", node]].concat()
+        );
+    }
+
+    #[test]
+    fn the_certificate_is_installed_as_root() {
+        let cmd = certificate::install_cmd("abc", "PEM");
+        assert_eq!(cmd.program, "docker");
+        assert_eq!(cmd.args[..6], ["exec", "-u", "root", "abc", "sh", "-c"]);
+        assert_eq!(
+            cmd.args[7..],
+            [
+                "sh",
+                "/usr/local/share/ca-certificates/lookout-proxy.crt",
+                "PEM"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unreadable_certificate_stops_the_start() {
+        certificate::set(Some("/no/proxy.crt".into()));
+        let out = up(Path::new("/p/app"), true);
+        assert!(!out.ok);
+        assert!(out.stderr.contains("/no/proxy.crt"), "{}", out.stderr);
     }
 
     fn merged(script: &str) -> Output {

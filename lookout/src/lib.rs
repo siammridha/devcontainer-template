@@ -1,4 +1,5 @@
 pub mod arrange;
+pub mod certificate;
 pub mod config;
 pub mod container;
 pub mod diff;
@@ -25,3 +26,4 @@ pub mod tasks;
 pub mod toast;
 pub mod toolbar;
 pub mod tree;
+pub mod variables;

@@ -10,6 +10,7 @@ mod log_window;
 mod preview;
 mod project_window;
 mod projects_window;
+mod settings_window;
 mod splitter;
 mod style;
 mod terminal_window;
@@ -30,21 +31,26 @@ use objc2_app_kit::{
     NSApplicationDelegate, NSEventModifierFlags, NSMenu, NSMenuDelegate, NSMenuItem,
     NSModalResponseOK, NSOpenPanel, NSWindow,
 };
-use objc2_foundation::{NSNotification, NSPoint, NSSize, NSString, NSUserDefaults};
+use objc2_foundation::{NSArray, NSNotification, NSPoint, NSSize, NSString, NSUserDefaults};
 
+use lookout::certificate;
 use lookout::container::Cmd;
 use lookout::env::{child_path, login_shell_path};
 use lookout::git::Status;
 use lookout::projects::{self, PROJECT_COLORS, Project};
+use lookout::variables;
 
 use file_window::{FileWindow, View};
 use log_window::LogWindow;
 use project_window::ProjectWindow;
 use projects_window::ProjectsWindow;
+use settings_window::SettingsWindow;
 use terminal_window::{Key, TerminalWindow};
 use toast::{Toaster, Tone};
 
 const LIST_FOLDER_KEY: &str = "ProjectListFolder";
+const VARIABLES_KEY: &str = "EnvironmentVariables";
+const CERTIFICATE_KEY: &str = "ProxyCertificate";
 const SHOW_HIDDEN_KEY: &str = "show hidden items";
 // Tags the Window menu's separator that the window list follows.
 const WINDOW_LIST: isize = 1;
@@ -55,6 +61,7 @@ struct State {
     list_unreadable: Cell<bool>,
     projects: RefCell<Vec<Project>>,
     projects_window: RefCell<Option<Retained<ProjectsWindow>>>,
+    settings_window: RefCell<Option<Retained<SettingsWindow>>>,
     project_windows: RefCell<HashMap<PathBuf, Retained<ProjectWindow>>>,
     last_project_top_left: Cell<Option<NSPoint>>,
     terminal_windows: RefCell<HashMap<Key, Retained<TerminalWindow>>>,
@@ -112,6 +119,11 @@ define_class!(
         #[unsafe(method(showProjects:))]
         fn show_projects_action(&self, _sender: Option<&AnyObject>) {
             show_projects(self.mtm());
+        }
+
+        #[unsafe(method(showSettings:))]
+        fn show_settings_action(&self, _sender: Option<&AnyObject>) {
+            show_settings(self.mtm());
         }
 
         #[unsafe(method(openProjectFolder:))]
@@ -172,6 +184,8 @@ pub fn run() {
     unsafe { app.setApplicationIconImage(Some(&style::dock_image())) };
 
     load_project_list(mtm, &home);
+    load_variables();
+    load_certificate();
 
     let delegate = Delegate::new(mtm);
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
@@ -203,6 +217,40 @@ fn load_project_list(mtm: MainThreadMarker, home: &Path) {
         *s.list_folder.borrow_mut() = folder;
         *s.projects.borrow_mut() = loaded.unwrap_or_default();
     });
+}
+
+fn load_variables() {
+    let entries = NSUserDefaults::standardUserDefaults()
+        .stringArrayForKey(&NSString::from_str(VARIABLES_KEY));
+    variables::load(entries.iter().flatten().map(|entry| entry.to_string()));
+}
+
+fn save_variables() {
+    let entries: Vec<_> = variables::entries()
+        .iter()
+        .map(|entry| NSString::from_str(entry))
+        .collect();
+    let entries = NSArray::from_retained_slice(&entries);
+    unsafe {
+        NSUserDefaults::standardUserDefaults()
+            .setObject_forKey(Some(entries.as_ref()), &NSString::from_str(VARIABLES_KEY))
+    };
+}
+
+fn load_certificate() {
+    let file =
+        NSUserDefaults::standardUserDefaults().stringForKey(&NSString::from_str(CERTIFICATE_KEY));
+    certificate::set(file.map(|f| PathBuf::from(f.to_string())));
+}
+
+fn save_certificate() {
+    let file = certificate::file().map(|f| NSString::from_str(&f.to_string_lossy()));
+    unsafe {
+        NSUserDefaults::standardUserDefaults().setObject_forKey(
+            file.as_deref().map(|f| f.as_ref()),
+            &NSString::from_str(CERTIFICATE_KEY),
+        )
+    };
 }
 
 pub fn project_list() -> Vec<Project> {
@@ -260,6 +308,28 @@ pub fn show_projects(mtm: MainThreadMarker) {
 pub fn projects_window_closed() {
     later(|| {
         STATE.with(|s| s.projects_window.borrow_mut().take());
+    });
+}
+
+fn show_settings(mtm: MainThreadMarker) {
+    let existing = STATE.with(|s| s.settings_window.borrow().clone());
+    let window = existing.unwrap_or_else(|| {
+        let w = SettingsWindow::new(mtm);
+        STATE.with(|s| *s.settings_window.borrow_mut() = Some(w.clone()));
+        w
+    });
+    window.show();
+}
+
+fn settings_changed(result: Result<(), String>) {
+    if let Some(w) = STATE.with(|s| s.settings_window.borrow().clone()) {
+        w.changed(result);
+    }
+}
+
+fn settings_window_closed() {
+    later(|| {
+        STATE.with(|s| s.settings_window.borrow_mut().take());
     });
 }
 
@@ -597,8 +667,16 @@ pub fn choose_folder(mtm: MainThreadMarker, prompt: &str) -> Option<PathBuf> {
     let panel = NSOpenPanel::openPanel(mtm);
     panel.setCanChooseFiles(false);
     panel.setCanChooseDirectories(true);
-    panel.setAllowsMultipleSelection(false);
     panel.setCanCreateDirectories(true);
+    chosen(&panel, prompt)
+}
+
+fn choose_file(mtm: MainThreadMarker, prompt: &str) -> Option<PathBuf> {
+    chosen(&NSOpenPanel::openPanel(mtm), prompt)
+}
+
+fn chosen(panel: &NSOpenPanel, prompt: &str) -> Option<PathBuf> {
+    panel.setAllowsMultipleSelection(false);
     panel.setPrompt(Some(&NSString::from_str(prompt)));
     if panel.runModal() != NSModalResponseOK {
         return None;
@@ -669,6 +747,7 @@ fn main_menu(mtm: MainThreadMarker) -> (Retained<NSMenu>, Retained<NSMenu>) {
                     Some(sel!(orderFrontStandardAboutPanel:)),
                 ),
                 ("", "", None),
+                ("Settings…", ",", Some(sel!(showSettings:))),
                 (
                     "Change Project List Location…",
                     "",
